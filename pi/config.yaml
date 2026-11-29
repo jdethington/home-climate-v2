@@ -13,6 +13,10 @@ recommendation:
   dewpoint_margin_c: 1.0
   average_readings: 3
 
+data_quality:
+  max_jump_c: 10.0
+
+
 database:
   path: "homeclimate.db"
 

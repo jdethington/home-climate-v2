@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from recommendation import Recommender, NodeAverage, dew_point
+from recommendation import Recommender, NodeAverage, dew_point, ReadingFilter
 
 
 # --- dew point (Magnus formula) ---
@@ -138,3 +138,85 @@ def test_hidden_nodes_excluded_from_average():
     assert state == "OPEN"
     # The indoor average is 20.0C (indoor2 excluded), not 25.0C.
     assert "20.0C" in reasons[0]
+
+
+# --- ingestion filter (issue #52a) ---
+
+def make_filter(max_jump_c=10.0):
+    return ReadingFilter({"data_quality": {"max_jump_c": max_jump_c}})
+
+
+def test_filter_first_reading_discarded():
+    f = make_filter()
+    accepted, reason = f.check("indoor1", 21.0, 50.0, boot_count=1)
+    assert accepted is False
+    assert reason == "first reading after boot"
+    # The next wake (boot_count 2) is accepted.
+    assert f.check("indoor1", 21.5, 50.0, boot_count=2) == (True, "")
+    assert f.check("indoor1", 21.2, 51.0, boot_count=3) == (True, "")
+
+
+def test_filter_boot_reset_discards():
+    f = make_filter()
+    assert f.check("indoor1", 21.0, 50.0, boot_count=5) == (False, "first reading after boot")
+    assert f.check("indoor1", 21.0, 50.0, boot_count=6) == (True, "")
+    # Power-on reset: the counter drops back to 1.
+    accepted, reason = f.check("indoor1", 21.0, 50.0, boot_count=1)
+    assert accepted is False
+    assert reason == "first reading after boot"
+    # The following wake is fine again.
+    assert f.check("indoor1", 21.0, 50.0, boot_count=2) == (True, "")
+
+
+def test_filter_boot_count_zero_skips_boot_check():
+    # The always-on gateway reports boot_count 0 — no boot info.
+    f = make_filter()
+    assert f.check("indoor0", 26.0, 40.0, boot_count=0) == (True, "")
+    assert f.check("indoor0", 26.5, 41.0, boot_count=0) == (True, "")
+
+
+def test_filter_boot_count_none_skips_boot_check():
+    f = make_filter()
+    assert f.check("indoor1", 21.0, 50.0, boot_count=None) == (True, "")
+
+
+def test_filter_rejects_out_of_range():
+    f = make_filter()
+    f.check("indoor1", 21.0, 50.0, boot_count=1)  # establish baseline
+    f.check("indoor1", 21.0, 50.0, boot_count=2)
+    assert f.check("indoor1", -45.0, 50.0, boot_count=3)[0] is False
+    assert f.check("indoor1", 90.0, 50.0, boot_count=3)[0] is False
+    assert f.check("indoor1", 21.0, 0.0, boot_count=3)[0] is False
+    assert f.check("indoor1", 21.0, 101.0, boot_count=3)[0] is False
+    assert f.check("indoor1", 21.0, 50.0, boot_count=3) == (True, "")
+
+
+def test_filter_jump_spike_discarded():
+    f = make_filter()
+    f.check("indoor1", 20.0, 50.0, boot_count=1)
+    f.check("indoor1", 20.0, 50.0, boot_count=2)
+    # A one-off dip to 0C is discarded...
+    accepted, reason = f.check("indoor1", 0.0, 50.0, boot_count=3)
+    assert accepted is False
+    assert "jump" in reason
+    # ...and the next normal reading is accepted (last good is still 20C).
+    assert f.check("indoor1", 20.5, 50.0, boot_count=4) == (True, "")
+
+
+def test_filter_jump_step_accepted_on_confirm():
+    f = make_filter()
+    f.check("indoor1", 20.0, 50.0, boot_count=1)
+    f.check("indoor1", 20.0, 50.0, boot_count=2)
+    # A real step (node moved): first reading at the new temp is held...
+    assert f.check("indoor1", 35.0, 50.0, boot_count=3)[0] is False
+    # ...the second one agreeing with it is accepted as a real change.
+    assert f.check("indoor1", 35.5, 50.0, boot_count=4) == (True, "")
+    # And the new baseline is 35C, so a further small move is fine.
+    assert f.check("indoor1", 35.2, 50.0, boot_count=5) == (True, "")
+
+
+def test_filter_nan_passes_through():
+    # NaN is the dead-sensor signal, not garbage — stored as NULL.
+    f = make_filter()
+    assert f.check("indoor1", float("nan"), float("nan"), boot_count=1) == (True, "")
+    assert f.check("indoor1", None, None, boot_count=2) == (True, "")

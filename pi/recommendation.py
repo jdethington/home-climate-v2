@@ -7,6 +7,10 @@ Averages: v1 kept a 5-minute rolling average over 30-second readings
 (10 samples). v2 nodes send every 5 minutes, so a literal 5-minute
 window would hold a single reading. Instead the average covers the
 last N readings (config: average_readings, default 3 = 15 minutes).
+
+Also hosts ReadingFilter (issue #52a): Pi-side sanity checks that keep
+garbage readings out of the database and the average.
+
 """
 
 import math
@@ -22,6 +26,93 @@ def dew_point(temp_c, humidity):
         return None
     alpha = (MAGNUS_A * temp_c) / (MAGNUS_B + temp_c) + math.log(humidity / 100.0)
     return (MAGNUS_B * alpha) / (MAGNUS_A - alpha)
+
+# Physical limits for a DHT reading (issue #52a). The DHT22 spans
+# -40..80C / 0..100% RH; the DHT11 is narrower (0..50C / 20..90%).
+# Anything outside -40..85C is not a real temperature in this house.
+TEMP_MIN_C = -40.0
+TEMP_MAX_C = 85.0
+
+
+class ReadingFilter:
+    """Pi-side sanity filter for incoming readings (issue #52a).
+
+    Rejects (does not store, does not feed the recommender):
+    - the first reading after a (re)boot. The node's boot_count lives in
+      RTC memory, which clears on power-on, so a reboot shows up as the
+      counter dropping (or a node never seen before). The first DHT read
+      after power-on is often garbage (e.g. 0.2C / 0% on the gateway's
+      first boot). A boot_count of 0 means "no boot info" — the always-on
+      gateway reports 0 — and skips this check (its first-boot garbage
+      is caught by the jump check instead).
+    - physically impossible values (temp outside -40..85C, humidity
+      outside 0..100%). Humidity of exactly 0% is rejected too — the
+      dew-point math treats it as missing anyway.
+    - implausible jumps vs the node's last accepted reading. A single
+      spike is discarded; two consecutive readings that agree with each
+      other are accepted as a real step change (e.g. a node moved to a
+      new spot), so a genuine move is delayed one cycle, never rejected
+      forever.
+    NaN/None readings pass through untouched — they are the "sensor
+    dead" signal, stored as NULL and skipped by the average.
+    Returns (accepted, reason); reason is "" when accepted.
+    """
+
+    def __init__(self, config=None):
+        cfg = (config or {}).get("data_quality", {})
+        self.max_jump_c = cfg.get("max_jump_c", 10.0)
+        self._last = {}     # node_id -> (temp_c, humidity) last accepted
+        self._pending = {}  # node_id -> (temp_c, humidity) rejected-for-jump
+        self._boot = {}     # node_id -> last boot_count
+
+    def check(self, node_id, temp_c, humidity, boot_count=None):
+        # Whether this is the first reading after a (re)boot. The counter
+        # drops on power-on (RTC memory clears) or is new to us.
+        is_boot = False
+        if boot_count is not None and boot_count != 0:
+            last_boot = self._boot.get(node_id)
+            is_boot = last_boot is None or boot_count <= last_boot
+        # NaN/None is the dead-sensor signal, not garbage — pass it on.
+        # It still counts as a reading, so record the boot count.
+        if temp_c is None or humidity is None:
+            if boot_count is not None and boot_count != 0:
+                self._boot[node_id] = boot_count
+            return True, ""
+        if math.isnan(temp_c) or math.isnan(humidity):
+            if boot_count is not None and boot_count != 0:
+                self._boot[node_id] = boot_count
+            return True, ""
+        # The first numeric reading after a (re)boot is often garbage.
+        # Record the new counter so the next wake isn't flagged too.
+        if is_boot:
+            self._boot[node_id] = boot_count
+            return False, "first reading after boot"
+        # Physically impossible values. A rejection here does NOT advance
+        # the boot record — otherwise a repeat of the same reading (same
+        # boot_count) would look like another boot.
+        if not (TEMP_MIN_C <= temp_c <= TEMP_MAX_C):
+            return False, f"temp {temp_c:.1f}C outside {TEMP_MIN_C:.0f}..{TEMP_MAX_C:.0f}C"
+        if not (0 < humidity <= 100):
+            return False, f"humidity {humidity:.1f}% outside 0..100%"
+        # Implausible jump vs the last accepted reading.
+        last = self._last.get(node_id)
+        if last is not None and abs(temp_c - last[0]) > self.max_jump_c:
+            pending = self._pending.get(node_id)
+            if pending is not None and abs(temp_c - pending[0]) <= self.max_jump_c:
+                # Two in a row agree — a real step change, not a spike.
+                self._pending.pop(node_id, None)
+                self._last[node_id] = (temp_c, humidity)
+                if boot_count is not None and boot_count != 0:
+                    self._boot[node_id] = boot_count
+                return True, ""
+            self._pending[node_id] = (temp_c, humidity)
+            return False, (f"temp jump {last[0]:.1f}C -> {temp_c:.1f}C "
+                        f"(>{self.max_jump_c:.1f}C in one cycle)")
+        self._pending.pop(node_id, None)
+        self._last[node_id] = (temp_c, humidity)
+        if boot_count is not None and boot_count != 0:
+            self._boot[node_id] = boot_count
+        return True, ""
 
 class NodeAverage:
     """Rolling average for one node, over the last N readings"""

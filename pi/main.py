@@ -17,7 +17,7 @@ import yaml
 import paho.mqtt.client as mqtt
 
 from database import Database
-from recommendation import Recommender
+from recommendation import ReadingFilter, Recommender
 
 from notifier import send_flip, send_notification
 import os
@@ -59,6 +59,14 @@ def on_message(client, userdata, msg):
     if userdata["db"].is_hidden(node_id):
         userdata["db"].unhide_node(node_id)
         print(f"Re-added {node_id} — it reported again after being removed")
+
+    accepted, reason = userdata["filter"].check(
+        node_id, payload.get("temp_c"), payload.get("humidity"),
+        payload.get("boot_count"),
+    )
+    if not accepted:
+        print(f"Ignoring {node_id} reading ({reason}): {msg.payload.decode()}")
+        return
 
     userdata["db"].insert_reading(
         node_id,
@@ -186,16 +194,16 @@ def main():
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
     recommender = Recommender(config)
+    reading_filter = ReadingFilter(config)
 
     ntfy_cfg = config.get("ntfy", {})
     ntfy_cfg["topic"] = os.environ.get("NTFY_TOPIC", "")
 
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED"})
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {})})
+    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter})
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.
