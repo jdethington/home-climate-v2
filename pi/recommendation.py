@@ -121,6 +121,99 @@ class ReadingFilter:
             self._boot[node_id] = boot_count
         return True, ""
 
+class SuspectDetector:
+    """Flag sensors that report but read wrong (issue #52, part b).
+
+    A suspect sensor is flagged, never excluded — its readings stay
+    in the average. The dashboard shows the flag so a human can
+    investigate (sun on the sensor, a dying DHT, a moved node).
+
+    - Indoor majority vote: with 3+ indoor nodes, one that reads
+      more than suspect_indoor_c away from the average of the others
+      is suspect.
+    - Outdoor pair + NWS: the two outdoor nodes disagreeing by more
+      than suspect_outdoor_c are both suspect, unless the NWS forecast
+      clearly sides with one (within suspect_nws_c of it).
+    - Stuck: a node whose temp hasn't moved more than suspect_stuck_c
+      over suspect_stuck_hours is suspect. (A DHT11 steps in whole
+      degrees, so a healthy one can sit on one value for hours in a
+      steady room — the window is long on purpose.)
+    """
+
+    def __init__(self, config=None):
+        dq = (config or {}).get("data_quality", {})
+        self.indoor_threshold_c = dq.get("suspect_indoor_c", 3.0)
+        self.outdoor_threshold_c = dq.get("suspect_outdoor_c", 8.0)
+        self.nws_threshold_c = dq.get("suspect_nws_c", 10.0)
+        self.stuck_hours = dq.get("suspect_stuck_hours", 12)
+        self.stuck_tolerance_c = dq.get("suspect_stuck_c", 0.2)
+        self._stuck = {}  # node_id -> (temp_c, run_start_monotonic)
+
+    def check(self, node_temps, nws_temp_c=None, now=None):
+        """Return {node_id: reason} for suspect nodes.
+
+        node_temps maps node_id -> temp_c for nodes with a fresh
+        average. nws_temp_c is the NWS forecast temp (None if
+        unavailable). now is monotonic seconds (for tests).
+        """
+        if now is None:
+            now = time.monotonic()
+        # A node that stopped reporting drops out of the stuck run —
+        # silence is the health checker's job, not this one.
+        for node_id in list(self._stuck):
+            if node_id not in node_temps:
+                del self._stuck[node_id]
+        suspects = {}
+        indoor = {k: v for k, v in node_temps.items() if k.startswith("indoor")}
+        outdoor = {k: v for k, v in node_temps.items() if k.startswith("outdoor")}
+        if len(indoor) >= 3:
+            for node_id, temp in indoor.items():
+                others = [t for k, t in indoor.items() if k != node_id]
+                others_avg = sum(others) / len(others)
+                if abs(temp - others_avg) > self.indoor_threshold_c:
+                    suspects[node_id] = (
+                        f"reads {temp:.1f}C but the other indoor sensors "
+                        f"read {others_avg:.1f}C"
+                    )
+        if len(outdoor) == 2:
+            (id1, t1), (id2, t2) = sorted(outdoor.items())
+            if abs(t1 - t2) > self.outdoor_threshold_c:
+                if nws_temp_c is not None:
+                    d1 = abs(t1 - nws_temp_c)
+                    d2 = abs(t2 - nws_temp_c)
+                    if d1 <= self.nws_threshold_c and d2 > self.nws_threshold_c:
+                        suspects[id2] = (
+                            f"reads {t2:.1f}C but NWS says {nws_temp_c:.1f}C"
+                        )
+                    elif d2 <= self.nws_threshold_c and d1 > self.nws_threshold_c:
+                        suspects[id1] = (
+                            f"reads {t1:.1f}C but NWS says {nws_temp_c:.1f}C"
+                        )
+                    else:
+                        suspects[id1] = (
+                            f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                        )
+                        suspects[id2] = (
+                            f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                        )
+                else:
+                    suspects[id1] = (
+                        f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                    )
+                    suspects[id2] = (
+                        f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                    )
+        for node_id, temp in node_temps.items():
+            run = self._stuck.get(node_id)
+            if run is None or abs(temp - run[0]) > self.stuck_tolerance_c:
+                self._stuck[node_id] = (temp, now)
+            elif now - run[1] >= self.stuck_hours * 3600:
+                suspects[node_id] = (
+                    f"stuck at {temp:.1f}C for {self.stuck_hours}h+"
+                )
+        return suspects
+
+
 class NodeAverage:
     """Rolling average for one node, over the last N readings.
 
@@ -213,6 +306,21 @@ class Recommender:
         temps = sum(temps) / len(temps)
         hums = sum(hums) / len(hums)
         return temps, hums, dew_point(temps, hums)
+
+    def node_averages(self, hidden=frozenset(), now=None):
+        """{node_id: temp_c} for nodes with a fresh average.
+
+        Used by the suspect detector. Hidden nodes are skipped.
+        """
+        out = {}
+        for group in (self.indoor, self.outdoor):
+            for node_id, avg in group.items():
+                if node_id in hidden:
+                    continue
+                a = avg.average(now=now)
+                if a is not None:
+                    out[node_id] = a[0]
+        return out
 
     def recommend(self, hidden=frozenset(), now=None):
         """Return (state, reasons): the verdict and why, in plain words."""

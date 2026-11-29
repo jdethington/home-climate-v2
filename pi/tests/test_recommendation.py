@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from recommendation import Recommender, NodeAverage, dew_point, ReadingFilter
+from recommendation import dew_point, NodeAverage, Recommender, ReadingFilter, SuspectDetector
 
 
 # --- dew point (Magnus formula) ---
@@ -290,3 +290,88 @@ def test_nan_does_not_refresh():
     r.update("outdoor1", float("nan"), float("nan"), ts=10 * 60)
     state, _ = r.recommend(now=16 * 60)
     assert state == "CLOSED"
+
+# --- module 3: suspect detection (#52) ---
+
+def make_detector(**overrides):
+    cfg = {"data_quality": {
+        "suspect_indoor_c": 3.0,
+        "suspect_outdoor_c": 8.0,
+        "suspect_nws_c": 10.0,
+        "suspect_stuck_hours": 12,
+        "suspect_stuck_c": 0.2,
+    }}
+    cfg["data_quality"].update(overrides)
+    return SuspectDetector(cfg)
+
+def test_indoor_majority_vote_flags_outlier():
+    d = make_detector()
+    suspects = d.check({"indoor0": 22.0, "indoor1": 22.5, "indoor2": 27.0}, now=0)
+    assert "indoor2" in suspects
+    assert "indoor0" not in suspects and "indoor1" not in suspects
+
+def test_indoor_vote_needs_three_nodes():
+    d = make_detector()
+    assert d.check({"indoor0": 22.0, "indoor1": 27.0}, now=0) == {}
+
+def test_indoor_vote_tolerates_small_spread():
+    d = make_detector()
+    assert d.check({"indoor0": 22.0, "indoor1": 22.5, "indoor2": 23.0}, now=0) == {}
+
+def test_outdoor_pair_disagree_flags_both_without_nws():
+    d = make_detector()
+    suspects = d.check({"outdoor1": 20.0, "outdoor2": 30.0}, now=0)
+    assert "outdoor1" in suspects and "outdoor2" in suspects
+
+def test_outdoor_nws_arbitration_flags_the_wrong_one():
+    d = make_detector()
+    suspects = d.check({"outdoor1": 20.0, "outdoor2": 35.0}, nws_temp_c=21.0, now=0)
+    assert "outdoor2" in suspects and "outdoor1" not in suspects
+
+def test_outdoor_nws_ambiguous_flags_both():
+    d = make_detector()
+    suspects = d.check({"outdoor1": 20.0, "outdoor2": 30.0}, nws_temp_c=21.0, now=0)
+    assert "outdoor1" in suspects and "outdoor2" in suspects
+
+def test_outdoor_pair_agreeing_is_fine():
+    d = make_detector()
+    assert d.check({"outdoor1": 20.0, "outdoor2": 21.0}, nws_temp_c=21.0, now=0) == {}
+
+def test_stuck_sensor_flagged_after_window():
+    d = make_detector()
+    suspects = {}
+    for h in range(13):
+        suspects = d.check({"indoor1": 22.0}, now=h * 3600)
+    assert "indoor1" in suspects
+
+def test_stuck_sensor_not_flagged_before_window():
+    d = make_detector()
+    suspects = {}
+    for h in range(6):
+        suspects = d.check({"indoor1": 22.0}, now=h * 3600)
+    assert "indoor1" not in suspects
+
+def test_stuck_run_resets_on_change():
+    d = make_detector()
+    for h in range(11):
+        d.check({"indoor1": 22.0}, now=h * 3600)
+    d.check({"indoor1": 23.0}, now=11 * 3600)
+    suspects = d.check({"indoor1": 23.0}, now=12 * 3600)
+    assert "indoor1" not in suspects
+
+def test_node_averages_returns_fresh_temps():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
+    assert r.node_averages(now=0) == {"indoor1": 24.0, "outdoor1": 20.0}
+    assert r.node_averages(now=16 * 60) == {}
+
+def test_suspect_readings_stay_in_average():
+    # The detector only flags — it never removes a reading. The zone
+    # average still includes the outlier node's value.
+    r = make_recommender()
+    r.update("indoor0", 22.0, 50.0, ts=0)
+    r.update("indoor1", 22.5, 50.0, ts=0)
+    r.update("indoor2", 27.0, 50.0, ts=0)
+    avg = r._zone_average(r.indoor, now=0)
+    assert avg is not None and abs(avg[0] - 23.83) < 0.01

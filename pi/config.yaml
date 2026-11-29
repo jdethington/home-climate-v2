@@ -16,6 +16,11 @@ recommendation:
 data_quality:
   max_jump_c: 10.0
   max_age_minutes: 15
+  suspect_indoor_c: 3.0
+  suspect_outdoor_c: 8.0
+  suspect_nws_c: 10.0
+  suspect_stuck_hours: 12
+  suspect_stuck_c: 0.2
 
 database:
   path: "homeclimate.db"

@@ -11,23 +11,38 @@ service (pi/homeclimate.service).
 
 import json
 import time
-from datetime import datetime
-
+from datetime import datetime, timezone
 import yaml
 import paho.mqtt.client as mqtt
 
 from database import Database
-from recommendation import ReadingFilter, Recommender
+from recommendation import ReadingFilter, Recommender, SuspectDetector
 
 from notifier import send_flip, send_notification
 import os
 
 import threading
 from nws_alerts import fetch_dust_alerts
+from nws_forecast import get_forecast_temp_c
 
 def load_config(path="config.yaml"):
     with open(path) as f:
         return yaml.safe_load(f)
+
+def save_suspects(path, suspects):
+    """Write the current suspect flags for the dashboard (issue #52).
+
+    {node_id: reason} plus a timestamp. Failures just print — a
+    missing flag file is not worth crashing the logging service over.
+    """
+    try:
+        with open(path, "w") as f:
+            json.dump(
+                {"updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "suspects": suspects},
+                f,
+            )
+    except OSError as e:
+        print(f"Could not write {path}: {e}")
 
 def on_connect(client, userdata, flags, reason_code, properties=None):
     print(f"Connected to broker: {reason_code}")
@@ -79,10 +94,19 @@ def on_message(client, userdata, msg):
     userdata["recommender"].update(
         node_id, payload.get("temp_c"), payload.get("humidity")
     )
-    verdict, reasons = userdata["recommender"].recommend(
-        hidden=userdata["db"].get_hidden_nodes()
-    )
+    hidden = userdata["db"].get_hidden_nodes()
+    verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
     userdata["db"].set_latest_recommendation(verdict, reasons)
+    # Suspect detection (issue #52, module 3): flag sensors that read
+    # wrong. The flags go to suspect_state.json for the dashboard.
+    # Readings are never excluded from the average.
+    node_temps = userdata["recommender"].node_averages(hidden=hidden)
+    suspects = userdata["detector"].check(
+        node_temps, nws_temp_c=get_forecast_temp_c()
+    )
+    if suspects != userdata.get("last_suspects"):
+        save_suspects("suspect_state.json", suspects)
+        userdata["last_suspects"] = suspects
 
     if verdict != userdata["last_verdict"]:
         userdata["db"].insert_event(
@@ -194,6 +218,7 @@ def main():
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
     recommender = Recommender(config)
+    detector = SuspectDetector(config)
     reading_filter = ReadingFilter(config)
 
     ntfy_cfg = config.get("ntfy", {})
@@ -203,7 +228,7 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter})
+    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None})
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.
