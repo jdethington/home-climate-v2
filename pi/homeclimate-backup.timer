@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Home Climate backup nightly at 2 AM
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+Unit=homeclimate-backup.service
+
+[Install]
+WantedBy=timers.target

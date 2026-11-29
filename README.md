@@ -107,6 +107,50 @@ add it with `sudo systemctl edit homeclimate-healthcheck`:
 Environment=NTFY_TOPIC=<same value as the homeclimate override>
 ```
 
+## Pi backup (#53)
+
+All history lives in one SQLite file on the Pi's SD card. `pi/backup.py`
+runs nightly at 2 AM from a systemd timer (`homeclimate-backup.service` +
+`homeclimate-backup.timer`) and snapshots the database with SQLite's
+online backup API — a consistent copy even while the logging service is
+writing — then gzips it and copies `config.yaml` alongside. Each backup
+is a complete snapshot of the whole database, not an incremental: the
+gzipped file is only ~450 KB, so a month of nightly backups is ~14 MB.
+
+Destinations are a config list (`backup.destinations` in `config.yaml`):
+`rclone:drive:homeclimate-backups` uploads to Google Drive via rclone
+(a personal OAuth client — rclone's shared client ID is being retired
+during 2026 — configured as the `drive` remote; its token lives in
+`~/.config/rclone/rclone.conf`, outside the repo). A plain path
+(e.g. `/media/piadmin/USB/backups`) copies to a local drive, but only
+if the directory exists — an unmounted USB is skipped, never copied
+onto the SD card.
+
+Retention is by age: 7 days locally (`backup.keep_local_days`), 30 days
+on Drive (`backup.keep_cloud_days`). Local pruning matches the timestamp
+in the filename; cloud pruning is `rclone delete --min-age 30d` (by the
+remote file's modified time, which is the backup time). Old backups are
+pruned on every run, or alone with `python backup.py --prune-only`
+(`--dry-run` previews it).
+
+To restore a backup, download it and restore to a temp database first,
+never straight over the live file:
+```
+rclone copy drive:homeclimate-backups/homeclimate-.db.gz /tmp/
+python backup.py --restore /tmp/homeclimate-.db.gz --to /tmp/restored.db
+sqlite3 /tmp/restored.db "SELECT COUNT(*), MAX(ts) FROM readings;"
+```
+
+`--restore` verifies the file first (gzip + `PRAGMA integrity_check`)
+and refuses to write a bad backup. It works even if `config.yaml` is
+gone. To put a verified restore into service, stop the logging service
+first (it holds the database open), swap the file, and restart:
+```
+cd ~/home-climate-v2/pi
+sudo systemctl stop homeclimate
+cp /tmp/restored.db homeclimate.db
+sudo systemctl start homeclimate
+```
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway)
@@ -116,7 +160,6 @@ Environment=NTFY_TOPIC=<same value as the homeclimate override>
 - `homeclimate/alerts` — current active dust alerts (retained JSON)
 - `homeclimate/gateway/cmd` — commands for the gateway itself (e.g. `{"forget": "<node-id>"}`)
 - `homeclimate/pairing` — node pairing announcements (issue #21)
-
 
 ## Node payload (ESP-NOW binary struct)
 
