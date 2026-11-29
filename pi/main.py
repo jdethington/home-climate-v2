@@ -225,7 +225,7 @@ def main():
     try:
         config = load_config()
     except ConfigError as e:
-        print(f"Configuration error: {e}", flush=True)
+        print(f"Config error: {e}", flush=True)
         raise SystemExit(1)
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
