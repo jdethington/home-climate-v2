@@ -1,14 +1,15 @@
 """Tests for the backup script (issue #53)."""
 
 import gzip
-import sqlite3
 import os
+import pytest
+import sqlite3
 from datetime import datetime, timezone
 
 from backup import (
     timestamp_now, backup_database, gzip_file, backup_config,
     upload_to_destination, run_backup,
-    parse_backup_timestamp, prune_local_dir, prune_remote,
+    parse_backup_timestamp, prune_local_dir, prune_remote, restore_backup
 )
 
 NOW = datetime(2026, 11, 26, 2, 0, tzinfo=timezone.utc)
@@ -16,9 +17,9 @@ NOW = datetime(2026, 11, 26, 2, 0, tzinfo=timezone.utc)
 
 def make_test_db(path):
     conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE readings (node_id TEXT, temp_c REAL)")
-    conn.execute("INSERT INTO readings VALUES ('indoor1', 21.5)")
-    conn.execute("INSERT INTO readings VALUES ('outdoor1', 15.0)")
+    conn.execute("CREATE TABLE readings (node_id TEXT, temp_c REAL, ts TEXT)")
+    conn.execute("INSERT INTO readings VALUES ('indoor1', 21.5, '2026-11-26T02:00:00+00:00')")
+    conn.execute("INSERT INTO readings VALUES ('outdoor1', 15.0, '2026-11-26T02:05:00+00:00')")
     conn.commit()
     conn.close()
 
@@ -185,3 +186,36 @@ def test_run_backup_prunes_staging(tmp_path):
     assert (staging / "homeclimate-2026-11-26T020000Z.db.gz").exists()
     assert (staging / "config-2026-11-26T020000Z.yaml").exists()
     assert len(uploaded) == 2
+
+
+def test_restore_backup_round_trip(tmp_path):
+    db = tmp_path / "homeclimate.db"
+    make_test_db(str(db))
+    gz = tmp_path / "homeclimate-2026-11-26T020000Z.db.gz"
+    gzip_file(str(db), str(gz))
+    dest = tmp_path / "restored.db"
+    rows, latest = restore_backup(str(gz), str(dest))
+    assert rows == 2
+    assert latest == "2026-11-26T02:05:00+00:00"
+    conn = sqlite3.connect(str(dest))
+    assert conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0] == 2
+    conn.close()
+
+
+def test_restore_backup_rejects_invalid_db(tmp_path):
+    bad_gz = tmp_path / "bad.db.gz"
+    with gzip.open(str(bad_gz), "wb") as f:
+        f.write(b"this is not a sqlite database")
+    dest = tmp_path / "restored.db"
+    with pytest.raises(sqlite3.DatabaseError):
+        restore_backup(str(bad_gz), str(dest))
+    assert not dest.exists()
+
+
+def test_restore_backup_rejects_corrupt_gzip(tmp_path):
+    bad_gz = tmp_path / "bad.db.gz"
+    bad_gz.write_bytes(b"not gzip at all")
+    dest = tmp_path / "restored.db"
+    with pytest.raises(gzip.BadGzipFile):
+        restore_backup(str(bad_gz), str(dest))
+    assert not dest.exists()

@@ -11,6 +11,8 @@ never deletes the local staging copy.
 Old backups are pruned on every run: local staging and local destinations
 keep keep_local_days (7), cloud remotes keep keep_cloud_days (30) via
 `rclone delete --min-age`. `--prune-only` runs just the prune.
+`--restore FILE --to PATH` restores a gzipped backup after verifying it
+(gzip + PRAGMA integrity_check); it works even without config.yaml.
 """
 
 import argparse
@@ -179,7 +181,7 @@ def prune_backups(config, now=None, dry_run=False):
 
 
 def run_backup(config, config_path=DEFAULT_CONFIG_PATH, now=None, dry_run=False):
-    """One backup cycle: snapshot, gzip, config copy, upload each file."""
+    """One backup cycle: snapshot, gzip, config copy, upload each file, prune old backups."""
     backup_cfg = config.get("backup", {})
     local_dir = backup_cfg.get("local_dir", "backups")
     db_path = config.get("database", {}).get("path", "homeclimate.db")
@@ -208,6 +210,36 @@ def run_backup(config, config_path=DEFAULT_CONFIG_PATH, now=None, dry_run=False)
     prune_backups(config, now=now)
     return uploaded
 
+def restore_backup(backup_gz_path, dest_path):
+    """Restore a gzipped backup to dest_path. Returns (rows, latest_ts).
+
+    Decompresses to a temp file, verifies it opens as SQLite and passes
+    PRAGMA integrity_check, then moves it into place. A failed restore
+    never leaves a partial file at dest_path. The live database is never
+    touched unless dest_path IS the live path — stop the homeclimate
+    service first in that case.
+    """
+    tmp_path = dest_path + ".tmp"
+    try:
+        with gzip.open(backup_gz_path, "rb") as f_in, open(tmp_path, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        conn = sqlite3.connect(tmp_path)
+        try:
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise ValueError(f"integrity check failed: {integrity}")
+            rows = conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+            latest = conn.execute("SELECT MAX(ts) FROM readings").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+    os.replace(tmp_path, dest_path)
+    print(f"backup: restored {backup_gz_path} -> {dest_path} "
+          f"({rows} readings, latest {latest})")
+    return rows, latest
 
 def load_config(path=DEFAULT_CONFIG_PATH):
     with open(path) as f:
@@ -220,8 +252,17 @@ def main():
     parser.add_argument("--dry-run", action="store_true",
                         help="Print what would be backed up; write and upload nothing.")
     parser.add_argument("--prune-only", action="store_true",
-                    help="Only prune old backups; stage and upload nothing.")
+                        help="Only prune old backups; stage and upload nothing.")
+    parser.add_argument("--restore", metavar="FILE",
+                        help="Restore a gzipped backup FILE to the path given by --to.")
+    parser.add_argument("--to", metavar="PATH", default=None,
+                        help="Destination path for --restore.")
     args = parser.parse_args()
+    if args.restore:
+        if not args.to:
+            parser.error("--restore requires --to")
+        restore_backup(args.restore, args.to)
+        return
     config = load_config(args.config)
     if args.prune_only:
         prune_backups(config, dry_run=args.dry_run)
