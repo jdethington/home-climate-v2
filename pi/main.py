@@ -12,7 +12,6 @@ service (pi/homeclimate.service).
 import json
 import time
 from datetime import datetime, timezone
-from xmlrpc import client
 import yaml
 import paho.mqtt.client as mqtt
 
@@ -106,7 +105,7 @@ def on_message(client, userdata, msg):
         node_id, temp_c, humidity
     )
     hidden = userdata["db"].get_hidden_nodes()
-    
+
     verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
     userdata["db"].set_latest_recommendation(verdict, reasons)
     # Suspect detection (issue #52, module 3): flag sensors that read

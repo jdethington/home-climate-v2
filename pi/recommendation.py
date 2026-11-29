@@ -14,7 +14,12 @@ the verdict. A zone with no fresh readings fails CLOSED instead of
 holding the last verdict.
 
 Also hosts ReadingFilter (issue #52a): Pi-side sanity checks that keep
-garbage readings out of the database and the average.
+garbage readings out of the database and the average. SuspectDetector 
+(issue #52b) flags sensors that read wrong, so the dashboard can show 
+a warning and a human can investigate (sun on the sensor, a dying DHT, 
+a moved node). Suspect nodes are never excluded from the average, just 
+flagged. apply_calibration() applies a per-node temp offset 
+(config: calibration) at ingestion.
 
 """
 
@@ -53,6 +58,7 @@ def apply_calibration(calibration, node_id, temp_c):
         return float(temp_c) + float(offset)
     except (TypeError, ValueError):
         return temp_c
+
 
 class ReadingFilter:
     """Pi-side sanity filter for incoming readings (issue #52a).
@@ -134,6 +140,7 @@ class ReadingFilter:
         if boot_count is not None and boot_count != 0:
             self._boot[node_id] = boot_count
         return True, ""
+
 
 class SuspectDetector:
     """Flag sensors that report but read wrong (issue #52, part b).
@@ -262,7 +269,8 @@ class NodeAverage:
         temp = sum(r[1] for r in self.readings) / n
         hum = sum(r[2] for r in self.readings) / n
         return temp, hum, dew_point(temp, hum)
-    
+
+
 class Recommender:
     """OPEN/CLOSED verdict from indoor vs outdoor averages.
 
