@@ -2,11 +2,13 @@
 
 import gzip
 import sqlite3
+import os
 from datetime import datetime, timezone
 
 from backup import (
     timestamp_now, backup_database, gzip_file, backup_config,
     upload_to_destination, run_backup,
+    parse_backup_timestamp, prune_local_dir, prune_remote,
 )
 
 NOW = datetime(2026, 11, 26, 2, 0, tzinfo=timezone.utc)
@@ -97,4 +99,89 @@ def test_run_backup_full_cycle(tmp_path):
     assert (staging / "config-2026-11-26T020000Z.yaml").exists()
     assert (dest / "homeclimate-2026-11-26T020000Z.db.gz").exists()
     assert (dest / "config-2026-11-26T020000Z.yaml").exists()
+    assert len(uploaded) == 2
+
+
+def test_parse_backup_timestamp():
+    assert parse_backup_timestamp("homeclimate-2026-11-28T014209Z.db.gz") == datetime(2026, 11, 28, 1, 42, 9, tzinfo=timezone.utc)
+    assert parse_backup_timestamp("config-2026-11-28T235435Z.yaml") == datetime(2026, 11, 28, 23, 54, 35, tzinfo=timezone.utc)
+    assert parse_backup_timestamp("notes.txt") is None
+    assert parse_backup_timestamp("homeclimate.db") is None
+
+
+def test_prune_local_dir_deletes_old_keeps_new(tmp_path):
+    old_db = tmp_path / "homeclimate-2026-10-01T000000Z.db.gz"
+    old_cfg = tmp_path / "config-2026-10-15T000000Z.yaml"
+    new_db = tmp_path / "homeclimate-2026-11-26T020000Z.db.gz"
+    new_cfg = tmp_path / "config-2026-11-26T020000Z.yaml"
+    notes = tmp_path / "notes.txt"
+    for p in (old_db, old_cfg, new_db, new_cfg, notes):
+        p.write_bytes(b"x")
+    deleted = prune_local_dir(str(tmp_path), 7, now=NOW)
+    assert sorted(deleted) == ["config-2026-10-15T000000Z.yaml",
+                               "homeclimate-2026-10-01T000000Z.db.gz"]
+    assert not old_db.exists() and not old_cfg.exists()
+    assert new_db.exists() and new_cfg.exists() and notes.exists()
+
+
+def test_prune_local_dir_dry_run_deletes_nothing(tmp_path):
+    old = tmp_path / "homeclimate-2026-10-01T000000Z.db.gz"
+    old.write_bytes(b"x")
+    deleted = prune_local_dir(str(tmp_path), 7, now=NOW, dry_run=True)
+    assert deleted == ["homeclimate-2026-10-01T000000Z.db.gz"]
+    assert old.exists()
+
+
+def test_prune_remote_uses_min_age(monkeypatch):
+    calls = []
+
+    class Result:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, capture_output=None, text=None):
+        calls.append(cmd)
+        return Result()
+
+    monkeypatch.setattr("backup.subprocess.run", fake_run)
+    assert prune_remote("drive:homeclimate-backups", 30) is True
+    assert calls == [["rclone", "delete", "--min-age", "30d",
+                      "drive:homeclimate-backups"]]
+
+
+def test_backup_config_mtime_is_backup_time(tmp_path):
+    src = tmp_path / "config.yaml"
+    src.write_text("database:\n  path: homeclimate.db\n")
+    old = 1_700_000_000  # Nov 2023, long before any backup
+    os.utime(str(src), (old, old))
+    dst = tmp_path / "config-2026.yaml"
+    backup_config(str(src), str(dst))
+    assert dst.read_text() == src.read_text()
+    assert dst.stat().st_mtime > src.stat().st_mtime
+
+
+def test_run_backup_prunes_staging(tmp_path):
+    db = tmp_path / "homeclimate.db"
+    make_test_db(str(db))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("database:\n  path: homeclimate.db\n")
+    dest = tmp_path / "usb"
+    dest.mkdir()
+    staging = tmp_path / "backups"
+    staging.mkdir()
+    old = staging / "homeclimate-2026-10-01T000000Z.db.gz"
+    old.write_bytes(b"x")
+    config = {
+        "database": {"path": str(db)},
+        "backup": {
+            "local_dir": str(staging),
+            "keep_local_days": 7,
+            "keep_cloud_days": 30,
+            "destinations": [str(dest)],
+        },
+    }
+    uploaded = run_backup(config, config_path=str(cfg), now=NOW)
+    assert not old.exists()
+    assert (staging / "homeclimate-2026-11-26T020000Z.db.gz").exists()
+    assert (staging / "config-2026-11-26T020000Z.yaml").exists()
     assert len(uploaded) == 2
