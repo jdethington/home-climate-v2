@@ -39,6 +39,20 @@ def dew_point(temp_c, humidity):
 TEMP_MIN_C = -40.0
 TEMP_MAX_C = 85.0
 
+def apply_calibration(calibration, node_id, temp_c):
+    """Apply a per-node temp calibration offset in °C (issue #52).
+
+    calibration maps node_id -> offset. Returns temp_c unchanged when
+    it is None (missing) or when no offset is configured for the node.
+    NaN passes through unchanged (a dead-sensor signal, not a reading).
+    """
+    if temp_c is None:
+        return None
+    offset = (calibration or {}).get(node_id, 0.0)
+    try:
+        return float(temp_c) + float(offset)
+    except (TypeError, ValueError):
+        return temp_c
 
 class ReadingFilter:
     """Pi-side sanity filter for incoming readings (issue #52a).
@@ -142,7 +156,7 @@ class SuspectDetector:
 
     def __init__(self, config=None):
         dq = (config or {}).get("data_quality", {})
-        self.indoor_threshold_c = dq.get("suspect_indoor_c", 3.0)
+        self.indoor_threshold_c = dq.get("suspect_indoor_c", 4.0)
         self.outdoor_threshold_c = dq.get("suspect_outdoor_c", 8.0)
         self.nws_threshold_c = dq.get("suspect_nws_c", 10.0)
         self.stuck_hours = dq.get("suspect_stuck_hours", 12)

@@ -16,11 +16,16 @@ recommendation:
 data_quality:
   max_jump_c: 10.0
   max_age_minutes: 15
-  suspect_indoor_c: 3.0
+  suspect_indoor_c: 4.0
   suspect_outdoor_c: 8.0
   suspect_nws_c: 10.0
   suspect_stuck_hours: 12
   suspect_stuck_c: 0.2
+
+calibration:
+  # Per-node temp offset in °C, added at ingestion (issue #52).
+  # indoor0 (gateway DHT11) reads ~3C high from board heat.
+  indoor0: -3.0
 
 database:
   path: "homeclimate.db"

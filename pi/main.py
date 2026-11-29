@@ -12,11 +12,12 @@ service (pi/homeclimate.service).
 import json
 import time
 from datetime import datetime, timezone
+from xmlrpc import client
 import yaml
 import paho.mqtt.client as mqtt
 
 from database import Database
-from recommendation import ReadingFilter, Recommender, SuspectDetector
+from recommendation import apply_calibration, ReadingFilter, Recommender, SuspectDetector
 
 from notifier import send_flip, send_notification
 import os
@@ -75,8 +76,18 @@ def on_message(client, userdata, msg):
         userdata["db"].unhide_node(node_id)
         print(f"Re-added {node_id} — it reported again after being removed")
 
+    # Per-node temp calibration (issue #52): correct a known bias
+    # (e.g. indoor0 reads ~3C high from gateway board heat) before
+    # filtering and storage, so the DB, the average, and the detector
+    # all see the corrected value. The journal line at the end of
+    # this function still prints the raw payload.
+    temp_c = apply_calibration(
+        userdata.get("calibration", {}), node_id, payload.get("temp_c")
+    )
+    humidity = payload.get("humidity")
+
     accepted, reason = userdata["filter"].check(
-        node_id, payload.get("temp_c"), payload.get("humidity"),
+        node_id, temp_c, humidity,
         payload.get("boot_count"),
     )
     if not accepted:
@@ -85,16 +96,17 @@ def on_message(client, userdata, msg):
 
     userdata["db"].insert_reading(
         node_id,
-        payload.get("temp_c"),
-        payload.get("humidity"),
+        temp_c,
+        humidity,
         payload.get("batt_v"),
         payload.get("fw_version"),
     )
     userdata["db"].clear_node_status(node_id)
     userdata["recommender"].update(
-        node_id, payload.get("temp_c"), payload.get("humidity")
+        node_id, temp_c, humidity
     )
     hidden = userdata["db"].get_hidden_nodes()
+    
     verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
     userdata["db"].set_latest_recommendation(verdict, reasons)
     # Suspect detection (issue #52, module 3): flag sensors that read
@@ -228,7 +240,7 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None})
+    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None, "calibration": config.get("calibration", {})})
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.

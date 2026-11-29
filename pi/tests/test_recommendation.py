@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from recommendation import dew_point, NodeAverage, Recommender, ReadingFilter, SuspectDetector
+from recommendation import apply_calibration, dew_point, NodeAverage, Recommender, ReadingFilter, SuspectDetector
 
 
 # --- dew point (Magnus formula) ---
@@ -375,3 +375,22 @@ def test_suspect_readings_stay_in_average():
     r.update("indoor2", 27.0, 50.0, ts=0)
     avg = r._zone_average(r.indoor, now=0)
     assert avg is not None and abs(avg[0] - 23.83) < 0.01
+
+
+# --- calibration offset (#52) ---
+
+def test_apply_calibration_applies_offset():
+    assert apply_calibration({"indoor0": -3.0}, "indoor0", 26.0) == pytest.approx(23.0)
+
+def test_apply_calibration_no_offset_for_unlisted_node():
+    assert apply_calibration({"indoor0": -3.0}, "indoor1", 22.5) == pytest.approx(22.5)
+
+def test_apply_calibration_empty_config():
+    assert apply_calibration({}, "indoor0", 26.0) == pytest.approx(26.0)
+    assert apply_calibration(None, "indoor0", 26.0) == pytest.approx(26.0)
+
+def test_apply_calibration_none_passes_through():
+    assert apply_calibration({"indoor0": -3.0}, "indoor0", None) is None
+
+def test_apply_calibration_nan_passes_through():
+    assert math.isnan(apply_calibration({"indoor0": -3.0}, "indoor0", float("nan")))
