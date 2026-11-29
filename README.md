@@ -135,6 +135,7 @@ pruned on every run, or alone with `python backup.py --prune-only`
 
 To restore a backup, download it and restore to a temp database first,
 never straight over the live file:
+
 ```
 rclone copy drive:homeclimate-backups/homeclimate-.db.gz /tmp/
 python backup.py --restore /tmp/homeclimate-.db.gz --to /tmp/restored.db
@@ -145,6 +146,7 @@ sqlite3 /tmp/restored.db "SELECT COUNT(*), MAX(ts) FROM readings;"
 and refuses to write a bad backup. It works even if `config.yaml` is
 gone. To put a verified restore into service, stop the logging service
 first (it holds the database open), swap the file, and restart:
+
 ```
 cd ~/home-climate-v2/pi
 sudo systemctl stop homeclimate
@@ -202,6 +204,14 @@ corrected value. The gateway's DHT11 reads ~3°C high from board
 heat; the offset corrects it. The journal still logs the raw
 payload. Tune it by editing config and restarting `homeclimate` —
 no reflash, no code change.
+
+## Config validation (#64)
+
+A mis-indented `config.yaml` killed the homeclimate service twice (issues #18 and #21) with a bare `KeyError`. Startup now validates the config up front and fails fast with one clear error naming every missing or wrong-typed key, instead of crashing mid-run.
+
+`pi/config.py` holds the schema and the loader. Keys fall into two tiers: **required** — the ones the code reads with bare `[]` access (`mqtt.host`, `mqtt.port`, `mqtt.topics`, `database.path`) — and **optional** — keys read with `.get()` defaults, where a present value of the wrong type is flagged but an absent key is fine. The validator collects every problem and reports them all at once, so one fix pass covers everything. It also checks that `mqtt.topics` is a non-empty list of strings, that `backup.destinations` (if present) is a list of strings, and that `calibration` (if present) maps node ids to numbers. A missing file, an empty file, or unparseable YAML is a clear error too.
+
+Both services use the shared loader: `main.py` and `dashboard.py` import `load_config` from `config.py`, and on a `ConfigError` they print the message (flushed, so it reaches the journal before the process exits) and exit 1. The other Pi scripts (`healthcheck.py`, `backup.py`) only read config with `.get()` defaults, so they keep their own tolerant loaders.
 
 ## MQTT topics
 
