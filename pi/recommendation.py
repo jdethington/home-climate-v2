@@ -7,9 +7,24 @@ Averages: v1 kept a 5-minute rolling average over 30-second readings
 (10 samples). v2 nodes send every 5 minutes, so a literal 5-minute
 window would hold a single reading. Instead the average covers the
 last N readings (config: average_readings, default 3 = 15 minutes).
+
+Readings older than max_age_minutes (config: data_quality, default 15)
+drop out of the average, so a node that stops reporting stops feeding
+the verdict. A zone with no fresh readings fails CLOSED instead of
+holding the last verdict.
+
+Also hosts ReadingFilter (issue #52a): Pi-side sanity checks that keep
+garbage readings out of the database and the average. SuspectDetector 
+(issue #52b) flags sensors that read wrong, so the dashboard can show 
+a warning and a human can investigate (sun on the sensor, a dying DHT, 
+a moved node). Suspect nodes are never excluded from the average, just 
+flagged. apply_calibration() applies a per-node temp offset 
+(config: calibration) at ingestion.
+
 """
 
 import math
+import time
 from collections import deque
 
 # Magnus formula for dew point (Celsius)
@@ -23,28 +38,238 @@ def dew_point(temp_c, humidity):
     alpha = (MAGNUS_A * temp_c) / (MAGNUS_B + temp_c) + math.log(humidity / 100.0)
     return (MAGNUS_B * alpha) / (MAGNUS_A - alpha)
 
+# Physical limits for a DHT reading (issue #52a). The DHT22 spans
+# -40..80C / 0..100% RH; the DHT11 is narrower (0..50C / 20..90%).
+# Anything outside -40..85C is not a real temperature in this house.
+TEMP_MIN_C = -40.0
+TEMP_MAX_C = 85.0
+
+def apply_calibration(calibration, node_id, temp_c):
+    """Apply a per-node temp calibration offset in °C (issue #52).
+
+    calibration maps node_id -> offset. Returns temp_c unchanged when
+    it is None (missing) or when no offset is configured for the node.
+    NaN passes through unchanged (a dead-sensor signal, not a reading).
+    """
+    if temp_c is None:
+        return None
+    offset = (calibration or {}).get(node_id, 0.0)
+    try:
+        return float(temp_c) + float(offset)
+    except (TypeError, ValueError):
+        return temp_c
+
+
+class ReadingFilter:
+    """Pi-side sanity filter for incoming readings (issue #52a).
+
+    Rejects (does not store, does not feed the recommender):
+    - the first reading after a (re)boot. The node's boot_count lives in
+      RTC memory, which clears on power-on, so a reboot shows up as the
+      counter dropping (or a node never seen before). The first DHT read
+      after power-on is often garbage (e.g. 0.2C / 0% on the gateway's
+      first boot). A boot_count of 0 means "no boot info" — the always-on
+      gateway reports 0 — and skips this check (its first-boot garbage
+      is caught by the jump check instead).
+    - physically impossible values (temp outside -40..85C, humidity
+      outside 0..100%). Humidity of exactly 0% is rejected too — the
+      dew-point math treats it as missing anyway.
+    - implausible jumps vs the node's last accepted reading. A single
+      spike is discarded; two consecutive readings that agree with each
+      other are accepted as a real step change (e.g. a node moved to a
+      new spot), so a genuine move is delayed one cycle, never rejected
+      forever.
+    NaN/None readings pass through untouched — they are the "sensor
+    dead" signal, stored as NULL and skipped by the average.
+    Returns (accepted, reason); reason is "" when accepted.
+
+    """
+
+    def __init__(self, config=None):
+        cfg = (config or {}).get("data_quality", {})
+        self.max_jump_c = cfg.get("max_jump_c", 10.0)
+        self._last = {}     # node_id -> (temp_c, humidity) last accepted
+        self._pending = {}  # node_id -> (temp_c, humidity) rejected-for-jump
+        self._boot = {}     # node_id -> last boot_count
+
+    def check(self, node_id, temp_c, humidity, boot_count=None):
+        # Whether this is the first reading after a (re)boot. The counter
+        # drops on power-on (RTC memory clears) or is new to us.
+        is_boot = False
+        if boot_count is not None and boot_count != 0:
+            last_boot = self._boot.get(node_id)
+            is_boot = last_boot is None or boot_count <= last_boot
+        # NaN/None is the dead-sensor signal, not garbage — pass it on.
+        # It still counts as a reading, so record the boot count.
+        if temp_c is None or humidity is None:
+            if boot_count is not None and boot_count != 0:
+                self._boot[node_id] = boot_count
+            return True, ""
+        if math.isnan(temp_c) or math.isnan(humidity):
+            if boot_count is not None and boot_count != 0:
+                self._boot[node_id] = boot_count
+            return True, ""
+        # The first numeric reading after a (re)boot is often garbage.
+        # Record the new counter so the next wake isn't flagged too.
+        if is_boot:
+            self._boot[node_id] = boot_count
+            return False, "first reading after boot"
+        # Physically impossible values. A rejection here does NOT advance
+        # the boot record — otherwise a repeat of the same reading (same
+        # boot_count) would look like another boot.
+        if not (TEMP_MIN_C <= temp_c <= TEMP_MAX_C):
+            return False, f"temp {temp_c:.1f}C outside {TEMP_MIN_C:.0f}..{TEMP_MAX_C:.0f}C"
+        if not (0 < humidity <= 100):
+            return False, f"humidity {humidity:.1f}% outside 0..100%"
+        # Implausible jump vs the last accepted reading.
+        last = self._last.get(node_id)
+        if last is not None and abs(temp_c - last[0]) > self.max_jump_c:
+            pending = self._pending.get(node_id)
+            if pending is not None and abs(temp_c - pending[0]) <= self.max_jump_c:
+                # Two in a row agree — a real step change, not a spike.
+                self._pending.pop(node_id, None)
+                self._last[node_id] = (temp_c, humidity)
+                if boot_count is not None and boot_count != 0:
+                    self._boot[node_id] = boot_count
+                return True, ""
+            self._pending[node_id] = (temp_c, humidity)
+            return False, (f"temp jump {last[0]:.1f}C -> {temp_c:.1f}C "
+                        f"(>{self.max_jump_c:.1f}C in one cycle)")
+        self._pending.pop(node_id, None)
+        self._last[node_id] = (temp_c, humidity)
+        if boot_count is not None and boot_count != 0:
+            self._boot[node_id] = boot_count
+        return True, ""
+
+
+class SuspectDetector:
+    """Flag sensors that report but read wrong (issue #52, part b).
+
+    A suspect sensor is flagged, never excluded — its readings stay
+    in the average. The dashboard shows the flag so a human can
+    investigate (sun on the sensor, a dying DHT, a moved node).
+
+    - Indoor majority vote: with 3+ indoor nodes, one that reads
+      more than suspect_indoor_c away from the average of the others
+      is suspect.
+    - Outdoor pair + NWS: the two outdoor nodes disagreeing by more
+      than suspect_outdoor_c are both suspect, unless the NWS forecast
+      clearly sides with one (within suspect_nws_c of it).
+    - Stuck: a node whose temp hasn't moved more than suspect_stuck_c
+      over suspect_stuck_hours is suspect. (A DHT11 steps in whole
+      degrees, so a healthy one can sit on one value for hours in a
+      steady room — the window is long on purpose.)
+    """
+
+    def __init__(self, config=None):
+        dq = (config or {}).get("data_quality", {})
+        self.indoor_threshold_c = dq.get("suspect_indoor_c", 4.0)
+        self.outdoor_threshold_c = dq.get("suspect_outdoor_c", 8.0)
+        self.nws_threshold_c = dq.get("suspect_nws_c", 10.0)
+        self.stuck_hours = dq.get("suspect_stuck_hours", 12)
+        self.stuck_tolerance_c = dq.get("suspect_stuck_c", 0.2)
+        self._stuck = {}  # node_id -> (temp_c, run_start_monotonic)
+
+    def check(self, node_temps, nws_temp_c=None, now=None):
+        """Return {node_id: reason} for suspect nodes.
+
+        node_temps maps node_id -> temp_c for nodes with a fresh
+        average. nws_temp_c is the NWS forecast temp (None if
+        unavailable). now is monotonic seconds (for tests).
+        """
+        if now is None:
+            now = time.monotonic()
+        # A node that stopped reporting drops out of the stuck run —
+        # silence is the health checker's job, not this one.
+        for node_id in list(self._stuck):
+            if node_id not in node_temps:
+                del self._stuck[node_id]
+        suspects = {}
+        indoor = {k: v for k, v in node_temps.items() if k.startswith("indoor")}
+        outdoor = {k: v for k, v in node_temps.items() if k.startswith("outdoor")}
+        if len(indoor) >= 3:
+            for node_id, temp in indoor.items():
+                others = [t for k, t in indoor.items() if k != node_id]
+                others_avg = sum(others) / len(others)
+                if abs(temp - others_avg) > self.indoor_threshold_c:
+                    suspects[node_id] = (
+                        f"reads {temp:.1f}C but the other indoor sensors "
+                        f"read {others_avg:.1f}C"
+                    )
+        if len(outdoor) == 2:
+            (id1, t1), (id2, t2) = sorted(outdoor.items())
+            if abs(t1 - t2) > self.outdoor_threshold_c:
+                if nws_temp_c is not None:
+                    d1 = abs(t1 - nws_temp_c)
+                    d2 = abs(t2 - nws_temp_c)
+                    if d1 <= self.nws_threshold_c and d2 > self.nws_threshold_c:
+                        suspects[id2] = (
+                            f"reads {t2:.1f}C but NWS says {nws_temp_c:.1f}C"
+                        )
+                    elif d2 <= self.nws_threshold_c and d1 > self.nws_threshold_c:
+                        suspects[id1] = (
+                            f"reads {t1:.1f}C but NWS says {nws_temp_c:.1f}C"
+                        )
+                    else:
+                        suspects[id1] = (
+                            f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                        )
+                        suspects[id2] = (
+                            f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                        )
+                else:
+                    suspects[id1] = (
+                        f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                    )
+                    suspects[id2] = (
+                        f"outdoor sensors disagree: {t1:.1f}C vs {t2:.1f}C"
+                    )
+        for node_id, temp in node_temps.items():
+            run = self._stuck.get(node_id)
+            if run is None or abs(temp - run[0]) > self.stuck_tolerance_c:
+                self._stuck[node_id] = (temp, now)
+            elif now - run[1] >= self.stuck_hours * 3600:
+                suspects[node_id] = (
+                    f"stuck at {temp:.1f}C for {self.stuck_hours}h+"
+                )
+        return suspects
+
+
 class NodeAverage:
-    """Rolling average for one node, over the last N readings"""
+    """Rolling average for one node, over the last N readings.
 
-    def __init__(self, window):
+    Readings older than max_age_seconds drop out, so a node that
+    stops reporting stops feeding the average.
+    """
+
+    def __init__(self, window, max_age_seconds=900):
         self.readings = deque(maxlen=window)
+        self.max_age_seconds = max_age_seconds
 
-    def add(self, temp_c, humidity):
+    def add(self, temp_c, humidity, ts=None):
         # Skip dead-sensor readings (NaN) so one bad reading doesn't ruin the average
         # the node is still alive, just blind
         if temp_c is None or humidity is None:
             return
         if math.isnan(temp_c) or math.isnan(humidity):
             return
-        self.readings.append((temp_c, humidity))
+        if ts is None:
+            ts = time.monotonic()
+        self.readings.append((ts, temp_c, humidity))
 
-    def average(self):
+    def average(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        cutoff = now - self.max_age_seconds
+        while self.readings and self.readings[0][0] < cutoff:
+            self.readings.popleft()
         if not self.readings:
             return None
         n = len(self.readings)
-        temp = sum(r[0] for r in self.readings) / n
-        hum = sum(r[1] for r in self.readings) / n
+        temp = sum(r[1] for r in self.readings) / n
+        hum = sum(r[2] for r in self.readings) / n
         return temp, hum, dew_point(temp, hum)
+
 
 class Recommender:
     """OPEN/CLOSED verdict from indoor vs outdoor averages.
@@ -61,6 +286,8 @@ class Recommender:
         self.hold_margin = cfg.get("hold_margin_c", 1.0)
         self.dewpoint_margin = cfg.get("dewpoint_margin_c", 1.0)
         self.window = cfg.get("average_readings", 3)
+        dq = (config or {}).get("data_quality", {})
+        self.max_age_seconds = dq.get("max_age_minutes", 15) * 60
         self.indoor = {}
         self.outdoor = {}
         self.state = "CLOSED"  # initial state
@@ -74,24 +301,24 @@ class Recommender:
         else:
             return None
 
-    def update(self, node_id, temp_c, humidity):
+    def update(self, node_id, temp_c, humidity, ts=None):
         group = self._group(node_id)
         if group is None:
             return
         avg = group.get(node_id)
         if avg is None:
-            avg = NodeAverage(self.window)
+            avg = NodeAverage(self.window, self.max_age_seconds)
             group[node_id] = avg
-        avg.add(temp_c, humidity)
+        avg.add(temp_c, humidity, ts=ts)
 
-    def _zone_average(self, group, hidden=frozenset()):
+    def _zone_average(self, group, hidden=frozenset(), now=None):
         """Average over all nodes in a zone (indoor or outdoor),
         skipping nodes the user removed."""
         temps, hums = [], []
         for node_id, avg in group.items():
             if node_id in hidden:
                 continue
-            a = avg.average()
+            a = avg.average(now=now)
             if a is None:
                 continue
             temps.append(a[0])
@@ -102,14 +329,37 @@ class Recommender:
         hums = sum(hums) / len(hums)
         return temps, hums, dew_point(temps, hums)
 
-    def recommend(self, hidden=frozenset()):
+    def node_averages(self, hidden=frozenset(), now=None):
+        """{node_id: temp_c} for nodes with a fresh average.
+
+        Used by the suspect detector. Hidden nodes are skipped.
+        """
+        out = {}
+        for group in (self.indoor, self.outdoor):
+            for node_id, avg in group.items():
+                if node_id in hidden:
+                    continue
+                a = avg.average(now=now)
+                if a is not None:
+                    out[node_id] = a[0]
+        return out
+
+    def recommend(self, hidden=frozenset(), now=None):
         """Return (state, reasons): the verdict and why, in plain words."""
-        indoor = self._zone_average(self.indoor, hidden)
-        outdoor = self._zone_average(self.outdoor, hidden)
+        indoor = self._zone_average(self.indoor, hidden, now=now)
+        outdoor = self._zone_average(self.outdoor, hidden, now=now)
         if indoor is None:
-            return self.state, ["waiting for indoor readings"]
+            was_open = self.state == "OPEN"
+            self.state = "CLOSED"
+            if was_open:
+                return "CLOSED", ["closing: no fresh indoor readings"]
+            return "CLOSED", ["no fresh indoor readings — staying closed"]
         if outdoor is None:
-            return self.state, ["waiting for outdoor readings"]
+            was_open = self.state == "OPEN"
+            self.state = "CLOSED"
+            if was_open:
+                return "CLOSED", ["closing: no fresh outdoor readings"]
+            return "CLOSED", ["no fresh outdoor readings — staying closed"]
         indoor_temp, indoor_hum, indoor_dp = indoor
         outdoor_temp, outdoor_hum, outdoor_dp = outdoor
         margin = indoor_temp - outdoor_temp

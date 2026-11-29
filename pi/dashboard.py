@@ -96,8 +96,13 @@ def api_status():
         new_devices = db.get_unnamed_devices()
         health_cfg = config.get("health", {})
         health_state = load_state(health_cfg.get("state_file", "health_state.json"))
+        try:
+            with open("suspect_state.json") as f:
+                suspects = json.load(f).get("suspects", {})
+        except (OSError, ValueError):
+            suspects = {}
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state}
+            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects}
         )
     finally:
         db.close()

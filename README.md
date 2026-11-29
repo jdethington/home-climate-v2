@@ -151,6 +151,58 @@ sudo systemctl stop homeclimate
 cp /tmp/restored.db homeclimate.db
 sudo systemctl start homeclimate
 ```
+
+## Sensor data quality (#52)
+
+Bad readings used to land in the database and skew the average — a
+0.2°C first-boot reading, a one-off spike, a node that stopped
+reporting but kept feeding a stale value. Three layers now guard the
+data, all in `pi/recommendation.py` and `pi/main.py`:
+
+**Ingestion filter.** `ReadingFilter` drops a reading before it is
+stored: the first reading after a (re)boot (the node's `boot_count`
+lives in RTC memory, which clears on power-on, so a drop means a
+reboot — but it increments on every wake, so it is a wake counter,
+not a power-on counter), a temp outside -40..85°C or a humidity
+outside 0..100%, and a jump of more than `max_jump_c` (default 10°C)
+from the node's last accepted reading. A single spike is discarded;
+two consecutive readings that agree are accepted as a real step
+change (e.g. a node moved), so a genuine move is delayed one cycle,
+never rejected. NaN/None readings pass through — they are the
+dead-sensor signal, stored as NULL. A `boot_count` of 0 (the always-on
+gateway) skips the boot check. The filter's state is in memory, so a
+service restart discards one reading per node while it rebuilds its
+baseline.
+
+**Stale expiry.** Each node's average holds its last readings with
+timestamps; readings older than `max_age_minutes` (default 15) drop
+out. A node that stops reporting stops feeding the verdict, and a
+zone with no fresh readings fails CLOSED instead of holding the last
+verdict — so a stale zone can't hold OPEN indefinitely.
+
+**Suspect detection.** `SuspectDetector` flags a sensor that reports
+but reads wrong, and the dashboard shows a red "Suspect sensor" line
+on its card. It never excludes the readings from the average. Three
+checks: an indoor majority vote (with 3+ indoor nodes, one reading
+more than `suspect_indoor_c` from the average of the others); an
+outdoor pair check (the two outdoor nodes disagreeing by more than
+`suspect_outdoor_c`, with the NWS hourly forecast as arbitrator — if
+it clearly sides with one, only the other is flagged, else both);
+and a stuck check (a temp that hasn't moved more than
+`suspect_stuck_c` over `suspect_stuck_hours`). The indoor threshold
+is 4.0°C — the rooms genuinely span ~3.6°C, so a tighter bar
+false-positives (the live test flagged a healthy node). Flags are
+written to `pi/suspect_state.json` (gitignored) and served by
+`/api/status`; they clear on the node's next normal readings.
+
+**Calibration.** A per-node temp offset in `config.yaml`
+(`calibration: {indoor0: -3.0}`) is added at ingestion, before the
+filter, so the DB, the average, and the detector all see the
+corrected value. The gateway's DHT11 reads ~3°C high from board
+heat; the offset corrects it. The journal still logs the raw
+payload. Tune it by editing config and restarting `homeclimate` —
+no reflash, no code change.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway)
