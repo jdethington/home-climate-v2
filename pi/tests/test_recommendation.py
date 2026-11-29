@@ -117,17 +117,17 @@ def test_waiting_for_readings():
     r = _recommender()
     state, reasons = r.recommend()
     assert state == "CLOSED"
-    assert "waiting for indoor readings" in reasons
+    assert "no fresh indoor readings — staying closed" in reasons
     r.update("indoor1", 25, 40)
     _, reasons = r.recommend()
-    assert "waiting for outdoor readings" in reasons
+    assert "no fresh outdoor readings — staying closed" in reasons
 
 
 def test_unknown_node_ids_ignored():
     r = _recommender()
     r.update("node-B204", 20, 30)  # provisional id, no zone
     _, reasons = r.recommend()
-    assert "waiting for indoor readings" in reasons
+    assert "no fresh indoor readings — staying closed" in reasons
 
 def test_hidden_nodes_excluded_from_average():
     r = Recommender({"recommendation": {"average_readings": 1}})
@@ -220,3 +220,73 @@ def test_filter_nan_passes_through():
     f = make_filter()
     assert f.check("indoor1", float("nan"), float("nan"), boot_count=1) == (True, "")
     assert f.check("indoor1", None, None, boot_count=2) == (True, "")
+
+
+# --- module 2: stale expiry (#52) ---
+
+def make_recommender(max_age_minutes=15.0, window=3):
+    cfg = {
+        "recommendation": {
+            "average_readings": window,
+            "open_margin_c": 2.0,
+            "hold_margin_c": 1.0,
+            "dewpoint_margin_c": 1.0,
+        },
+        "data_quality": {"max_age_minutes": max_age_minutes},
+    }
+    return Recommender(cfg)
+
+def test_average_drops_stale_readings():
+    avg = NodeAverage(window=3, max_age_seconds=900)
+    avg.add(20.0, 50.0, ts=0)
+    avg.add(22.0, 50.0, ts=840)
+    a = avg.average(now=960)
+    assert a is not None and a[0] == 22.0
+    assert avg.average(now=1800) is None
+
+def test_stale_zone_closes_open_verdict():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
+    assert r.recommend(now=0)[0] == "OPEN"
+    state, reasons = r.recommend(now=16 * 60)
+    assert state == "CLOSED"
+    assert any("no fresh" in x for x in reasons)
+
+def test_fresh_readings_keep_open():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
+    assert r.recommend(now=0)[0] == "OPEN"
+    r.update("indoor1", 24.0, 50.0, ts=10 * 60)
+    r.update("outdoor1", 20.0, 50.0, ts=10 * 60)
+    assert r.recommend(now=10 * 60)[0] == "OPEN"
+
+def test_one_stale_zone_closes():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
+    assert r.recommend(now=0)[0] == "OPEN"
+    r.update("indoor1", 24.0, 50.0, ts=10 * 60)
+    state, reasons = r.recommend(now=16 * 60)
+    assert state == "CLOSED"
+    assert any("outdoor" in x for x in reasons)
+
+def test_stale_while_closed_stays_closed():
+    r = make_recommender()
+    r.update("indoor1", 20.0, 50.0, ts=0)
+    r.update("outdoor1", 24.0, 50.0, ts=0)
+    assert r.recommend(now=0)[0] == "CLOSED"
+    state, reasons = r.recommend(now=16 * 60)
+    assert state == "CLOSED"
+    assert any("staying closed" in x for x in reasons)
+
+def test_nan_does_not_refresh():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
+    assert r.recommend(now=0)[0] == "OPEN"
+    r.update("indoor1", float("nan"), float("nan"), ts=10 * 60)
+    r.update("outdoor1", float("nan"), float("nan"), ts=10 * 60)
+    state, _ = r.recommend(now=16 * 60)
+    assert state == "CLOSED"

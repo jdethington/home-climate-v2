@@ -15,7 +15,7 @@ recommendation:
 
 data_quality:
   max_jump_c: 10.0
-
+  max_age_minutes: 15
 
 database:
   path: "homeclimate.db"

@@ -8,12 +8,18 @@ Averages: v1 kept a 5-minute rolling average over 30-second readings
 window would hold a single reading. Instead the average covers the
 last N readings (config: average_readings, default 3 = 15 minutes).
 
+Readings older than max_age_minutes (config: data_quality, default 15)
+drop out of the average, so a node that stops reporting stops feeding
+the verdict. A zone with no fresh readings fails CLOSED instead of
+holding the last verdict.
+
 Also hosts ReadingFilter (issue #52a): Pi-side sanity checks that keep
 garbage readings out of the database and the average.
 
 """
 
 import math
+import time
 from collections import deque
 
 # Magnus formula for dew point (Celsius)
@@ -56,6 +62,7 @@ class ReadingFilter:
     NaN/None readings pass through untouched — they are the "sensor
     dead" signal, stored as NULL and skipped by the average.
     Returns (accepted, reason); reason is "" when accepted.
+
     """
 
     def __init__(self, config=None):
@@ -115,28 +122,40 @@ class ReadingFilter:
         return True, ""
 
 class NodeAverage:
-    """Rolling average for one node, over the last N readings"""
+    """Rolling average for one node, over the last N readings.
 
-    def __init__(self, window):
+    Readings older than max_age_seconds drop out, so a node that
+    stops reporting stops feeding the average.
+    """
+
+    def __init__(self, window, max_age_seconds=900):
         self.readings = deque(maxlen=window)
+        self.max_age_seconds = max_age_seconds
 
-    def add(self, temp_c, humidity):
+    def add(self, temp_c, humidity, ts=None):
         # Skip dead-sensor readings (NaN) so one bad reading doesn't ruin the average
         # the node is still alive, just blind
         if temp_c is None or humidity is None:
             return
         if math.isnan(temp_c) or math.isnan(humidity):
             return
-        self.readings.append((temp_c, humidity))
+        if ts is None:
+            ts = time.monotonic()
+        self.readings.append((ts, temp_c, humidity))
 
-    def average(self):
+    def average(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        cutoff = now - self.max_age_seconds
+        while self.readings and self.readings[0][0] < cutoff:
+            self.readings.popleft()
         if not self.readings:
             return None
         n = len(self.readings)
-        temp = sum(r[0] for r in self.readings) / n
-        hum = sum(r[1] for r in self.readings) / n
+        temp = sum(r[1] for r in self.readings) / n
+        hum = sum(r[2] for r in self.readings) / n
         return temp, hum, dew_point(temp, hum)
-
+    
 class Recommender:
     """OPEN/CLOSED verdict from indoor vs outdoor averages.
 
@@ -152,6 +171,8 @@ class Recommender:
         self.hold_margin = cfg.get("hold_margin_c", 1.0)
         self.dewpoint_margin = cfg.get("dewpoint_margin_c", 1.0)
         self.window = cfg.get("average_readings", 3)
+        dq = (config or {}).get("data_quality", {})
+        self.max_age_seconds = dq.get("max_age_minutes", 15) * 60
         self.indoor = {}
         self.outdoor = {}
         self.state = "CLOSED"  # initial state
@@ -165,24 +186,24 @@ class Recommender:
         else:
             return None
 
-    def update(self, node_id, temp_c, humidity):
+    def update(self, node_id, temp_c, humidity, ts=None):
         group = self._group(node_id)
         if group is None:
             return
         avg = group.get(node_id)
         if avg is None:
-            avg = NodeAverage(self.window)
+            avg = NodeAverage(self.window, self.max_age_seconds)
             group[node_id] = avg
-        avg.add(temp_c, humidity)
+        avg.add(temp_c, humidity, ts=ts)
 
-    def _zone_average(self, group, hidden=frozenset()):
+    def _zone_average(self, group, hidden=frozenset(), now=None):
         """Average over all nodes in a zone (indoor or outdoor),
         skipping nodes the user removed."""
         temps, hums = [], []
         for node_id, avg in group.items():
             if node_id in hidden:
                 continue
-            a = avg.average()
+            a = avg.average(now=now)
             if a is None:
                 continue
             temps.append(a[0])
@@ -193,14 +214,22 @@ class Recommender:
         hums = sum(hums) / len(hums)
         return temps, hums, dew_point(temps, hums)
 
-    def recommend(self, hidden=frozenset()):
+    def recommend(self, hidden=frozenset(), now=None):
         """Return (state, reasons): the verdict and why, in plain words."""
-        indoor = self._zone_average(self.indoor, hidden)
-        outdoor = self._zone_average(self.outdoor, hidden)
+        indoor = self._zone_average(self.indoor, hidden, now=now)
+        outdoor = self._zone_average(self.outdoor, hidden, now=now)
         if indoor is None:
-            return self.state, ["waiting for indoor readings"]
+            was_open = self.state == "OPEN"
+            self.state = "CLOSED"
+            if was_open:
+                return "CLOSED", ["closing: no fresh indoor readings"]
+            return "CLOSED", ["no fresh indoor readings — staying closed"]
         if outdoor is None:
-            return self.state, ["waiting for outdoor readings"]
+            was_open = self.state == "OPEN"
+            self.state = "CLOSED"
+            if was_open:
+                return "CLOSED", ["closing: no fresh outdoor readings"]
+            return "CLOSED", ["no fresh outdoor readings — staying closed"]
         indoor_temp, indoor_hum, indoor_dp = indoor
         outdoor_temp, outdoor_hum, outdoor_dp = outdoor
         margin = indoor_temp - outdoor_temp
