@@ -33,7 +33,7 @@ app = Flask(__name__)
 try:
     config = load_config()
 except ConfigError as e:
-    print(f"Config error: {e}")
+    print(f"Config error: {e}", flush=True)
     raise SystemExit(1)
 
 def load_manifest():
