@@ -24,8 +24,8 @@ data_quality:
 
 calibration:
   # Per-node temp offset in °C, added at ingestion (issue #52).
-  # indoor0 (gateway DHT11) reads ~3C high from board heat.
-  indoor0: -3.0
+  # indoor0 (gateway DHT11) reads ~3C high from board heat. Adjust as needed to match a known accurate thermometer. Use negative values to lower the reading.
+  indoor0: -4.6
 
 database:
   path: "homeclimate.db"
