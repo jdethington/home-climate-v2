@@ -12,7 +12,6 @@ service (pi/homeclimate.service).
 import json
 import time
 from datetime import datetime, timezone
-import yaml
 import paho.mqtt.client as mqtt
 
 from database import Database
@@ -24,10 +23,8 @@ import os
 import threading
 from nws_alerts import fetch_dust_alerts
 from nws_forecast import get_forecast_temp_c
+from config import ConfigError, load_config
 
-def load_config(path="config.yaml"):
-    with open(path) as f:
-        return yaml.safe_load(f)
 
 def save_suspects(path, suspects):
     """Write the current suspect flags for the dashboard (issue #52).
@@ -225,7 +222,11 @@ def handle_pairing(userdata, msg):
     print(f"{datetime.now().isoformat(timespec='seconds')} PAIR {payload.get('node_id', '')} {mac}")
 
 def main():
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as e:
+        print(f"Config error: {e}", flush=True)
+        raise SystemExit(1)
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
     recommender = Recommender(config)

@@ -17,7 +17,6 @@ answers ota_ready on homeclimate/status/<node-id> while it updates.
 import hashlib
 import os
 import sqlite3
-import yaml
 import json
 from datetime import datetime, timezone
 
@@ -27,14 +26,15 @@ from paho.mqtt import publish as mqtt_publish
 
 
 from healthcheck import load_state, acknowledge_episode, save_state
+from config import ConfigError, load_config
 
-
-def load_config(path="config.yaml"):
-    with open(path) as f:
-        return yaml.safe_load(f)
 
 app = Flask(__name__)
-config = load_config()
+try:
+    config = load_config()
+except ConfigError as e:
+    print(f"Config error: {e}", flush=True)
+    raise SystemExit(1)
 
 def load_manifest():
     """Read the published firmware manifest (pi/firmware/version.json).
