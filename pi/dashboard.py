@@ -101,8 +101,19 @@ def api_status():
                 suspects = json.load(f).get("suspects", {})
         except (OSError, ValueError):
             suspects = {}
+        # Stuck sensors (issue #75, Part 2): nodes in nan_state.json are
+        # currently stuck; the value is the human-friendly duration.
+        nan_state = load_nan_state(health_cfg.get("nan_state_file", "nan_state.json"))
+        now = datetime.now(timezone.utc)
+        stuck_sensors = {}
+        for node_id, episode in nan_state.items():
+            stuck_since = episode.get("stuck_since")
+            if not stuck_since:
+                continue
+            minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
+            stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects}
+            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()

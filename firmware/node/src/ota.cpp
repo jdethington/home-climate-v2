@@ -8,6 +8,9 @@
 
 void runOtaMode(const NodeConfig &cfg, const char *url)
 {
+    pinMode(NODE_LED_PIN, OUTPUT);
+    digitalWrite(NODE_LED_PIN, LED_ON); // solid on: OTA in progress
+
     Serial.println("OTA mode: joining Wi-Fi...");
     WiFi.mode(WIFI_STA);
     WiFi.begin(cfg.wifi_ssid.c_str(), cfg.wifi_pass.c_str());
@@ -15,6 +18,8 @@ void runOtaMode(const NodeConfig &cfg, const char *url)
     while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS)
     {
         watchdogFeed();
+        // Blink while connecting (toggle each 250 ms loop)
+        digitalWrite(NODE_LED_PIN, !digitalRead(NODE_LED_PIN));
         delay(250);
     }
     if (WiFi.status() != WL_CONNECTED)
@@ -23,6 +28,8 @@ void runOtaMode(const NodeConfig &cfg, const char *url)
         delay(100);
         ESP.restart();
     }
+    // Wi-Fi connected — back to solid on
+    digitalWrite(NODE_LED_PIN, LED_ON);
     String ip = WiFi.localIP().toString();
     Serial.printf("OTA mode: Wi-Fi connected, IP %s\n", ip.c_str());
 
@@ -46,6 +53,9 @@ void runOtaMode(const NodeConfig &cfg, const char *url)
                           {
                           (void)cur;
                           (void)total;
+                          // Blink during the download — toggling each
+                          // progress callback shows it's actually moving.
+                          digitalWrite(NODE_LED_PIN, !digitalRead(NODE_LED_PIN));
                           watchdogFeed(); });
     WiFiClient client;
     t_httpUpdate_return ret = httpUpdate.update(client, url);

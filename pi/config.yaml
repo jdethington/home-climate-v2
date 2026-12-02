@@ -52,7 +52,10 @@ health:
   realert_hours: 1
   realert_after_ack_hours: 24
   state_file: "health_state.json"
-
+  nan_streak_readings: 6
+  nan_realert_hours: 1
+  nan_state_file: "nan_state.json"
+  
 backup:
   local_dir: "backups"
   keep_local_days: 7

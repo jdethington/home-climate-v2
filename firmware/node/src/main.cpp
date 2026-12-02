@@ -36,6 +36,9 @@ void setup()
 
     // 2. Sense — retries internally; returns NaN temp/humidity if the sensor is dead,
     //    so the Pi sees "node alive, sensor dead" instead of silence
+    // LED on for the sense + send — the node is awake and updating.
+    pinMode(NODE_LED_PIN, OUTPUT);
+    digitalWrite(NODE_LED_PIN, LED_ON);
     SensorReading reading = readSensor(DHT_PIN);
 
     // 3. Battery — USB-powered indoor nodes just report the USB rail; Pi ignores it
@@ -85,6 +88,7 @@ void setup()
         runOtaMode(cfg, otaUrl);
 
     // 8. Deep sleep — the chip restarts from the top of setup() on wake
+    digitalWrite(NODE_LED_PIN, LED_OFF); // off before sleep
     goToSleep(SLEEP_SECONDS);
 }
 

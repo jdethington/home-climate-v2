@@ -213,6 +213,23 @@ class Database:
         ).fetchall()
         return {node_id: ts for node_id, ts in rows}
 
+    def get_nan_streak(self, node_id, streak):
+        """NULL temp_c readings among the node's last `streak` readings.
+
+        A count equal to `streak` means the sensor has sent NaN for the
+        whole streak window (6 readings = 30 min at the 5-min cycle).
+        Humidity is NULL whenever temp is (the node sends both as NaN
+        together), so checking temp alone is enough.
+        """
+        row = self.conn.execute(
+            """SELECT COUNT(*) FROM (
+                SELECT temp_c FROM readings
+                WHERE node_id = ? ORDER BY ts DESC LIMIT ?
+            ) WHERE temp_c IS NULL""",
+            (node_id, streak),
+        ).fetchone()
+        return row[0]
+
     def record_pairing(self, mac, node_id):
         self.conn.execute(
             """INSERT INTO paired_devices (mac, node_id, first_seen)

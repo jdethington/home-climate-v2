@@ -218,6 +218,8 @@
                 const isGateway = s.fw_version === "gateway";
                 const suspectReason = (data.suspects || {})[s.node_id];
                 const suspectHtml = suspectReason ? `<p class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspectReason)}</p>` : "";
+                const stuckFor = (data.stuck_sensors || {})[s.node_id];
+                const stuckHtml = stuckFor ? `<p class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuckFor}</p>` : "";
                 const updateAvailable = latestFw && !isGateway && compareVersions(s.fw_version, latestFw) < 0;
                 let otaHtml;
                 if (ota) {
@@ -236,6 +238,7 @@
                 div.innerHTML = `
                     <h2>${s.node_id}</h2>
                     ${suspectHtml}
+                    ${stuckHtml}
                     <p>${toDisplay(s.temp_c)}${unitLabel()} &nbsp; ${s.humidity === null ? "—" : s.humidity + "% RH"}</p>
                     <p>Battery: ${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"} &nbsp; FW ${s.fw_version}</p>
                     <p>Last seen: ${new Date(s.ts).toLocaleString()}</p>
