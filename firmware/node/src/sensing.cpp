@@ -9,6 +9,7 @@
 // we want, because a reset means "forget what sensor was attached".
 RTC_DATA_ATTR uint8_t detectedType = 0; // 0 = unknown, DHT11 or DHT22
 RTC_DATA_ATTR uint8_t failCount = 0;
+RTC_DATA_ATTR uint8_t stuckCount = 0; // consecutive wakes with no good read
 
 static bool saneReading(float t, float h)
 {
@@ -28,25 +29,54 @@ static bool tryRead(uint8_t pin, uint8_t type, float &t, float &h)
     return saneReading(t, h);
 }
 
+void sensorPowerOn()
+{
+    pinMode(DHT_POWER_PIN, OUTPUT);
+    digitalWrite(DHT_POWER_PIN, HIGH);
+    delay(1500); // datasheet: ~1 s to settle after power-up; 1.5 s for margin
+}
+
+void sensorPowerOff(uint8_t dataPin)
+{
+    digitalWrite(DHT_POWER_PIN, LOW);
+    pinMode(dataPin, INPUT); // no pull-up while sensor is off
+}
+
+void sensorPowerCycle(uint8_t dataPin)
+{
+    sensorPowerOff(dataPin);
+    delay(1000);
+    sensorPowerOn();
+}
+
 SensorReading readSensor(uint8_t pin)
 {
     SensorReading r = {NAN, NAN, "", false};
 
-    // Fast path: try the type detected on a precious wake
+    // The sensor is powered from a GPIO (not 3V3), so it is off
+    // during deep sleep. Power it on and let it settle before any read.
+    sensorPowerOn();
+
+    // Fast path: try the type detected on a previous wake
     if (detectedType == DHT22 || detectedType == DHT11)
     {
         if (tryRead(pin, detectedType, r.temp_c, r.humidity))
         {
             failCount = 0;
+            stuckCount = 0;
             snprintf(r.model, sizeof(r.model), "DHT%d", detectedType);
             r.ok = true;
             return r;
         }
         failCount++;
-        // One failed read is usually a glitch, not a swapped sensor — only
-        // re-detect after 3 failed wakes in a row.
         if (failCount < 3)
+        {
+            stuckCount++;
             return r; // ok=false, NaN - try again next wake
+        }
+        // failCount >= 3: fall through to full detection.
+        // Do not count this wake here; the full-detection failure
+        // below counts it once.
     }
 
     // Full detection: DHT22 first, then DHT11
@@ -54,6 +84,7 @@ SensorReading readSensor(uint8_t pin)
     {
         detectedType = DHT22;
         failCount = 0;
+        stuckCount = 0;
         snprintf(r.model, sizeof(r.model), "DHT22");
         r.ok = true;
         return r;
@@ -62,12 +93,39 @@ SensorReading readSensor(uint8_t pin)
     {
         detectedType = DHT11;
         failCount = 0;
+        stuckCount = 0;
         snprintf(r.model, sizeof(r.model), "DHT11");
         r.ok = true;
         return r;
     }
 
-    // Nothing answered - stay "unknown" so the next wake re-detects
+    // Nothing answered. After 6 stuck wakes (30 min) power-cycle the
+    // sensor and retry once — a wedged sensor will not answer
+    // re-detection, only a power cut resets it.
+    stuckCount++;
+    if (stuckCount >= 6)
+    {
+        stuckCount = 0;
+        sensorPowerCycle(pin);
+        if (tryRead(pin, DHT22, r.temp_c, r.humidity))
+        {
+            detectedType = DHT22;
+            failCount = 0;
+            snprintf(r.model, sizeof(r.model), "DHT22");
+            r.ok = true;
+            return r;
+        }
+        if (tryRead(pin, DHT11, r.temp_c, r.humidity))
+        {
+            detectedType = DHT11;
+            failCount = 0;
+            snprintf(r.model, sizeof(r.model), "DHT11");
+            r.ok = true;
+            return r;
+        }
+    }
+
+    // Still nothing - stay "unknown" so the next wake re-detects
     detectedType = 0;
     failCount = 0;
     return r;

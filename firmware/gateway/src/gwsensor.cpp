@@ -18,8 +18,11 @@ static unsigned long lastReadMs = 0;
 void gwsensorSetup()
 {
     dht.begin();
+    // The sensor needs ~1.5 s after power-up before it answers
+    // reliably. The gateway boots fast, so without this the first
+    // read can be garbage (0.2C / 0% seen 2026-11-16).
+    delay(1500);
 }
-
 void gwsensorLoop()
 {
     unsigned long now = millis();

@@ -107,6 +107,45 @@ add it with `sudo systemctl edit homeclimate-healthcheck`:
 Environment=NTFY_TOPIC=<same value as the homeclimate override>
 ```
 
+## Stuck-sensor alert (#75, Part 2)
+
+A sensor can fail without going silent: it keeps reporting every 5
+minutes, but every reading is NaN. The silence check never trips on
+that — the node is talking, it just has nothing to say. The NaN check
+catches it.
+
+The same 5-minute timer run (`pi/healthcheck.py`) also asks the
+database for each visible node's recent readings. A node whose last
+`health.nan_streak_readings` (6) readings are all NULL — 30 minutes of
+NaN at the 5-minute cycle — is stuck, and triggers an ntfy alert:
+
+- **New episode** — "sensor stuck" naming the node and how long it
+  has sent no reading. Unlike a system-down alert, a stuck sensor
+  respects quiet hours (10pm–7am): an episode first seen overnight
+  is recorded and alerts at 7 AM instead of waking you.
+- **Still stuck** — re-alerts every hour (`health.nan_realert_hours`).
+  There is no per-node acknowledge in v1; the hourly re-alert bounds
+  the noise to one message an hour.
+- **Recovered** — one alert when the sensor reads good again, naming
+  the node and how long it was stuck.
+
+The dashboard shows a red "Sensor stuck — no reading for X" line on
+the affected node's card, in the same style as the "Suspect sensor"
+flag, with the duration in a human-friendly form (X min, X hours X
+minutes, or X days X hours X minutes). The flag clears when the
+sensor recovers.
+
+State lives in `pi/nan_state.json` (gitignored), one episode per node:
+when it got stuck, when the last alert went out, and when the next one
+is due. If an alert fails to send the state is left untouched, so the
+next run retries it. Hidden nodes are excluded, same as the silence
+check.
+
+The GPIO power-switch (firmware 1.1.8, also #75) is the other half of
+this: it power-cycles a stuck sensor on its own after 6 consecutive
+failed wakes, so by the time the alert fires the node may already be
+recovering. The alert is what tells you it happened.
+
 ## Pi backup (#53)
 
 All history lives in one SQLite file on the Pi's SD card. `pi/backup.py`

@@ -4,9 +4,10 @@ from datetime import datetime, timedelta, timezone
 
 from healthcheck import (
     find_silent_nodes, check_health, decide_alert,
-    acknowledge_episode, fresh_state,
+    acknowledge_episode, fresh_state, check_nan_sensors,
+    format_nan_duration, format_nan_alert, decide_nan_alerts,
+    fresh_nan_state, load_nan_state,
 )
-
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
 
 
@@ -49,9 +50,10 @@ def test_empty_input():
 
 
 class FakeDB:
-    def __init__(self, last_seen, hidden=frozenset()):
+    def __init__(self, last_seen, hidden=frozenset(), nan_streaks=None):
         self._last_seen = last_seen
         self._hidden = hidden
+        self._nan_streaks = nan_streaks or {}
 
     def get_last_seen(self):
         return self._last_seen
@@ -59,6 +61,9 @@ class FakeDB:
     def get_hidden_nodes(self):
         return self._hidden
 
+    def get_nan_streak(self, node_id, streak):
+        return self._nan_streaks.get(node_id, 0)
+    
 
 def test_check_health_excludes_hidden_nodes():
     db = FakeDB(
@@ -84,6 +89,7 @@ def test_check_health_all_silent():
     status = check_health(db, 30, now=NOW)
     assert status["all_silent"] is True
     assert [n for n, _ in status["silent"]] == ["indoor1", "outdoor1"]
+
 
 def _status(silent, all_silent=False):
     return {"checked_at": "2026-11-25T12:00:00+00:00", "total_nodes": 5,
@@ -158,3 +164,145 @@ def test_acknowledge_sets_next_alert():
 
 def test_acknowledge_no_episode():
     assert acknowledge_episode(fresh_state(), NOW, 24) is False
+
+
+def _nan_db(streaks, hidden=frozenset()):
+    last_seen = {n: "2026-11-25T11:55:00+00:00" for n in streaks}
+    return FakeDB(last_seen, hidden=hidden, nan_streaks=streaks)
+
+
+def test_nan_stuck_at_threshold():
+    db = _nan_db({"outdoor2": 6})
+    assert check_nan_sensors(db, streak=6) == ["outdoor2"]
+
+
+def test_nan_below_threshold_not_stuck():
+    db = _nan_db({"outdoor2": 5})
+    assert check_nan_sensors(db, streak=6) == []
+
+
+def test_nan_good_reading_breaks_streak():
+    # A good reading in the window drops the NULL count below the
+    # threshold, so the sensor is not flagged.
+    db = _nan_db({"outdoor2": 3})
+    assert check_nan_sensors(db, streak=6) == []
+
+
+def test_nan_hidden_node_excluded():
+    db = _nan_db({"indoor9": 6}, hidden={"indoor9"})
+    assert check_nan_sensors(db, streak=6) == []
+
+
+def test_nan_multiple_stuck_sorted():
+    db = _nan_db({"outdoor2": 6, "indoor1": 6, "outdoor1": 6})
+    assert check_nan_sensors(db, streak=6) == [
+        "indoor1", "outdoor1", "outdoor2"]
+
+
+def test_nan_mixed_stuck_and_healthy():
+    db = _nan_db({"outdoor2": 6, "indoor1": 0, "outdoor1": 2})
+    assert check_nan_sensors(db, streak=6) == ["outdoor2"]
+
+
+def test_nan_no_nodes():
+    assert check_nan_sensors(FakeDB({}), streak=6) == []
+
+def test_format_nan_duration_minutes():
+    assert format_nan_duration(30) == "30 min"
+    assert format_nan_duration(5) == "5 min"
+
+
+def test_format_nan_duration_hours():
+    assert format_nan_duration(60) == "1 hour 0 minutes"
+    assert format_nan_duration(125) == "2 hours 5 minutes"
+    assert format_nan_duration(61) == "1 hour 1 minute"
+
+
+def test_format_nan_duration_days():
+    assert format_nan_duration(1500) == "1 day 1 hour 0 minutes"
+    assert format_nan_duration(2880) == "2 days 0 hours 0 minutes"
+
+
+def test_format_nan_alert_stuck():
+    title, message = format_nan_alert("outdoor2", 30, "stuck")
+    assert "outdoor2" in message
+    assert "30 min" in message
+    assert "stuck" in title.lower()
+
+
+def test_format_nan_alert_realert():
+    title, message = format_nan_alert("outdoor2", 125, "realert")
+    assert "still" in title.lower()
+    assert "2 hours 5 minutes" in message
+
+
+def test_format_nan_alert_recovered():
+    title, message = format_nan_alert("outdoor2", 90, "recovered")
+    assert "outdoor2" in message
+    assert "1 hour 30 minutes" in message
+    assert "recover" in title.lower()
+
+
+def _nan_episode(stuck_since, last_alert_at=None, next_alert_at=None):
+    return {
+        "stuck_since": stuck_since,
+        "last_alert_at": last_alert_at,
+        "next_alert_at": next_alert_at,
+    }
+
+
+def test_decide_nan_new_episode():
+    alerts = decide_nan_alerts(fresh_nan_state(), ["outdoor2"], NOW, 30)
+    assert len(alerts) == 1
+    node_id, kind, title, message = alerts[0]
+    assert node_id == "outdoor2"
+    assert kind == "stuck"
+    assert "30 min" in message
+
+
+def test_decide_nan_ongoing_not_due():
+    state = {"outdoor2": _nan_episode(
+        "2026-11-25T11:00:00+00:00",
+        last_alert_at="2026-11-25T11:30:00+00:00",
+        next_alert_at="2026-11-25T13:00:00+00:00")}
+    assert decide_nan_alerts(state, ["outdoor2"], NOW, 30) == []
+
+
+def test_decide_nan_ongoing_due_realert():
+    state = {"outdoor2": _nan_episode(
+        "2026-11-25T11:00:00+00:00",
+        last_alert_at="2026-11-25T11:00:00+00:00",
+        next_alert_at="2026-11-25T12:00:00+00:00")}
+    alerts = decide_nan_alerts(state, ["outdoor2"], NOW, 30)
+    assert len(alerts) == 1
+    assert alerts[0][1] == "realert"
+
+
+def test_decide_nan_never_alerted_is_stuck():
+    # Episode first seen during quiet hours: never alerted, so the
+    # first alert after quiet hours is "stuck", not "realert".
+    state = {"outdoor2": _nan_episode("2026-11-25T11:30:00+00:00")}
+    alerts = decide_nan_alerts(state, ["outdoor2"], NOW, 30)
+    assert len(alerts) == 1
+    assert alerts[0][1] == "stuck"
+
+
+def test_decide_nan_recovered():
+    state = {"outdoor2": _nan_episode(
+        "2026-11-25T11:00:00+00:00",
+        last_alert_at="2026-11-25T11:00:00+00:00",
+        next_alert_at="2026-11-25T12:30:00+00:00")}
+    alerts = decide_nan_alerts(state, [], NOW, 30)
+    assert len(alerts) == 1
+    node_id, kind, title, message = alerts[0]
+    assert node_id == "outdoor2"
+    assert kind == "recovered"
+    assert "1 hour 0 minutes" in message
+
+
+def test_decide_nan_healthy_no_episode():
+    assert decide_nan_alerts(fresh_nan_state(), [], NOW, 30) == []
+
+
+def test_load_nan_state_missing_file(tmp_path):
+    assert load_nan_state(str(tmp_path / "nan_state.json")) == {}
