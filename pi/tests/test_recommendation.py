@@ -394,3 +394,19 @@ def test_apply_calibration_none_passes_through():
 
 def test_apply_calibration_nan_passes_through():
     assert math.isnan(apply_calibration({"indoor0": -3.0}, "indoor0", float("nan")))
+
+
+def test_apply_calibration_by_mac():
+    # D8: calibration follows the device (MAC), not the node name.
+    assert apply_calibration({"04:B2:47:97:E4:34": -4.6}, "04:B2:47:97:E4:34", 26.0) == pytest.approx(21.4)
+
+
+def test_apply_calibration_falls_back_to_node_id():
+    # Transition: the MAC is not in the config, but the old node_id key is.
+    assert apply_calibration({"indoor0": -3.0}, "04:B2:47:97:E4:34", 26.0, node_id="indoor0") == pytest.approx(23.0)
+
+
+def test_apply_calibration_mac_takes_priority_over_node_id():
+    # Both keys present: the device (MAC) wins.
+    cfg = {"04:B2:47:97:E4:34": -4.6, "indoor0": -3.0}
+    assert apply_calibration(cfg, "04:B2:47:97:E4:34", 26.0, node_id="indoor0") == pytest.approx(21.4)

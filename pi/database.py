@@ -1,5 +1,5 @@
 """SQLite storage (issue #11): readings, events, latest_recommendation,
-nws_alerts, node_status, paired_devices, hidden_nodes. WAL mode.
+nws_alerts, node_status, paired_devices, hidden_nodes, locations, devices. WAL mode.
 
 The database file itself is gitignored (*.db in .gitignore) — only the
 schema (this file) lives in the repo. Timestamps are stamped here at
@@ -252,11 +252,11 @@ class Database:
         row = self.conn.execute("SELECT version FROM schema_version").fetchone()
         return row[0] if row else 0
 
-    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version):
+    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None):
         self.conn.execute(
-            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version) 
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (node_id, _now_iso(), temp_c, humidity, batt_v, fw_version),
+            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (node_id, _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id),
         )
         self.conn.commit()
 
@@ -341,6 +341,89 @@ class Database:
             (node_id, streak),
         ).fetchone()
         return row[0]
+
+    def get_location_by_slug(self, slug):
+        """A location row as a dict, or None. (issue #63)"""
+        row = self.conn.execute(
+            "SELECT id, slug, display_name, type, zone_role FROM locations WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
+
+    def get_device(self, mac):
+        """A device row as a dict, or None. (issue #63)"""
+        row = self.conn.execute(
+            "SELECT mac, display_name, location_id, fw_version, sensor_type, active FROM devices WHERE mac = ?",
+            (mac,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"mac": row[0], "display_name": row[1], "location_id": row[2], "fw_version": row[3], "sensor_type": row[4], "active": row[5]}
+
+    def get_or_create_device(self, mac, display_name, sensor_type=None):
+        """Look up a device by MAC; create it unassigned if new (issue #63, D7).
+
+        A new device is active with no location until it is assigned. If the
+        device exists but was retired (active = 0) and reports again, it
+        comes back active and unassigned (D9).
+        """
+        device = self.get_device(mac)
+        if device is None:
+            self.conn.execute(
+                """INSERT INTO devices (mac, display_name, location_id, fw_version, sensor_type, active)
+                    VALUES (?, ?, NULL, NULL, ?, 1)""",
+                (mac, display_name, sensor_type),
+            )
+            self.conn.commit()
+            return self.get_device(mac)
+        if not device["active"]:
+            self.conn.execute(
+                "UPDATE devices SET active = 1, location_id = NULL WHERE mac = ?",
+                (mac,),
+            )
+            self.conn.commit()
+            return self.get_device(mac)
+        return device
+
+    def assign_device(self, mac, location_id):
+        """Assign a device to a location (issue #63). location_id may be
+        None to unassign it."""
+        self.conn.execute(
+            "UPDATE devices SET location_id = ? WHERE mac = ?",
+            (location_id, mac),
+        )
+        self.conn.commit()
+
+    def resolve_reading_identity(self, node_id, mac):
+        """Resolve a reading to (device_id, location_id) (issue #63).
+
+        device_id is the MAC; location_id is the location's integer id.
+        - mac present (gateway flashed with D6, Module 3): the device is
+        looked up or created (D7). If it is unassigned and the node_id
+        is one of the five known nodes, it is assigned to that node's
+        location from the D5 map — this is how the three nodes whose
+        MACs were never seeded get their locations on first report.
+        - mac absent (gateway not yet flashed): fall back to the node_id.
+        device_id is the known MAC or None; location_id comes from the
+        D5 map, or None for an unknown node.
+        """
+        if mac:
+            device = self.get_or_create_device(mac, node_id)
+            location_id = device["location_id"]
+            if location_id is None and node_id in NODE_LOCATION:
+                loc = self.get_location_by_slug(NODE_LOCATION[node_id])
+                if loc is not None:
+                    self.assign_device(mac, loc["id"])
+                    location_id = loc["id"]
+            return mac, location_id
+        location_id = None
+        if node_id in NODE_LOCATION:
+            loc = self.get_location_by_slug(NODE_LOCATION[node_id])
+            if loc is not None:
+                location_id = loc["id"]
+        return NODE_MAC.get(node_id), location_id
 
     def record_pairing(self, mac, node_id):
         self.conn.execute(

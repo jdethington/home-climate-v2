@@ -18,7 +18,7 @@ garbage readings out of the database and the average. SuspectDetector
 (issue #52b) flags sensors that read wrong, so the dashboard can show 
 a warning and a human can investigate (sun on the sensor, a dying DHT, 
 a moved node). Suspect nodes are never excluded from the average, just 
-flagged. apply_calibration() applies a per-node temp offset 
+flagged. apply_calibration() applies a per-device temp offset 
 (config: calibration) at ingestion.
 
 """
@@ -44,16 +44,24 @@ def dew_point(temp_c, humidity):
 TEMP_MIN_C = -40.0
 TEMP_MAX_C = 85.0
 
-def apply_calibration(calibration, node_id, temp_c):
-    """Apply a per-node temp calibration offset in °C (issue #52).
+def apply_calibration(calibration, device_id, temp_c, node_id=None):
+    """Apply a per-device temp calibration offset in °C (issues #52, #63).
 
-    calibration maps node_id -> offset. Returns temp_c unchanged when
-    it is None (missing) or when no offset is configured for the node.
-    NaN passes through unchanged (a dead-sensor signal, not a reading).
+    calibration maps device MAC -> offset (D8: calibration follows the
+    device). Falls back to the node_id key during the transition, while
+    the gateway is not yet sending MACs (Module 3) and the config still
+    carries node_id keys. Returns temp_c unchanged when it is None
+    (missing) or when no offset is configured for the device. NaN
+    passes through unchanged (a dead-sensor signal, not a reading).
     """
     if temp_c is None:
         return None
-    offset = (calibration or {}).get(node_id, 0.0)
+    cfg = calibration or {}
+    offset = cfg.get(device_id)
+    if offset is None and node_id is not None:
+        offset = cfg.get(node_id, 0.0)
+    if offset is None:
+        offset = 0.0
     try:
         return float(temp_c) + float(offset)
     except (TypeError, ValueError):

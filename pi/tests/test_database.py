@@ -111,3 +111,74 @@ def test_migration_is_idempotent(tmp_path):
         "SELECT location_id FROM readings WHERE node_id = 'indoor1'"
     ).fetchone()[0] is not None
     db.close()
+
+def test_get_or_create_device_creates_unassigned(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    device = db.get_or_create_device("AA:BB:CC:DD:EE:FF", "node-EEFF")
+    assert device["mac"] == "AA:BB:CC:DD:EE:FF"
+    assert device["display_name"] == "node-EEFF"
+    assert device["location_id"] is None
+    assert device["active"] == 1
+    db.close()
+
+
+def test_get_or_create_device_reactivates_retired(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:FF", "node-EEFF")
+    db.conn.execute("UPDATE devices SET active = 0, location_id = 1 WHERE mac = ?", ("AA:BB:CC:DD:EE:FF",))
+    db.conn.commit()
+    device = db.get_or_create_device("AA:BB:CC:DD:EE:FF", "node-EEFF")
+    assert device["active"] == 1
+    assert device["location_id"] is None
+    db.close()
+
+
+def test_resolve_with_mac_assigns_known_node(tmp_path):
+    # indoor2's MAC was never seeded (Module 1) — first report with a
+    # MAC creates the device and assigns it to the pantry (D5/D7).
+    db = Database(str(tmp_path / "test.db"))
+    device_id, location_id = db.resolve_reading_identity("indoor2", "AA:BB:CC:DD:EE:02")
+    pantry = db.get_location_by_slug("pantry")
+    assert device_id == "AA:BB:CC:DD:EE:02"
+    assert location_id == pantry["id"]
+    device = db.get_device("AA:BB:CC:DD:EE:02")
+    assert device["location_id"] == pantry["id"]
+    assert device["display_name"] == "indoor2"
+    db.close()
+
+
+def test_resolve_with_mac_leaves_unknown_unassigned(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    device_id, location_id = db.resolve_reading_identity("node-ABCD", "AA:BB:CC:DD:AB:CD")
+    assert device_id == "AA:BB:CC:DD:AB:CD"
+    assert location_id is None
+    assert db.get_device("AA:BB:CC:DD:AB:CD")["location_id"] is None
+    db.close()
+
+
+def test_resolve_without_mac_falls_back_to_node_id(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    device_id, location_id = db.resolve_reading_identity("indoor1", None)
+    desk = db.get_location_by_slug("desk")
+    assert device_id == "04:B2:47:82:E4:EC"
+    assert location_id == desk["id"]
+    # Unknown MAC during the transition: device unknown, location known.
+    device_id, location_id = db.resolve_reading_identity("outdoor2", None)
+    backyard = db.get_location_by_slug("backyard")
+    assert device_id is None
+    assert location_id == backyard["id"]
+    # Unknown node entirely: both None.
+    assert db.resolve_reading_identity("indoor9", None) == (None, None)
+    db.close()
+
+
+def test_insert_reading_stores_device_and_location(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.insert_reading("indoor2", 22.0, 50.0, None, "1.1.8",
+                       device_id="AA:BB:CC:DD:EE:02", location_id=3)
+    row = db.conn.execute(
+        "SELECT node_id, device_id, location_id FROM readings"
+    ).fetchone()
+    assert row == ("indoor2", "AA:BB:CC:DD:EE:02", 3)
+    db.close()
+

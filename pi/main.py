@@ -72,13 +72,20 @@ def on_message(client, userdata, msg):
         userdata["db"].unhide_node(node_id)
         print(f"Re-added {node_id} — it reported again after being removed")
 
-    # Per-node temp calibration (issue #52): correct a known bias
+    # Per-device temp calibration (issue #52): correct a known bias
     # (e.g. indoor0 reads ~3C high from gateway board heat) before
     # filtering and storage, so the DB, the average, and the detector
     # all see the corrected value. The journal line at the end of
     # this function still prints the raw payload.
+
+    # Resolve the reading's identity (issue #63): the MAC comes from
+    # the gateway's D6 payload (Module 3); before the gateway is
+    # flashed, mac is None and resolve falls back to the node_id.
+    mac = payload.get("mac")
+    device_id, location_id = userdata["db"].resolve_reading_identity(node_id, mac)
+
     temp_c = apply_calibration(
-        userdata.get("calibration", {}), node_id, payload.get("temp_c")
+        userdata.get("calibration", {}), device_id, payload.get("temp_c"), node_id=node_id
     )
     humidity = payload.get("humidity")
 
@@ -96,6 +103,8 @@ def on_message(client, userdata, msg):
         humidity,
         payload.get("batt_v"),
         payload.get("fw_version"),
+        device_id=device_id,
+        location_id=location_id,
     )
     userdata["db"].clear_node_status(node_id)
     userdata["recommender"].update(
