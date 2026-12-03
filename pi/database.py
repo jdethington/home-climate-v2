@@ -12,6 +12,109 @@ from datetime import datetime, timezone
 
 import json
 
+# Seed data for migration 7 (#63). The five locations (D5) and the
+# gateway device. The three ESP-NOW node devices are NOT seeded here —
+# their MACs are not recorded anywhere the migration can read, so they
+# are created on first report (Module 2, ingestion) from the gateway's
+# D6 MAC payload and assigned via NODE_LOCATION below.
+LOCATIONS_SEED = [
+    # (slug, display_name, type, zone_role)
+    ("backdoor", "Back Door", "indoor", "zone1"),
+    ("desk", "Desk", "indoor", "zone1"),
+    ("pantry", "Pantry", "indoor", "zone1"),
+    ("back_porch", "Back Porch", "outdoor", None),
+    ("backyard", "Backyard", "outdoor", None),
+]
+
+# node_id -> location slug, for backfilling old readings (D5). The
+# assumption is named in #63: each node was always where it is now.
+NODE_LOCATION = {
+    "indoor0": "backdoor",
+    "indoor1": "desk",
+    "indoor2": "pantry",
+    "outdoor1": "back_porch",
+    "outdoor2": "backyard",
+}
+
+# node_id -> MAC, for the devices whose MAC is known (D1). The other
+# three nodes' MACs are not recorded anywhere; their devices are
+# created on first report (Module 2).
+NODE_MAC = {
+    "indoor0": "04:B2:47:97:E4:34",  # gateway
+    "indoor1": "04:B2:47:82:E4:EC",
+}
+
+GATEWAY_MAC = "04:B2:47:97:E4:34"
+
+
+def _migrate_7(conn):
+    """Issue #63: locations + devices tables, readings gain device_id
+    and location_id, seed the five locations + the gateway device, and
+    backfill old readings with the location each node has today (D5).
+    Idempotent: safe to re-run (the version bump is what marks it done,
+    and every step here tolerates a previous partial run).
+    """
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS locations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            type TEXT NOT NULL,
+            zone_role TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS devices (
+            mac TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            location_id INTEGER REFERENCES locations(id),
+            fw_version TEXT,
+            sensor_type TEXT,
+            active INTEGER NOT NULL DEFAULT 1
+        )"""
+    )
+    # ALTER TABLE ... ADD COLUMN has no IF NOT EXISTS in SQLite, so
+    # check first — otherwise a re-run after a partial failure dies
+    # on "duplicate column name".
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(readings)")}
+    if "device_id" not in cols:
+        conn.execute("ALTER TABLE readings ADD COLUMN device_id TEXT")
+    if "location_id" not in cols:
+        conn.execute("ALTER TABLE readings ADD COLUMN location_id INTEGER")
+    # Seed the five locations (D5). INSERT OR IGNORE so a re-run is safe.
+    conn.executemany(
+        """INSERT OR IGNORE INTO locations (slug, display_name, type, zone_role)
+            VALUES (?, ?, ?, ?)""",
+        LOCATIONS_SEED,
+    )
+    # Seed the gateway device (its MAC is known). The other three node
+    # devices are created on first report (Module 2).
+    conn.execute(
+        """INSERT OR IGNORE INTO devices (mac, display_name, location_id, fw_version, sensor_type, active)
+            VALUES (?, ?, (SELECT id FROM locations WHERE slug = 'backdoor'), ?, ?, 1)""",
+        (GATEWAY_MAC, "indoor0", None, "DHT11"),
+    )
+    # Backfill old readings with the location each node has today (D5).
+    # Only rows not yet stamped, so a re-run is safe. device_id is set
+    # where the MAC is known; the other three stay NULL until the node
+    # reports with the D6 MAC payload (Module 2).
+    for node_id, slug in NODE_LOCATION.items():
+        conn.execute(
+            """UPDATE readings SET location_id = (SELECT id FROM locations WHERE slug = ?)
+                WHERE node_id = ? AND location_id IS NULL""",
+            (slug, node_id),
+        )
+    for node_id, mac in NODE_MAC.items():
+        conn.execute(
+            "UPDATE readings SET device_id = ? WHERE node_id = ? AND device_id IS NULL",
+            (mac, node_id),
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_readings_location_ts ON readings (location_id, ts)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_readings_device_ts ON readings (device_id, ts)"
+    )
 
 # Migrations run in order on every startup; each one only runs if the
 # stored version is below its number, so re-running is safe.
@@ -97,6 +200,8 @@ MIGRATIONS = {
             hidden_at TEXT NOT NULL
         )""",
     ],
+
+    7: _migrate_7,
 }
 
 def _now_iso():
@@ -121,8 +226,15 @@ class Database:
         for version in sorted(MIGRATIONS):
             if version <= current:
                 continue
-            for sql in MIGRATIONS[version]:
-                self.conn.execute(sql)
+            steps = MIGRATIONS[version]
+            if callable(steps):
+                # A function migration (issue #63): it does its own
+                # defensive checks, so a re-run after a partial
+                # failure is safe.
+                steps(self.conn)
+            else:
+                for sql in steps:
+                    self.conn.execute(sql)            
             if row is None:
                 self.conn.execute(
                     "INSERT INTO schema_version (version) VALUES (?)", (version,)
