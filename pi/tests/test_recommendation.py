@@ -129,6 +129,56 @@ def test_unknown_node_ids_ignored():
     _, reasons = r.recommend()
     assert "no fresh indoor readings — staying closed" in reasons
 
+def test_recommender_groups_by_location_type():
+    # Issue #63, Module 4: grouping comes from the location's type,
+    # not the node's name. A provisional id with an indoor type
+    # feeds the indoor average.
+    r = _recommender()
+    r.update("node-ABCD", 25, 40, location_type="indoor")
+    r.update("outdoor1", 20, 30, location_type="outdoor")
+    state, _ = r.recommend()
+    assert state == "OPEN"
+
+
+def test_recommender_unknown_location_type_feeds_no_average():
+    # A location type that is neither indoor nor outdoor (a future
+    # type, e.g. a garage) feeds neither average — never guess.
+    r = _recommender()
+    r.update("node-ABCD", 25, 40, location_type="garage")
+    r.update("outdoor1", 20, 30, location_type="outdoor")
+    _, reasons = r.recommend()
+    assert "no fresh indoor readings — staying closed" in reasons
+
+
+def test_recommender_node_moving_zones():
+    # A node that moves (e.g. pantry -> backyard) stops feeding
+    # the zone it left. node_types() tracks the current type.
+    r = _recommender()
+    r.update("node-ABCD", 25, 40, location_type="indoor")
+    r.update("outdoor1", 20, 30, location_type="outdoor")
+    assert r.recommend()[0] == "OPEN"
+    assert r.node_types() == {"node-ABCD": "indoor", "outdoor1": "outdoor"}
+    # The node moves outdoors.
+    r.update("node-ABCD", 20, 30, location_type="outdoor")
+    assert r.node_types() == {"node-ABCD": "outdoor", "outdoor1": "outdoor"}
+    # No indoor readings left — the verdict closes (it was OPEN,
+    # so this is a "closing", not a "staying closed").
+    state, reasons = r.recommend()
+    assert state == "CLOSED"
+    assert "closing: no fresh indoor readings" in reasons
+
+def test_detector_groups_by_node_types():
+    # Issue #63, Module 4: the suspect detector groups by location
+    # type, not name. A provisional id with an indoor type joins
+    # the indoor majority vote.
+    d = make_detector()
+    node_temps = {"node-ABCD": 27.0, "indoor1": 22.0, "indoor2": 22.5}
+    node_types = {"node-ABCD": "indoor", "indoor1": "indoor", "indoor2": "indoor"}
+    suspects = d.check(node_temps, now=0, node_types=node_types)
+    assert "node-ABCD" in suspects
+    assert "indoor1" not in suspects and "indoor2" not in suspects
+
+
 def test_hidden_nodes_excluded_from_average():
     r = Recommender({"recommendation": {"average_readings": 1}})
     r.update("indoor1", 20.0, 50.0)
@@ -410,3 +460,4 @@ def test_apply_calibration_mac_takes_priority_over_node_id():
     # Both keys present: the device (MAC) wins.
     cfg = {"04:B2:47:97:E4:34": -4.6, "indoor0": -3.0}
     assert apply_calibration(cfg, "04:B2:47:97:E4:34", 26.0, node_id="indoor0") == pytest.approx(21.4)
+

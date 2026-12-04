@@ -182,3 +182,11 @@ def test_insert_reading_stores_device_and_location(tmp_path):
     assert row == ("indoor2", "AA:BB:CC:DD:EE:02", 3)
     db.close()
 
+def test_get_location_by_id(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    loc = db.get_location(2)
+    assert loc is not None
+    assert loc["slug"] == "desk"
+    assert loc["type"] == "indoor"
+    assert loc["zone_role"] == "zone1"
+    assert db.get_location(999) is None

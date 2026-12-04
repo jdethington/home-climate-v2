@@ -352,6 +352,16 @@ class Database:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
 
+    def get_location(self, location_id):
+        """A location row as a dict, or None. (issue #63)"""
+        row = self.conn.execute(
+            "SELECT id, slug, display_name, type, zone_role FROM locations WHERE id = ?",
+            (location_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
+
     def get_device(self, mac):
         """A device row as a dict, or None. (issue #63)"""
         row = self.conn.execute(

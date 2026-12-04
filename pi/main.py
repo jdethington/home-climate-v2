@@ -84,6 +84,16 @@ def on_message(client, userdata, msg):
     mac = payload.get("mac")
     device_id, location_id = userdata["db"].resolve_reading_identity(node_id, mac)
 
+    # The reading's location type (issue #63, Module 4): the
+    # recommender and the suspect detector group by where a node
+    # is, not by what it's called. An unknown location (None)
+    # falls back to the node_id prefix inside the recommender.
+    location_type = None
+    if location_id is not None:
+        loc = userdata["db"].get_location(location_id)
+        if loc is not None:
+            location_type = loc["type"]
+            
     temp_c = apply_calibration(
         userdata.get("calibration", {}), device_id, payload.get("temp_c"), node_id=node_id
     )
@@ -108,8 +118,8 @@ def on_message(client, userdata, msg):
     )
     userdata["db"].clear_node_status(node_id)
     userdata["recommender"].update(
-        node_id, temp_c, humidity
-    )
+        node_id, temp_c, humidity, location_type=location_type
+    )    
     hidden = userdata["db"].get_hidden_nodes()
 
     verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
@@ -119,7 +129,8 @@ def on_message(client, userdata, msg):
     # Readings are never excluded from the average.
     node_temps = userdata["recommender"].node_averages(hidden=hidden)
     suspects = userdata["detector"].check(
-        node_temps, nws_temp_c=get_forecast_temp_c()
+        node_temps, nws_temp_c=get_forecast_temp_c(),
+        node_types=userdata["recommender"].node_types(hidden=hidden),
     )
     if suspects != userdata.get("last_suspects"):
         save_suspects("suspect_state.json", suspects)

@@ -178,12 +178,15 @@ class SuspectDetector:
         self.stuck_tolerance_c = dq.get("suspect_stuck_c", 0.2)
         self._stuck = {}  # node_id -> (temp_c, run_start_monotonic)
 
-    def check(self, node_temps, nws_temp_c=None, now=None):
+    def check(self, node_temps, nws_temp_c=None, now=None, node_types=None):
         """Return {node_id: reason} for suspect nodes.
 
         node_temps maps node_id -> temp_c for nodes with a fresh
         average. nws_temp_c is the NWS forecast temp (None if
         unavailable). now is monotonic seconds (for tests).
+        node_types maps node_id -> "indoor"/"outdoor" (from the Pi's
+        locations table, issue #63). When absent, grouping falls
+        back to the node_id prefix.
         """
         if now is None:
             now = time.monotonic()
@@ -193,8 +196,15 @@ class SuspectDetector:
             if node_id not in node_temps:
                 del self._stuck[node_id]
         suspects = {}
-        indoor = {k: v for k, v in node_temps.items() if k.startswith("indoor")}
-        outdoor = {k: v for k, v in node_temps.items() if k.startswith("outdoor")}
+        def _type(node_id):
+            if node_types is not None:
+                t = node_types.get(node_id)
+                if t is not None:
+                    return t
+            return "indoor" if node_id.startswith("indoor") else "outdoor"
+        indoor = {k: v for k, v in node_temps.items() if _type(k) == "indoor"}
+        outdoor = {k: v for k, v in node_temps.items() if _type(k) == "outdoor"}
+    
         if len(indoor) >= 3:
             for node_id, temp in indoor.items():
                 others = [t for k, t in indoor.items() if k != node_id]
@@ -298,21 +308,42 @@ class Recommender:
         self.max_age_seconds = dq.get("max_age_minutes", 15) * 60
         self.indoor = {}
         self.outdoor = {}
+        self._node_type = {}  # node_id -> "indoor" / "outdoor" (from location type)
         self.state = "CLOSED"  # initial state
 
-    def _group(self, node_id):
-        # Node IDs carry their zone: indoor1, outdoor1, etc.
+    def _group(self, node_id, location_type=None):
+        # Group by the location's type (issue #63): a node's name no
+        # longer says where it is. location_type comes from the Pi's
+        # locations table via main.py. A type that is neither indoor
+        # nor outdoor feeds no average — never guess. Fall back to
+        # the node_id prefix for callers that don't know the type
+        # (tests, transition).
+        if location_type is not None:
+            if location_type == "indoor":
+                return self.indoor
+            elif location_type == "outdoor":
+                return self.outdoor
+            else:
+                return None
         if node_id.startswith("indoor"):
             return self.indoor
         elif node_id.startswith("outdoor"):
             return self.outdoor
         else:
             return None
-
-    def update(self, node_id, temp_c, humidity, ts=None):
-        group = self._group(node_id)
+        
+    def update(self, node_id, temp_c, humidity, ts=None, location_type=None):
+        group = self._group(node_id, location_type)
         if group is None:
             return
+        if location_type in ("indoor", "outdoor"):
+            old_type = self._node_type.get(node_id)
+            if old_type is not None and old_type != location_type:
+                # The node moved zones — drop its old average so it
+                # doesn't keep feeding the zone it left.
+                old_group = self.indoor if old_type == "indoor" else self.outdoor
+                old_group.pop(node_id, None)
+            self._node_type[node_id] = location_type
         avg = group.get(node_id)
         if avg is None:
             avg = NodeAverage(self.window, self.max_age_seconds)
@@ -350,6 +381,23 @@ class Recommender:
                 a = avg.average(now=now)
                 if a is not None:
                     out[node_id] = a[0]
+        return out
+
+    def node_types(self, hidden=frozenset()):
+        """{node_id: location type} for nodes the recommender knows.
+
+        Used by the suspect detector to group by location type.
+        Nodes whose type was never given fall back to the node_id
+        prefix. Hidden nodes are skipped.
+        """
+        out = {}
+        for group, type_name in ((self.indoor, "indoor"), (self.outdoor, "outdoor")):
+            for node_id in group:
+                if node_id in hidden:
+                    continue
+                out[node_id] = self._node_type.get(node_id) or (
+                    "indoor" if node_id.startswith("indoor") else "outdoor"
+                )
         return out
 
     def recommend(self, hidden=frozenset(), now=None):
