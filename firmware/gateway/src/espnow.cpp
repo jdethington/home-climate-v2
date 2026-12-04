@@ -219,8 +219,17 @@ static void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data
     digitalWrite(RX_LED_PIN, HIGH);
     rxLedOnMs = millis();
 
+    // D6 (#63): stamp every reading with the sender's MAC, in the same
+    // "AA:BB:CC:DD:EE:FF" format WiFi.macAddress() uses — the Pi keys
+    // devices by MAC, so this is how it learns a node's identity.
+    char macStr[18];
+    snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             info->src_addr[0], info->src_addr[1], info->src_addr[2],
+             info->src_addr[3], info->src_addr[4], info->src_addr[5]);
+
     JsonDocument doc;
     doc["node_id"] = pkt.node_id;
+    doc["mac"] = macStr;
     doc["location"] = pkt.location;
     doc["sensor_model"] = pkt.sensor_model;
     doc["fw_version"] = pkt.fw_version;

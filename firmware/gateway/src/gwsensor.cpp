@@ -1,6 +1,7 @@
 #include "gwsensor.h"
 #include <math.h>
 #include <DHT.h>
+#include <WiFi.h>
 #include <ArduinoJson.h>
 #include "mqtt.h" // mqttPublish()
 #include "leds.h" // ledsMarkNodeFresh()
@@ -42,6 +43,7 @@ void gwsensorLoop()
 
     JsonDocument doc;
     doc["node_id"] = SENSOR_NODE_ID;
+    doc["mac"] = WiFi.macAddress(); // D6 (#63): the Pi keys devices by MAC
     doc["location"] = SENSOR_LOCATION;
     doc["sensor_model"] = SENSOR_MODEL;
     doc["fw_version"] = "gateway";
@@ -49,7 +51,7 @@ void gwsensorLoop()
     doc["humidity"] = h;
     doc["batt_v"] = nullptr; // mains-powered, no battery
     doc["boot_count"] = 0;
-
+    
     String jsonStr;
     serializeJson(doc, jsonStr);
 
