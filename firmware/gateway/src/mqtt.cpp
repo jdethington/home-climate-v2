@@ -9,6 +9,7 @@
 #define BROKER_PORT 1883
 #define CLIENT_ID "climate-gateway"
 #define CMD_TOPIC "homeclimate/cmd/#"
+#define DISPLAY_TOPIC "homeclimate/gateway/display"
 #define REC_TOPIC "homeclimate/recommendation"
 #define GW_CMD_TOPIC "homeclimate/gateway/cmd"
 
@@ -54,6 +55,16 @@ static void onMqttMessage(char *topic, byte *payload, unsigned int length)
         return;
     }
 
+    if (t == DISPLAY_TOPIC)
+    {
+        char buf[1024];
+        unsigned int n = length < sizeof(buf) - 1 ? length : sizeof(buf) - 1;
+        memcpy(buf, payload, n);
+        buf[n] = '\0';
+        ledsSetDisplayMapping(buf);
+        return;
+    }
+
     // Topic: homeclimate/cmd/<node-id> — queue it; the node is asleep most
     // of the time, so the gateway forwards it on the node's next reading.
     const String prefix = "homeclimate/cmd/";
@@ -73,7 +84,8 @@ static bool reconnect()
         client.subscribe(CMD_TOPIC);
         client.subscribe(REC_TOPIC);
         client.subscribe(GW_CMD_TOPIC);
-        Serial.println("Subscribed: cmd/#, recommendation, gateway/cmd");
+        client.subscribe(DISPLAY_TOPIC);
+        Serial.println("Subscribed: cmd/#, recommendation, gateway/cmd, gateway/display");
         return true;
     }
     Serial.printf("MQTT connect failed, rc=%d\n", client.state());
@@ -84,7 +96,7 @@ void mqttSetup()
 {
     client.setServer(BROKER_IP, BROKER_PORT);
     client.setCallback(onMqttMessage);
-    client.setBufferSize(512);
+    client.setBufferSize(1024); // default 256 is too small for the display mapping
     reconnect();
 }
 

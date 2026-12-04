@@ -68,17 +68,30 @@ def on_message(client, userdata, msg):
         print(f"Ignoring message without node_id on {msg.topic}")
         return
 
-    if userdata["db"].is_hidden(node_id):
-        userdata["db"].unhide_node(node_id)
-        print(f"Re-added {node_id} — it reported again after being removed")
-
-    # Per-node temp calibration (issue #52): correct a known bias
+    # Per-device temp calibration (issue #52): correct a known bias
     # (e.g. indoor0 reads ~3C high from gateway board heat) before
     # filtering and storage, so the DB, the average, and the detector
     # all see the corrected value. The journal line at the end of
     # this function still prints the raw payload.
+
+    # Resolve the reading's identity (issue #63): the MAC comes from
+    # the gateway's D6 payload (Module 3); before the gateway is
+    # flashed, mac is None and resolve falls back to the node_id.
+    mac = payload.get("mac")
+    device_id, location_id = userdata["db"].resolve_reading_identity(node_id, mac)
+
+    # The reading's location type (issue #63, Module 4): the
+    # recommender and the suspect detector group by where a node
+    # is, not by what it's called. An unknown location (None)
+    # falls back to the node_id prefix inside the recommender.
+    location_type = None
+    if location_id is not None:
+        loc = userdata["db"].get_location(location_id)
+        if loc is not None:
+            location_type = loc["type"]
+            
     temp_c = apply_calibration(
-        userdata.get("calibration", {}), node_id, payload.get("temp_c")
+        userdata.get("calibration", {}), device_id, payload.get("temp_c"), node_id=node_id
     )
     humidity = payload.get("humidity")
 
@@ -96,12 +109,14 @@ def on_message(client, userdata, msg):
         humidity,
         payload.get("batt_v"),
         payload.get("fw_version"),
+        device_id=device_id,
+        location_id=location_id,
     )
     userdata["db"].clear_node_status(node_id)
     userdata["recommender"].update(
-        node_id, temp_c, humidity
-    )
-    hidden = userdata["db"].get_hidden_nodes()
+        node_id, temp_c, humidity, location_type=location_type
+    )    
+    hidden = userdata["db"].get_retired_node_ids()
 
     verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
     userdata["db"].set_latest_recommendation(verdict, reasons)
@@ -110,7 +125,8 @@ def on_message(client, userdata, msg):
     # Readings are never excluded from the average.
     node_temps = userdata["recommender"].node_averages(hidden=hidden)
     suspects = userdata["detector"].check(
-        node_temps, nws_temp_c=get_forecast_temp_c()
+        node_temps, nws_temp_c=get_forecast_temp_c(),
+        node_types=userdata["recommender"].node_types(hidden=hidden),
     )
     if suspects != userdata.get("last_suspects"):
         save_suspects("suspect_state.json", suspects)
@@ -140,6 +156,21 @@ def on_message(client, userdata, msg):
         json.dumps({"recommendation": verdict, "reasons": reasons}),
         retain=True,
     )
+
+    # D10 (#63): publish the Pi-assigned display numbers to the gateway
+    # (retained) whenever the mapping changes, so the gateway's LED
+    # blinks the right number for a stale device. The mapping is tiny
+    # and changes only when a device is added, assigned, or removed —
+    # the cache means this publishes almost never.
+    mapping = userdata["db"].get_display_mapping()
+    if mapping != userdata.get("last_display_mapping"):
+        client.publish(
+            "homeclimate/gateway/display",
+            json.dumps(mapping),
+            retain=True,
+        )
+        userdata["last_display_mapping"] = mapping
+
     stamp = datetime.now().isoformat(timespec='seconds')
     print(f"{stamp} {msg.topic}: {msg.payload.decode()} -> {verdict}: {'; '.join(reasons)}")
 

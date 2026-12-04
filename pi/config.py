@@ -157,7 +157,8 @@ def validate_config(config):
             if not isinstance(dest, str):
                 errors.append(f"backup.destinations must contain only strings, got {dest!r}")
                 break
-    # calibration, if present, must map node ids to numbers.
+    # calibration, if present, must map device MACs (or node ids during
+    # the transition) to numbers.
     calib, err = _lookup(config, "calibration")
     if err is None:
         if not isinstance(calib, dict):

@@ -23,10 +23,13 @@ data_quality:
   suspect_stuck_c: 0.2
 
 calibration:
-  # Per-node temp offset in °C, added at ingestion (issue #52).
-  # indoor0 (gateway DHT11) reads ~3C high from board heat. Adjust as needed to match a known accurate thermometer. Use negative values to lower the reading.
-  indoor0: -4.6
-
+  # Per-device temp offset in °C, added at ingestion (issues #52, #63).
+  # Keyed by device MAC (D8: calibration follows the device). The gateway
+  # DHT11 (indoor0) reads ~3C high from board heat — this is its MAC.
+  # Adjust as needed to match a known accurate thermometer. Use negative
+  # values to lower the reading. (The live value is -4.6, Dec 1, 2026.)
+  "04:B2:47:97:E4:34": -4.6
+  
 database:
   path: "homeclimate.db"
 
