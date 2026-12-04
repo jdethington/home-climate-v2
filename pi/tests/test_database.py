@@ -1,5 +1,6 @@
 """Tests for the database schema + migrations (issue #63, Module 1)."""
 
+import pytest
 import sqlite3
 
 from database import Database, MIGRATIONS, NODE_LOCATION
@@ -59,7 +60,7 @@ def make_v7_db(path, devices):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 8
+    assert db.version == 9
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -85,7 +86,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 8
+    assert db.version == 9
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -129,7 +130,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 8
+    assert db.version == 9
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -337,3 +338,75 @@ def test_retired_device_keeps_display_number(tmp_path):
     assert d2["display_number"] == 2
     # And the retired device is not in the mapping.
     assert db.get_display_mapping() == []
+
+
+def test_migration_9_creates_aggregate_tables(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    assert db.version == 9
+    hourly_cols = {
+        r[1]: r[2]
+        for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
+    }
+    assert hourly_cols == {
+        "location_id": "INTEGER",
+        "hour": "TEXT",
+        "temp_avg": "REAL",
+        "temp_min": "REAL",
+        "temp_max": "REAL",
+        "humidity_avg": "REAL",
+        "sample_count": "INTEGER",
+    }
+    daily_cols = {
+        r[1]: r[2]
+        for r in db.conn.execute("PRAGMA table_info(readings_daily)")
+    }
+    assert daily_cols == {
+        "location_id": "INTEGER",
+        "date": "TEXT",
+        "temp_high": "REAL",
+        "temp_low": "REAL",
+        "temp_avg": "REAL",
+        "humidity_avg": "REAL",
+        "sample_count": "INTEGER",
+    }
+    hourly_sql = db.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'readings_hourly'"
+    ).fetchone()[0]
+    assert "PRIMARY KEY (location_id, hour)" in hourly_sql
+    daily_sql = db.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'readings_daily'"
+    ).fetchone()[0]
+    assert "PRIMARY KEY (location_id, date)" in daily_sql
+    db.close()
+
+
+def test_migration_9_is_idempotent(tmp_path):
+    path = str(tmp_path / "test.db")
+    db = Database(path)
+    assert db.version == 9
+    db.close()
+    # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
+    # the second pass a no-op.
+    db = Database(path)
+    assert db.version == 9
+    db.close()
+
+
+def test_aggregate_tables_enforce_pk(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.conn.execute(
+        """INSERT INTO readings_hourly
+           (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+           VALUES (2, '2026-12-04T10:00:00', 22.0, 21.0, 23.0, 50.0, 12)"""
+    )
+    db.conn.commit()
+    # A plain INSERT with the same (location_id, hour) must fail —
+    # the aggregation in Module 2 uses INSERT OR REPLACE against
+    # this key, so the PK is what makes a re-run overwrite, not duplicate.
+    with pytest.raises(sqlite3.IntegrityError):
+        db.conn.execute(
+            """INSERT INTO readings_hourly
+               (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+               VALUES (2, '2026-12-04T10:00:00', 22.0, 21.0, 23.0, 50.0, 12)"""
+        )
+    db.close()

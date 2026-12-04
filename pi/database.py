@@ -225,6 +225,32 @@ MIGRATIONS = {
     7: _migrate_7,
 
     8: _migrate_8,
+
+    9: [
+        # Data retention (issue #62): per-location aggregate tables.
+        # Hourly averages and daily high/low/averages live forever;
+        # raw readings are pruned after 5 years by the daily job.
+        """CREATE TABLE IF NOT EXISTS readings_hourly (
+            location_id INTEGER NOT NULL,
+            hour TEXT NOT NULL,
+            temp_avg REAL,
+            temp_min REAL,
+            temp_max REAL,
+            humidity_avg REAL,
+            sample_count INTEGER NOT NULL,
+            PRIMARY KEY (location_id, hour)
+        )""",
+        """CREATE TABLE IF NOT EXISTS readings_daily (
+            location_id INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            temp_high REAL,
+            temp_low REAL,
+            temp_avg REAL,
+            humidity_avg REAL,
+            sample_count INTEGER NOT NULL,
+            PRIMARY KEY (location_id, date)
+        )""",
+    ],
 }
 
 def _now_iso():
