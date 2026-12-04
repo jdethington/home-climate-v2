@@ -391,6 +391,93 @@ class Database:
         ).fetchone()
         return row[0]
 
+    def aggregate_hourly(self, hour):
+        """Aggregate one hour (ISO hour string, e.g. '2026-12-04T10:00:00')
+        from readings into readings_hourly, per location.
+        Idempotent: a re-run overwrites the same row (INSERT OR REPLACE
+        on the (location_id, hour) key). Returns rows written; 0 when
+        the hour had no valid readings (a gap stays a gap)."""
+        cur = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_hourly
+            (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%dT%H:00:00', ts),
+                    AVG(temp_c), MIN(temp_c), MAX(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%dT%H:00:00', ts) = ?
+            GROUP BY location_id, strftime('%Y-%m-%dT%H:00:00', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (hour,),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def aggregate_daily(self, date):
+        """Aggregate one day (ISO date string, e.g. '2026-12-04') from
+        readings into readings_daily, per location. Idempotent, like
+        aggregate_hourly. temp_high/temp_low are the exact high/low
+        from the raw readings. Returns rows written."""
+        cur = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_daily
+            (location_id, date, temp_high, temp_low, temp_avg, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%d', ts),
+                    MAX(temp_c), MIN(temp_c), AVG(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%d', ts) = ?
+            GROUP BY location_id, strftime('%Y-%m-%d', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (date,),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def backfill_aggregates(self):
+        """Aggregate every complete hour and day present in readings
+        (hour < current hour, date < today). One statement per table —
+        a re-run overwrites, never duplicates. Returns
+        (hours_written, days_written)."""
+        now = datetime.now(timezone.utc)
+        now_hour = now.strftime("%Y-%m-%dT%H:00:00")
+        today = now.strftime("%Y-%m-%d")
+        cur_h = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_hourly
+            (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%dT%H:00:00', ts),
+                    AVG(temp_c), MIN(temp_c), MAX(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%dT%H:00:00', ts) < ?
+            GROUP BY location_id, strftime('%Y-%m-%dT%H:00:00', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (now_hour,),
+        )
+        cur_d = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_daily
+            (location_id, date, temp_high, temp_low, temp_avg, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%d', ts),
+                    MAX(temp_c), MIN(temp_c), AVG(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%d', ts) < ?
+            GROUP BY location_id, strftime('%Y-%m-%d', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (today,),
+        )
+        self.conn.commit()
+        return cur_h.rowcount, cur_d.rowcount
+
+    def prune_readings(self, years=5):
+        """Delete raw readings older than `years` years (default 5,
+        the #62 retention). Returns the count deleted. The aggregate
+        tables are untouched — hourly/daily live forever."""
+        cur = self.conn.execute(
+            "DELETE FROM readings WHERE datetime(ts) < datetime('now', ?)",
+            (f"-{years} years",),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
     def get_location_by_slug(self, slug):
         """A location row as a dict, or None. (issue #63)"""
         row = self.conn.execute(
