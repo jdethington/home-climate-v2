@@ -50,28 +50,30 @@ def test_empty_input():
 
 
 class FakeDB:
-    def __init__(self, last_seen, hidden=frozenset(), nan_streaks=None):
+    """A fake database for testing purposes."""
+
+    def __init__(self, last_seen, retired=frozenset(), nan_streaks=None):
         self._last_seen = last_seen
-        self._hidden = hidden
+        self._retired = retired
         self._nan_streaks = nan_streaks or {}
 
     def get_last_seen(self):
         return self._last_seen
 
-    def get_hidden_nodes(self):
-        return self._hidden
-
+    def get_retired_node_ids(self):
+        return self._retired
+    
     def get_nan_streak(self, node_id, streak):
         return self._nan_streaks.get(node_id, 0)
     
 
-def test_check_health_excludes_hidden_nodes():
+def test_check_health_excludes_retired_nodes():
     db = FakeDB(
         {
             "indoor1": "2026-11-25T11:55:00+00:00",
             "indoor9": "2026-11-12T16:55:00+00:00",
         },
-        hidden={"indoor9"},
+        retired={"indoor9"},
     )
     status = check_health(db, 30, now=NOW)
     assert status["total_nodes"] == 1
@@ -166,9 +168,9 @@ def test_acknowledge_no_episode():
     assert acknowledge_episode(fresh_state(), NOW, 24) is False
 
 
-def _nan_db(streaks, hidden=frozenset()):
+def _nan_db(streaks, retired=frozenset()):
     last_seen = {n: "2026-11-25T11:55:00+00:00" for n in streaks}
-    return FakeDB(last_seen, hidden=hidden, nan_streaks=streaks)
+    return FakeDB(last_seen, retired=retired, nan_streaks=streaks)
 
 
 def test_nan_stuck_at_threshold():
@@ -188,8 +190,8 @@ def test_nan_good_reading_breaks_streak():
     assert check_nan_sensors(db, streak=6) == []
 
 
-def test_nan_hidden_node_excluded():
-    db = _nan_db({"indoor9": 6}, hidden={"indoor9"})
+def test_nan_retired_node_excluded():
+    db = _nan_db({"indoor9": 6}, retired={"indoor9"})
     assert check_nan_sensors(db, streak=6) == []
 
 

@@ -1,7 +1,7 @@
 """Health check (issue #54): is the system still reporting?
 
 The checker asks the database when each node last reported and flags
-any node silent longer than the configured threshold. Hidden nodes
+any node silent longer than the configured threshold. Retired devices
 (removed from the dashboard) are excluded — a removed node never
 reports again, so flagging it would be a permanent false alarm.
 
@@ -60,8 +60,8 @@ def check_health(db, threshold_minutes, now=None):
     last_seen = {
         node_id: parse_ts(ts) for node_id, ts in db.get_last_seen().items()
     }
-    hidden = db.get_hidden_nodes()
-    visible = {n: t for n, t in last_seen.items() if n not in hidden}
+    retired = db.get_retired_node_ids()
+    visible = {n: t for n, t in last_seen.items() if n not in retired}
     silent = find_silent_nodes(visible, now, threshold_minutes)
     return {
         "checked_at": now.isoformat(timespec="seconds"),
@@ -75,15 +75,15 @@ def check_nan_sensors(db, streak=6):
     """Nodes whose last `streak` readings are all NULL (sensor stuck).
 
     A stuck sensor keeps reporting, so the #54 silence check never
-    trips on it — this is the check that catches it. Hidden nodes are
+    trips on it — this is the check that catches it. Retired devices are
     excluded, same as the silence check. Returns a sorted list of
     stuck node_ids.
     """
-    hidden = db.get_hidden_nodes()
+    retired = db.get_retired_node_ids()
     stuck = []
     for node_id in db.get_last_seen():
-        if node_id in hidden:
-            continue
+        if node_id in retired:
+            continue    
         if db.get_nan_streak(node_id, streak) >= streak:
             stuck.append(node_id)
     stuck.sort()

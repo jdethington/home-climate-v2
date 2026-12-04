@@ -190,3 +190,71 @@ def test_get_location_by_id(tmp_path):
     assert loc["type"] == "indoor"
     assert loc["zone_role"] == "zone1"
     assert db.get_location(999) is None
+
+def test_get_location_sensors(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor0")
+    db.assign_device("AA:BB:CC:DD:EE:01", 1)  # backdoor
+    db.insert_reading("indoor0", 22.0, 50.0, None, "gateway",
+                      device_id="AA:BB:CC:DD:EE:01", location_id=1)
+    db.get_or_create_device("AA:BB:CC:DD:EE:02", "outdoor1")
+    db.assign_device("AA:BB:CC:DD:EE:02", 4)  # back_porch
+    db.insert_reading("outdoor1", 18.0, 40.0, None, "1.1.8",
+                      device_id="AA:BB:CC:DD:EE:02", location_id=4)
+    sensors = db.get_location_sensors()
+    assert len(sensors) == 2
+    backdoor = next(s for s in sensors if s["slug"] == "backdoor")
+    assert backdoor["display_name"] == "Back Door"
+    assert backdoor["type"] == "indoor"
+    assert backdoor["device_mac"] == "AA:BB:CC:DD:EE:01"
+    assert backdoor["temp_c"] == 22.0
+    porch = next(s for s in sensors if s["slug"] == "back_porch")
+    assert porch["type"] == "outdoor"
+    assert porch["device_mac"] == "AA:BB:CC:DD:EE:02"
+
+
+def test_get_location_sensors_excludes_retired(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor0")
+    db.assign_device("AA:BB:CC:DD:EE:01", 1)
+    db.insert_reading("indoor0", 22.0, 50.0, None, "gateway",
+                      device_id="AA:BB:CC:DD:EE:01", location_id=1)
+    assert len(db.get_location_sensors()) == 1
+    db.retire_device("AA:BB:CC:DD:EE:01")
+    assert db.get_location_sensors() == []
+
+
+def test_get_unassigned_devices(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:09", "node-ABCD")
+    db.insert_reading("node-ABCD", 21.0, 45.0, None, "1.1.8",
+                      device_id="AA:BB:CC:DD:EE:09", location_id=None)
+    unassigned = db.get_unassigned_devices()
+    assert len(unassigned) == 1
+    assert unassigned[0]["mac"] == "AA:BB:CC:DD:EE:09"
+    assert unassigned[0]["temp_c"] == 21.0
+
+
+def test_retire_device(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor0")
+    db.assign_device("AA:BB:CC:DD:EE:01", 1)
+    db.retire_device("AA:BB:CC:DD:EE:01")
+    device = db.get_device("AA:BB:CC:DD:EE:01")
+    assert device["active"] == 0
+    assert device["location_id"] is None
+
+
+def test_get_retired_node_ids(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor0")
+    db.assign_device("AA:BB:CC:DD:EE:01", 1)
+    db.insert_reading("indoor0", 22.0, 50.0, None, "gateway",
+                      device_id="AA:BB:CC:DD:EE:01", location_id=1)
+    db.get_or_create_device("AA:BB:CC:DD:EE:02", "outdoor1")
+    db.assign_device("AA:BB:CC:DD:EE:02", 4)
+    db.insert_reading("outdoor1", 18.0, 40.0, None, "1.1.8",
+                      device_id="AA:BB:CC:DD:EE:02", location_id=4)
+    assert db.get_retired_node_ids() == set()
+    db.retire_device("AA:BB:CC:DD:EE:01")
+    assert db.get_retired_node_ids() == {"indoor0"}

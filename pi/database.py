@@ -362,6 +362,108 @@ class Database:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
 
+    def get_location_sensors(self):
+        """Latest reading per location, with location + device info (issue #63, Module 5).
+
+        One entry per location that has a reading from an active
+        device. Retired devices (active = 0) are excluded — their
+        location shows no card until a device is assigned to it
+        again. Each entry has location_id, slug, display_name, type,
+        zone_role, node_id, device_mac, device_name, ts, temp_c,
+        humidity, batt_v, fw_version.
+        """
+        rows = self.conn.execute(
+            """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
+                    r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
+                    d.display_name
+            FROM readings r
+            INNER JOIN (
+                SELECT location_id, MAX(ts) AS max_ts
+                FROM readings
+                WHERE location_id IS NOT NULL
+                GROUP BY location_id
+            ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
+            LEFT JOIN locations l ON l.id = r.location_id
+            LEFT JOIN devices d ON d.mac = r.device_id
+            WHERE d.active = 1 OR d.mac IS NULL
+            ORDER BY l.type, l.slug"""
+        ).fetchall()
+        return [
+            {
+                "location_id": r[0], "slug": r[1], "display_name": r[2],
+                "type": r[3], "zone_role": r[4],
+                "node_id": r[5], "device_mac": r[6], "ts": r[7],
+                "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
+                "fw_version": r[11], "device_name": r[12],
+            }
+            for r in rows
+        ]
+
+    def get_unassigned_devices(self):
+        """Active devices with no location, with their latest reading (issue #63, Module 5).
+
+        D7: an unknown MAC becomes an unassigned device. D9: a
+        removed device that reports again comes back active and
+        unassigned. Each entry has mac, display_name, node_id, ts,
+        temp_c, humidity, batt_v, fw_version (reading fields are
+        None if the device never reported).
+        """
+        rows = self.conn.execute(
+            """SELECT d.mac, d.display_name,
+                    r.node_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version
+            FROM devices d
+            LEFT JOIN (
+                SELECT device_id, MAX(ts) AS max_ts
+                FROM readings
+                WHERE device_id IS NOT NULL
+                GROUP BY device_id
+            ) m ON m.device_id = d.mac
+            LEFT JOIN readings r ON r.device_id = m.device_id AND r.ts = m.max_ts
+            WHERE d.active = 1 AND d.location_id IS NULL
+            ORDER BY d.mac"""
+        ).fetchall()
+        return [
+            {
+                "mac": r[0], "display_name": r[1],
+                "node_id": r[2], "ts": r[3],
+                "temp_c": r[4], "humidity": r[5], "batt_v": r[6],
+                "fw_version": r[7],
+            }
+            for r in rows
+        ]
+
+    def retire_device(self, mac):
+        """Retire + unassign a device (issue #63, D9): Remove in the
+        dashboard. Its readings stay logged. If it reports again,
+        get_or_create_device brings it back active and unassigned."""
+        self.conn.execute(
+            "UPDATE devices SET active = 0, location_id = NULL WHERE mac = ?",
+            (mac,),
+        )
+        self.conn.commit()
+
+    def get_retired_node_ids(self):
+        """node_ids whose current device is retired (issue #63, D9).
+
+        A node's current device is the device_id of its latest
+        reading. Retired devices are excluded from the silence +
+        NaN checks and from the recommendation average, the same
+        way hidden nodes were — a removed device never reports
+        again, so flagging it would be a permanent false alarm.
+        """
+        rows = self.conn.execute(
+            """SELECT DISTINCT r.node_id
+            FROM readings r
+            INNER JOIN (
+                SELECT node_id, MAX(ts) AS max_ts
+                FROM readings
+                GROUP BY node_id
+            ) m ON r.node_id = m.node_id AND r.ts = m.max_ts
+            INNER JOIN devices d ON d.mac = r.device_id
+            WHERE d.active = 0"""
+        ).fetchall()
+        return {r[0] for r in rows}
+
     def get_device(self, mac):
         """A device row as a dict, or None. (issue #63)"""
         row = self.conn.execute(
@@ -459,27 +561,6 @@ class Database:
     def mark_device_named(self, mac):
         self.conn.execute("DELETE FROM paired_devices WHERE mac = ?", (mac,))
         self.conn.commit()
-
-    def hide_node(self, node_id):
-        self.conn.execute(
-            "INSERT OR REPLACE INTO hidden_nodes (node_id, hidden_at) VALUES (?, ?)",
-            (node_id, _now_iso()),
-        )
-        self.conn.commit()
-
-    def unhide_node(self, node_id):
-        self.conn.execute("DELETE FROM hidden_nodes WHERE node_id = ?", (node_id,))
-        self.conn.commit()
-
-    def is_hidden(self, node_id):
-        row = self.conn.execute(
-            "SELECT 1 FROM hidden_nodes WHERE node_id = ?", (node_id,)
-        ).fetchone()
-        return row is not None
-
-    def get_hidden_nodes(self):
-        rows = self.conn.execute("SELECT node_id FROM hidden_nodes").fetchall()
-        return {r[0] for r in rows}
 
     def clear_node_status(self, node_id):
         # A node sending readings is definitively out of OTA mode.

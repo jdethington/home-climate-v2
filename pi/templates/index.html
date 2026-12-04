@@ -88,6 +88,7 @@
     <div id="new-devices"></div>
     <ul id="reasons"></ul>
     <div class="cards" id="cards"></div>
+    <div id="unassigned"></div>
     <div id="charts"></div>
     <script>
         let unit = localStorage.getItem("homeclimate-unit") || "C";
@@ -235,18 +236,41 @@
                 }
                 const div = document.createElement("div");
                 div.className = "card";
+                const deviceSuffix = s.device_mac ? s.device_mac.slice(-5) : "";
                 div.innerHTML = `
-                    <h2>${s.node_id}</h2>
+                    <h2>${s.display_name}</h2>
+                    <p>${s.device_name || s.node_id} · …${deviceSuffix}</p>
                     ${suspectHtml}
                     ${stuckHtml}
                     <p>${toDisplay(s.temp_c)}${unitLabel()} &nbsp; ${s.humidity === null ? "—" : s.humidity + "% RH"}</p>
                     <p>Battery: ${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"} &nbsp; FW ${s.fw_version}</p>
                     <p>Last seen: ${new Date(s.ts).toLocaleString()}</p>
                     ${otaHtml}
-                    ${isGateway ? "" : `<button data-remove="${s.node_id}">Remove</button>`}
+                    ${isGateway ? "" : `<button data-remove="${s.device_mac}" data-label="${s.display_name}">Remove</button>`}
                 `;
                 cards.appendChild(div);
             });
+
+            const unEl = document.getElementById("unassigned");
+            unEl.innerHTML = "";
+            const unassigned = data.unassigned_devices || [];
+            if (unassigned.length > 0) {
+                const h = document.createElement("h2");
+                h.textContent = "Unassigned devices";
+                unEl.appendChild(h);
+                unassigned.forEach((d) => {
+                    const suffix = d.mac ? d.mac.slice(-5) : "";
+                    const div = document.createElement("div");
+                    div.className = "card";
+                    div.innerHTML = `
+                        <h3>${d.display_name || "unknown node"} · …${suffix}</h3>
+                        <p>${d.temp_c === null ? "No readings yet" : toDisplay(d.temp_c) + unitLabel() + " &nbsp; " + (d.humidity === null ? "—" : d.humidity + "% RH")}</p>
+                        <p>Last seen: ${d.ts ? new Date(d.ts).toLocaleString() : "—"}</p>
+                        <button data-remove="${d.mac}" data-label="${d.display_name || d.mac}">Remove</button>
+                    `;
+                    unEl.appendChild(div);
+                });
+            }
         }
 
         async function loadCharts() {
@@ -351,14 +375,13 @@
             }
         });
 
-        document.getElementById("cards").addEventListener("click", async (e) => {
-            const btn = e.target.closest("[data-remove]");
-            if (!btn) return;
-            const nodeId = btn.dataset.remove;
-            if (!confirm(`Remove ${nodeId} from the dashboard and LED tracking? Its readings stay logged, and it comes back automatically if it reports again.`)) return;
+        async function removeDevice(btn) {
+            const mac = btn.dataset.remove;
+            const label = btn.dataset.label || mac;
+            if (!confirm(`Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`)) return;
             btn.disabled = true;
             try {
-                const res = await fetch(`/api/remove/${nodeId}`, { method: "POST" });
+                const res = await fetch(`/api/remove/${mac}`, { method: "POST" });
                 const data = await res.json();
                 if (!data.ok) throw new Error(data.error || "remove failed");
                 await loadStatus();  // re-render without the removed card
@@ -366,6 +389,18 @@
                 alert(`Remove failed: ${err.message}`);
                 btn.disabled = false;
             }
+        }
+
+        document.getElementById("cards").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-remove]");
+            if (!btn) return;
+            await removeDevice(btn);
+        });
+
+        document.getElementById("unassigned").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-remove]");
+            if (!btn) return;
+            await removeDevice(btn);
         });
 
         document.getElementById("new-devices").addEventListener("click", async (e) => {

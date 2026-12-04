@@ -65,29 +65,8 @@ def index():
 def api_status():
     db = Database(DB_PATH)
     try:
-        latest = db.conn.execute(
-            """SELECT r.node_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version
-                FROM readings r
-                INNER JOIN (
-                    SELECT node_id, MAX(ts) AS max_ts
-                    FROM readings
-                    GROUP BY node_id
-                ) m ON r.node_id = m.node_id AND r.ts = m.max_ts
-               ORDER BY r.node_id"""
-        ).fetchall()
-        sensors = [
-            {
-                "node_id": row[0],
-                "ts": row[1],
-                "temp_c": row[2],
-                "humidity": row[3],
-                "batt_v": row[4],
-                "fw_version": row[5],
-            }
-            for row in latest
-        ]
-        hidden = db.get_hidden_nodes()
-        sensors = [s for s in sensors if s["node_id"] not in hidden]
+        sensors = db.get_location_sensors()
+        unassigned = db.get_unassigned_devices()
         verdict, reasons = db.get_latest_recommendation()
         alerts = db.get_nws_alerts()
         node_status = db.get_node_status()
@@ -113,7 +92,7 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()
@@ -159,26 +138,37 @@ def update_node(node_id):
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
 
-@app.route("/api/remove/<node_id>", methods=["POST"])
-def remove_node(node_id):
-    """Remove a node from the dashboard + LED tracking: tell the gateway
-    to forget it, then hide it in the DB (its readings stay logged).
-    If the node reports again, it is re-added automatically."""
-    payload = json.dumps({"forget": node_id})
-    try:
-        mqtt_publish.single(
-            "homeclimate/gateway/cmd", payload,
-            hostname=MQTT_HOST, port=MQTT_PORT,
-        )
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 502
+@app.route("/api/remove/<mac>", methods=["POST"])
+def remove_device(mac):
+    """Remove a device (issue #63, D9): tell the gateway to forget
+    it, then retire + unassign it in the DB (its readings stay
+    logged). If the device reports again, it comes back active
+    and unassigned."""
     db = Database(DB_PATH)
     try:
-        db.hide_node(node_id)
+        device = db.get_device(mac)
+        if device is None:
+            return jsonify({"ok": False, "error": "unknown device"}), 404
+        # The gateway tracks nodes by node_id — find this device's
+        # current node_id from its latest reading.
+        row = db.conn.execute(
+            "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
+            (mac,),
+        ).fetchone()
+        if row is not None:
+            payload = json.dumps({"forget": row[0]})
+            try:
+                mqtt_publish.single(
+                    "homeclimate/gateway/cmd", payload,
+                    hostname=MQTT_HOST, port=MQTT_PORT,
+                )
+            except Exception as e:
+                return jsonify({"ok": False, "error": str(e)}), 502
+        db.retire_device(mac)
+        return jsonify({"ok": True, "mac": mac})
     finally:
         db.close()
-    return jsonify({"ok": True, "node_id": node_id})
-
+        
 @app.route("/api/acknowledge", methods=["POST"])
 def acknowledge():
     """Acknowledge the current silent episode (issue #54): re-alerts

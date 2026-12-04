@@ -68,10 +68,6 @@ def on_message(client, userdata, msg):
         print(f"Ignoring message without node_id on {msg.topic}")
         return
 
-    if userdata["db"].is_hidden(node_id):
-        userdata["db"].unhide_node(node_id)
-        print(f"Re-added {node_id} — it reported again after being removed")
-
     # Per-device temp calibration (issue #52): correct a known bias
     # (e.g. indoor0 reads ~3C high from gateway board heat) before
     # filtering and storage, so the DB, the average, and the detector
@@ -120,7 +116,7 @@ def on_message(client, userdata, msg):
     userdata["recommender"].update(
         node_id, temp_c, humidity, location_type=location_type
     )    
-    hidden = userdata["db"].get_hidden_nodes()
+    hidden = userdata["db"].get_retired_node_ids()
 
     verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
     userdata["db"].set_latest_recommendation(verdict, reasons)
