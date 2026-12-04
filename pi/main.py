@@ -156,6 +156,21 @@ def on_message(client, userdata, msg):
         json.dumps({"recommendation": verdict, "reasons": reasons}),
         retain=True,
     )
+
+    # D10 (#63): publish the Pi-assigned display numbers to the gateway
+    # (retained) whenever the mapping changes, so the gateway's LED
+    # blinks the right number for a stale device. The mapping is tiny
+    # and changes only when a device is added, assigned, or removed —
+    # the cache means this publishes almost never.
+    mapping = userdata["db"].get_display_mapping()
+    if mapping != userdata.get("last_display_mapping"):
+        client.publish(
+            "homeclimate/gateway/display",
+            json.dumps(mapping),
+            retain=True,
+        )
+        userdata["last_display_mapping"] = mapping
+
     stamp = datetime.now().isoformat(timespec='seconds')
     print(f"{stamp} {msg.topic}: {msg.payload.decode()} -> {verdict}: {'; '.join(reasons)}")
 

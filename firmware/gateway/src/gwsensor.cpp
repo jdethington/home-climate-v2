@@ -31,15 +31,18 @@ void gwsensorLoop()
         return;
     lastReadMs = now;
 
+    uint8_t gwMac[6];
+    WiFi.macAddress(gwMac);
+
     float t = dht.readTemperature();
     float h = dht.readHumidity();
     if (isnan(t) || isnan(h))
     {
         Serial.println("GWSENSOR: DHT read failed");
-        ledsMarkNodeFresh(SENSOR_NODE_ID, false);
+        ledsMarkNodeFresh(gwMac, false, SENSOR_NODE_ID);
         return;
     }
-    ledsMarkNodeFresh(SENSOR_NODE_ID, true); // sensor is alive — mark fresh on read, like the ESP-NOW nodes
+    ledsMarkNodeFresh(gwMac, true, SENSOR_NODE_ID); // sensor is alive — mark fresh on read, like the ESP-NOW nodes
 
     JsonDocument doc;
     doc["node_id"] = SENSOR_NODE_ID;
@@ -51,7 +54,7 @@ void gwsensorLoop()
     doc["humidity"] = h;
     doc["batt_v"] = nullptr; // mains-powered, no battery
     doc["boot_count"] = 0;
-    
+
     String jsonStr;
     serializeJson(doc, jsonStr);
 

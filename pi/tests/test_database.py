@@ -31,10 +31,35 @@ def make_v6_db(path, readings):
     conn.commit()
     conn.close()
 
+def make_v7_db(path, devices):
+    """A database as it stood before migration 8: schema version 7
+    with the given (mac, location_id) devices already stored."""
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)")
+    for version in sorted(MIGRATIONS):
+        if version > 7:
+            break
+        steps = MIGRATIONS[version]
+        if callable(steps):
+            steps(conn)
+        else:
+            for sql in steps:
+                conn.execute(sql)
+    conn.execute("INSERT INTO schema_version (version) VALUES (7)")
+    for mac, location_id in devices:
+        conn.execute(
+            """INSERT OR REPLACE INTO devices (mac, display_name, location_id, fw_version, sensor_type, active)
+                VALUES (?, ?, ?, NULL, NULL, 1)""",
+            (mac, "node", location_id),
+        )
+    conn.commit()
+    conn.close()
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 7
+    assert db.version == 8
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -60,7 +85,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 7
+    assert db.version == 8
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -104,7 +129,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 7
+    assert db.version == 8
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -258,3 +283,57 @@ def test_get_retired_node_ids(tmp_path):
     assert db.get_retired_node_ids() == set()
     db.retire_device("AA:BB:CC:DD:EE:01")
     assert db.get_retired_node_ids() == {"indoor0"}
+
+
+def test_display_number_backfill(tmp_path):
+    # A v7 DB with the five real devices: the backfill numbers the
+    # four non-gateway ones by location order, the gateway gets none.
+    db = make_v7_db(str(tmp_path / "test.db"), [
+        ("04:B2:47:97:E4:34", 1),  # gateway -> backdoor
+        ("04:B2:47:82:E4:EC", 2),  # indoor1 -> desk
+        ("AA:BB:CC:DD:EE:02", 3),  # indoor2 -> pantry
+        ("04:B2:47:96:CF:CC", 4),  # outdoor1 -> back_porch
+        ("B4:BF:E9:DE:0B:A8", 5),  # outdoor2 -> backyard
+    ])
+    db = Database(str(tmp_path / "test.db"))  # runs migration 8
+    assert db.get_device("04:B2:47:97:E4:34")["display_number"] is None
+    assert db.get_device("04:B2:47:82:E4:EC")["display_number"] == 1
+    assert db.get_device("AA:BB:CC:DD:EE:02")["display_number"] == 2
+    assert db.get_device("04:B2:47:96:CF:CC")["display_number"] == 3
+    assert db.get_device("B4:BF:E9:DE:0B:A8")["display_number"] == 4
+
+
+def test_display_number_assigned_on_create(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    d1 = db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor1")
+    assert d1["display_number"] == 1
+    d2 = db.get_or_create_device("AA:BB:CC:DD:EE:02", "outdoor1")
+    assert d2["display_number"] == 2
+    # The gateway's own device gets no number (D10).
+    gw = db.get_or_create_device("04:B2:47:97:E4:34", "indoor0")
+    assert gw["display_number"] is None
+
+
+def test_display_mapping(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor1")
+    db.assign_device("AA:BB:CC:DD:EE:01", 2)  # desk
+    db.get_or_create_device("AA:BB:CC:DD:EE:02", "outdoor1")
+    db.assign_device("AA:BB:CC:DD:EE:02", 4)  # back_porch
+    assert db.get_display_mapping() == [
+        {"mac": "AA:BB:CC:DD:EE:01", "number": 1, "type": "indoor"},
+        {"mac": "AA:BB:CC:DD:EE:02", "number": 2, "type": "outdoor"},
+    ]
+
+
+def test_retired_device_keeps_display_number(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.get_or_create_device("AA:BB:CC:DD:EE:01", "indoor1")
+    db.assign_device("AA:BB:CC:DD:EE:01", 2)
+    db.retire_device("AA:BB:CC:DD:EE:01")
+    # A new device does NOT reuse the retired one's number (D9: the
+    # retired device keeps it if it reports again).
+    d2 = db.get_or_create_device("AA:BB:CC:DD:EE:02", "outdoor1")
+    assert d2["display_number"] == 2
+    # And the retired device is not in the mapping.
+    assert db.get_display_mapping() == []

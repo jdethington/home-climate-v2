@@ -237,9 +237,9 @@
                 const div = document.createElement("div");
                 div.className = "card";
                 const deviceSuffix = s.device_mac ? s.device_mac.slice(-5) : "";
-                div.innerHTML = `
+                const ledNum = s.display_number != null ? ` · LED ${s.display_number}` : ""; div.innerHTML = `
                     <h2>${s.display_name}</h2>
-                    <p>${s.device_name || s.node_id} · …${deviceSuffix}</p>
+                    <p>${s.device_name || s.node_id} · …${deviceSuffix}${ledNum}</p>
                     ${suspectHtml}
                     ${stuckHtml}
                     <p>${toDisplay(s.temp_c)}${unitLabel()} &nbsp; ${s.humidity === null ? "—" : s.humidity + "% RH"}</p>

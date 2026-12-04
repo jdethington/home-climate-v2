@@ -1,8 +1,8 @@
 #include "leds.h"
 #include <WiFi.h>
 #include <cstring>
+#include <ArduinoJson.h>
 #include "parse.h" // validNodeId()
-#include <Preferences.h>
 
 #define LED_WIFI 16
 #define LED_RGB_R 13
@@ -34,19 +34,41 @@
 
 // NVS keys for the tracked-node list (namespace "climate", shared with
 // the Wi-Fi config). The list is saved when a node is added, loaded on boot.
+// MACs live under "led_mac0".."led_mac7" (new in #63 — the old
+// "led_node*" keys held node IDs only, which cannot be mapped back to
+// a MAC, so a list saved before this change is ignored and rebuilt
+// as nodes report, within 5 min).
 #define NVS_NAMESPACE "climate"
 #define NVS_COUNT_KEY "led_count"
 // Node IDs live under "led_node0".."led_node7".
 
+// A tracked device, keyed by MAC (issue #63, D10). The nodeId is kept
+// for the forget lookup and for logging; the display number and zone
+// come from the Pi's display mapping.
 struct TrackedNode
 {
+    uint8_t mac[6];
     char nodeId[16];
-    unsigned long lastMs; // last report (millis)
-    bool sensorOk;        // false if the last payload had NaN readings
+    unsigned long lastMs;  // last report (millis)
+    bool sensorOk;         // false if the last payload had NaN readings
+    uint8_t displayNumber; // Pi-assigned (0 = none — gateway sensor, or mapping not yet received)
+    bool indoor;           // zone, from the mapping or the nodeId prefix fallback
 };
 
 static TrackedNode nodes[MAX_TRACKED_NODES];
 static uint8_t nodeCount = 0;
+
+// The Pi-assigned display mapping (issue #63, D10): MAC -> number + zone.
+// Received as retained MQTT on homeclimate/gateway/display.
+struct DisplayEntry
+{
+    uint8_t mac[6];
+    uint8_t number;
+    bool indoor;
+    bool used;
+};
+
+static DisplayEntry displayMap[MAX_TRACKED_NODES];
 
 enum class BlinkPhase
 {
@@ -80,21 +102,102 @@ static void setRgb(uint8_t r, uint8_t g, uint8_t b)
 
 // Zone of a node ID: true = indoor, false = outdoor. Only called for
 // IDs that passed validNodeId(), so the prefix is always one of the two.
+// Used as the zone fallback until the Pi's display mapping arrives.
 static bool isIndoor(const char *nodeId)
 {
     return strncmp(nodeId, "indoor", 6) == 0;
 }
 
-// Trailing number of a node ID ("indoor2" -> 2, "outdoor12" -> 12).
-static uint8_t nodeNumber(const char *nodeId)
+// Parse "AA:BB:CC:DD:EE:FF" into 6 bytes. Returns false on bad input.
+static bool parseMac(const char *str, uint8_t *mac)
 {
-    const char *p = nodeId;
-    while (*p && (*p < '0' || *p > '9'))
-        p++;
-    uint8_t n = 0;
-    while (*p >= '0' && *p <= '9')
-        n = n * 10 + (*p++ - '0');
-    return n;
+    if (str == nullptr || strlen(str) != 17)
+        return false;
+    for (uint8_t i = 0; i < 6; i++)
+    {
+        char byteStr[3] = {str[i * 3], str[i * 3 + 1], '\0'};
+        char *end = nullptr;
+        long v = strtol(byteStr, &end, 16);
+        if (end == nullptr || *end != '\0' || v < 0 || v > 255)
+            return false;
+        if (i < 5 && str[i * 3 + 2] != ':')
+            return false;
+        mac[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+// Format a MAC as "AA:BB:CC:DD:EE:FF" (for logging / NVS).
+static void formatMac(const uint8_t *mac, char *out, size_t outSize)
+{
+    snprintf(out, outSize, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// Look up a MAC in the Pi's display mapping. Returns false if unknown.
+static bool lookupDisplay(const uint8_t *mac, uint8_t &number, bool &indoor)
+{
+    for (uint8_t i = 0; i < MAX_TRACKED_NODES; i++)
+    {
+        if (!displayMap[i].used)
+            continue;
+        if (memcmp(displayMap[i].mac, mac, 6) != 0)
+            continue;
+        number = displayMap[i].number;
+        indoor = displayMap[i].indoor;
+        return true;
+    }
+    return false;
+}
+
+// Apply the display mapping to every tracked node (after the mapping
+// arrives, or when a node is first seen).
+static void applyDisplayMapping()
+{
+    for (uint8_t i = 0; i < nodeCount; i++)
+    {
+        uint8_t number = 0;
+        bool indoor = isIndoor(nodes[i].nodeId);
+        if (lookupDisplay(nodes[i].mac, number, indoor))
+        {
+            nodes[i].displayNumber = number;
+            nodes[i].indoor = indoor;
+        }
+        // Not in the mapping yet: keep the nodeId-prefix zone and no
+        // number (dim, no blink) until the mapping arrives.
+    }
+}
+
+void ledsSetDisplayMapping(const char *json)
+{
+    JsonDocument doc;
+    if (deserializeJson(doc, json))
+    {
+        Serial.println("LEDS: display mapping bad JSON, ignored");
+        return;
+    }
+    // Clear the old mapping, then rebuild it from the array.
+    for (uint8_t i = 0; i < MAX_TRACKED_NODES; i++)
+        displayMap[i].used = false;
+    uint8_t count = 0;
+    for (JsonObject entry : doc.as<JsonArray>())
+    {
+        const char *macStr = entry["mac"];
+        uint8_t mac[6];
+        if (macStr == nullptr || !parseMac(macStr, mac))
+            continue;
+        if (count >= MAX_TRACKED_NODES)
+            break;
+        uint8_t number = entry["number"] | 0;
+        const char *type = entry["type"];
+        displayMap[count].used = true;
+        memcpy(displayMap[count].mac, mac, 6);
+        displayMap[count].number = number;
+        displayMap[count].indoor = (type != nullptr && strcmp(type, "indoor") == 0);
+        count++;
+    }
+    Serial.printf("LEDS: display mapping loaded (%u devices)\n", count);
+    applyDisplayMapping();
 }
 
 static void saveTrackedNodes()
@@ -104,16 +207,24 @@ static void saveTrackedNodes()
     prefs.putUChar(NVS_COUNT_KEY, nodeCount);
     for (uint8_t i = 0; i < nodeCount; i++)
     {
-        char key[12];
-        snprintf(key, sizeof(key), "led_node%u", i);
-        prefs.putString(key, nodes[i].nodeId);
+        char macKey[12];
+        snprintf(macKey, sizeof(macKey), "led_mac%u", i);
+        char macStr[18];
+        formatMac(nodes[i].mac, macStr, sizeof(macStr));
+        prefs.putString(macKey, macStr);
+        char nodeKey[12];
+        snprintf(nodeKey, sizeof(nodeKey), "led_node%u", i);
+        prefs.putString(nodeKey, nodes[i].nodeId);
     }
     // Clear any stale keys beyond the current list (a node was removed).
     for (uint8_t i = nodeCount; i < MAX_TRACKED_NODES; i++)
     {
-        char key[12];
-        snprintf(key, sizeof(key), "led_node%u", i);
-        prefs.remove(key);
+        char macKey[12];
+        snprintf(macKey, sizeof(macKey), "led_mac%u", i);
+        prefs.remove(macKey);
+        char nodeKey[12];
+        snprintf(nodeKey, sizeof(nodeKey), "led_node%u", i);
+        prefs.remove(nodeKey);
     }
     prefs.end();
 }
@@ -128,24 +239,37 @@ static void loadTrackedNodes()
     unsigned long now = millis();
     for (uint8_t i = 0; i < count; i++)
     {
-        char key[12];
-        snprintf(key, sizeof(key), "led_node%u", i);
-        String id = prefs.getString(key, "");
+        char macKey[12];
+        snprintf(macKey, sizeof(macKey), "led_mac%u", i);
+        String macStr = prefs.getString(macKey, "");
+        uint8_t mac[6];
+        // No MAC key (a list saved before #63) — that entry cannot be
+        // mapped back to a device, so it is skipped and rebuilt when
+        // the node next reports.
+        if (macStr.length() == 0 || !parseMac(macStr.c_str(), mac))
+            continue;
+        char nodeKey[12];
+        snprintf(nodeKey, sizeof(nodeKey), "led_node%u", i);
+        String id = prefs.getString(nodeKey, "");
         if (id.length() == 0 || !validNodeId(id.c_str()))
             continue;
+        memcpy(nodes[nodeCount].mac, mac, 6);
         snprintf(nodes[nodeCount].nodeId, sizeof(nodes[nodeCount].nodeId), "%s", id.c_str());
         // Freshness is unknown after a reboot — give every loaded node
         // the full grace window (it will report within 5 min if alive).
         nodes[nodeCount].lastMs = now;
-        nodes[nodeCount].sensorOk = true; // assume OK until it reports otherwise
+        nodes[nodeCount].sensorOk = true;   // assume OK until it reports otherwise
+        nodes[nodeCount].displayNumber = 0; // filled in by applyDisplayMapping
+        nodes[nodeCount].indoor = isIndoor(id.c_str());
         nodeCount++;
     }
     prefs.end();
+    applyDisplayMapping();
     if (nodeCount > 0)
         Serial.printf("LEDS: loaded %u nodes from NVS\n", nodeCount);
 }
 
-void ledsMarkNodeFresh(const char *nodeId, bool sensorOk)
+void ledsMarkNodeFresh(const uint8_t *mac, bool sensorOk, const char *nodeId)
 {
     // Only named indoor/outdoor nodes are tracked — provisional IDs
     // (node-XXXX) are excluded until the node is named.
@@ -153,21 +277,40 @@ void ledsMarkNodeFresh(const char *nodeId, bool sensorOk)
         return;
     for (uint8_t i = 0; i < nodeCount; i++)
     {
-        if (strcmp(nodes[i].nodeId, nodeId) == 0)
+        if (memcmp(nodes[i].mac, mac, 6) != 0)
+            continue;
+        // Same device, possibly renamed — update the name in place so
+        // no phantom stale entry is left behind (issue #63, D10).
+        snprintf(nodes[i].nodeId, sizeof(nodes[i].nodeId), "%s", nodeId);
+        nodes[i].lastMs = millis();
+        nodes[i].sensorOk = sensorOk;
+        uint8_t number = 0;
+        bool indoor = isIndoor(nodeId);
+        if (lookupDisplay(mac, number, indoor))
         {
-            nodes[i].lastMs = millis();
-            nodes[i].sensorOk = sensorOk;
-            return;
+            nodes[i].displayNumber = number;
+            nodes[i].indoor = indoor;
         }
+        return;
     }
     if (nodeCount >= MAX_TRACKED_NODES)
     {
         Serial.printf("LEDS: node table full, ignoring %s\n", nodeId);
         return;
     }
+    memcpy(nodes[nodeCount].mac, mac, 6);
     snprintf(nodes[nodeCount].nodeId, sizeof(nodes[nodeCount].nodeId), "%s", nodeId);
     nodes[nodeCount].lastMs = millis();
     nodes[nodeCount].sensorOk = sensorOk;
+    nodes[nodeCount].displayNumber = 0;
+    nodes[nodeCount].indoor = isIndoor(nodeId);
+    uint8_t number = 0;
+    bool indoor = isIndoor(nodeId);
+    if (lookupDisplay(mac, number, indoor))
+    {
+        nodes[nodeCount].displayNumber = number;
+        nodes[nodeCount].indoor = indoor;
+    }
     nodeCount++;
     saveTrackedNodes();
     Serial.printf("LEDS: tracking %s (%u nodes)\n", nodeId, nodeCount);
@@ -220,7 +363,7 @@ static void updateZoneLed(int pin, bool indoor, ZoneBlink &b, unsigned long now)
     uint8_t sensorDead = 0;
     for (uint8_t i = 0; i < nodeCount; i++)
     {
-        if (isIndoor(nodes[i].nodeId) != indoor)
+        if (nodes[i].indoor != indoor)
             continue;
         known++;
         // A silent node is stale whatever its last sensor state was;
@@ -256,23 +399,24 @@ static void updateZoneLed(int pin, bool indoor, ZoneBlink &b, unsigned long now)
         ledcWrite(pin, DUTY_DIM);
         if (now - b.lastSeqMs >= BLINK_INTERVAL_MS)
         {
-            // Build the missing-node list. Node 0 (indoor0, the gateway's
-            // own sensor) is skipped — its failure is a sensor failure,
-            // which gets its own pattern (module 2).
+            // Build the missing-node list from the Pi-assigned display
+            // numbers (issue #63, D10). A device with no number — the
+            // gateway's own sensor, or one whose mapping has not
+            // arrived yet — is skipped: dim, no blink.
             b.missingCount = 0;
             for (uint8_t i = 0; i < nodeCount; i++)
             {
-                if (isIndoor(nodes[i].nodeId) != indoor)
+                if (nodes[i].indoor != indoor)
                     continue;
                 if (now - nodes[i].lastMs <= STALE_MS)
                     continue;
-                uint8_t num = nodeNumber(nodes[i].nodeId);
+                uint8_t num = nodes[i].displayNumber;
                 if (num == 0)
                     continue;
                 b.missing[b.missingCount++] = num;
             }
             if (b.missingCount == 0)
-                return; // only indoor0 is stale — dim, no blink (module 2)
+                return; // only unnumbered nodes stale — dim, no blink
             b.nodeIdx = 0;
             b.blinkIdx = 0;
             b.phase = BlinkPhase::ON;

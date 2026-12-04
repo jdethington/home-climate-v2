@@ -116,6 +116,27 @@ def _migrate_7(conn):
         "CREATE INDEX IF NOT EXISTS idx_readings_device_ts ON readings (device_id, ts)"
     )
 
+def _migrate_8(conn):
+    # D10 (#63): a Pi-assigned display number per device, so the
+    # gateway can blink it when the device goes stale. The gateway's
+    # own device gets no number — its sensor never blinks one.
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()]
+    if "display_number" not in cols:
+        conn.execute("ALTER TABLE devices ADD COLUMN display_number INTEGER")
+    # Backfill: number the non-gateway devices by location order
+    # (desk=1, pantry=2, back_porch=3, backyard=4). A device with no
+    # location gets its number when it is created (see
+    # get_or_create_device), not here.
+    rows = conn.execute(
+        "SELECT mac FROM devices WHERE mac != ? AND location_id IS NOT NULL ORDER BY location_id",
+        (GATEWAY_MAC,),
+    ).fetchall()
+    for i, (mac,) in enumerate(rows, start=1):
+        conn.execute(
+            "UPDATE devices SET display_number = ? WHERE mac = ? AND display_number IS NULL",
+            (i, mac),
+        )
+
 # Migrations run in order on every startup; each one only runs if the
 # stored version is below its number, so re-running is safe.
 MIGRATIONS = {
@@ -202,6 +223,8 @@ MIGRATIONS = {
     ],
 
     7: _migrate_7,
+
+    8: _migrate_8,
 }
 
 def _now_iso():
@@ -375,7 +398,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name
+                    d.display_name, d.display_number
             FROM readings r
             INNER JOIN (
                 SELECT location_id, MAX(ts) AS max_ts
@@ -394,7 +417,7 @@ class Database:
                 "type": r[3], "zone_role": r[4],
                 "node_id": r[5], "device_mac": r[6], "ts": r[7],
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
-                "fw_version": r[11], "device_name": r[12],
+                "fw_version": r[11], "device_name": r[12], "display_number": r[13],
             }
             for r in rows
         ]
@@ -432,6 +455,27 @@ class Database:
             for r in rows
         ]
 
+    def get_display_mapping(self):
+        """Devices the gateway should blink, as a list (issue #63, D10).
+
+        Each entry: {"mac": ..., "number": N, "type": "indoor"/"outdoor"}.
+        Only active devices with a display number AND a location are
+        included — the type comes from the location, and an unassigned
+        device has no zone to blink in. The gateway's own device has
+        no number and is never listed.
+        """
+        rows = self.conn.execute(
+            """SELECT d.mac, d.display_number, l.type
+            FROM devices d
+            INNER JOIN locations l ON l.id = d.location_id
+            WHERE d.active = 1 AND d.display_number IS NOT NULL
+            ORDER BY d.display_number"""
+        ).fetchall()
+        return [
+            {"mac": mac, "number": num, "type": typ}
+            for mac, num, typ in rows
+        ]
+
     def retire_device(self, mac):
         """Retire + unassign a device (issue #63, D9): Remove in the
         dashboard. Its readings stay logged. If it reports again,
@@ -467,12 +511,28 @@ class Database:
     def get_device(self, mac):
         """A device row as a dict, or None. (issue #63)"""
         row = self.conn.execute(
-            "SELECT mac, display_name, location_id, fw_version, sensor_type, active FROM devices WHERE mac = ?",
+            "SELECT mac, display_name, location_id, fw_version, sensor_type, active, display_number FROM devices WHERE mac = ?",
             (mac,),
         ).fetchone()
         if row is None:
             return None
-        return {"mac": row[0], "display_name": row[1], "location_id": row[2], "fw_version": row[3], "sensor_type": row[4], "active": row[5]}
+        return {"mac": row[0], "display_name": row[1], "location_id": row[2], "fw_version": row[3], "sensor_type": row[4], "active": row[5], "display_number": row[6]}
+
+    def _next_display_number(self):
+        """Lowest unused display number 1..8, or None if full (issue #63, D10).
+
+        Numbers are never reused — a retired device keeps its number,
+        so if it reports again (D9) there is no collision. 8 matches
+        the gateway's MAX_TRACKED_NODES. A device that gets None is
+        still tracked, it just has no number to blink.
+        """
+        used = {r[0] for r in self.conn.execute(
+            "SELECT display_number FROM devices WHERE display_number IS NOT NULL"
+        ).fetchall()}
+        for n in range(1, 9):
+            if n not in used:
+                return n
+        return None
 
     def get_or_create_device(self, mac, display_name, sensor_type=None):
         """Look up a device by MAC; create it unassigned if new (issue #63, D7).
@@ -483,10 +543,11 @@ class Database:
         """
         device = self.get_device(mac)
         if device is None:
+            number = None if mac == GATEWAY_MAC else self._next_display_number()
             self.conn.execute(
-                """INSERT INTO devices (mac, display_name, location_id, fw_version, sensor_type, active)
-                    VALUES (?, ?, NULL, NULL, ?, 1)""",
-                (mac, display_name, sensor_type),
+                """INSERT INTO devices (mac, display_name, location_id, fw_version, sensor_type, active, display_number)
+                    VALUES (?, ?, NULL, NULL, ?, 1, ?)""",
+                (mac, display_name, sensor_type, number),
             )
             self.conn.commit()
             return self.get_device(mac)

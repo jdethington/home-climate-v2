@@ -214,8 +214,7 @@ static void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data
     SensorPayload pkt;
     memcpy(&pkt, data, sizeof(pkt));
     learnMac(pkt.node_id, info->src_addr);
-    ledsMarkNodeFresh(pkt.node_id, !isnan(pkt.temp_c) && !isnan(pkt.humidity));
-
+    ledsMarkNodeFresh(info->src_addr, !isnan(pkt.temp_c) && !isnan(pkt.humidity), pkt.node_id);
     digitalWrite(RX_LED_PIN, HIGH);
     rxLedOnMs = millis();
 
