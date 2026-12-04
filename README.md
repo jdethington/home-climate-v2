@@ -43,7 +43,8 @@ LEDs (all on the gateway board):
   of slack):
   - All nodes in the zone fresh → LED at full brightness.
   - A node stale → LED dims to 1/4 brightness, and once per minute it
-    blinks the missing node number at full brightness (two blinks = node 2).
+    blinks the missing node's Pi-assigned display number at full
+    brightness (two blinks = display number 2; see Node identity (#63)).
   - A node reporting with a broken sensor (NaN readings) → fast
     double-blink (two 150 ms flashes, 1 s pause, repeating) at full
     brightness. Sensor-dead takes priority over the stale blink.
@@ -52,20 +53,23 @@ LEDs (all on the gateway board):
   - Un-named (provisional `node-XXXX`) nodes aren't tracked until named.
 - RX (GPIO 2, onboard) — blinks 150 ms on each ESP-NOW packet received.
 
-The known-node list is stored in the gateway's NVS (namespace `climate`),
-so it survives a reboot — loaded nodes get a 6-min grace window to
-report. Stale nodes are never removed automatically: the dashboard's
-Remove button hides the node (its readings stay logged, and removed
-nodes are excluded from the recommendation averages) and tells the
-gateway to forget it via `homeclimate/gateway/cmd`. A removed node that
-reports again is re-added automatically, on both sides.
+The gateway tracks devices by MAC (see Node identity (#63)), so a
+renamed or replaced node keeps its identity — no phantom stale entry.
+The known-device list is stored in the gateway's NVS (namespace
+`climate`), so it survives a reboot — loaded devices get a 6-min grace
+window to report. Stale devices are never removed automatically: the
+dashboard's Remove button retires the device (its readings stay logged,
+and removed devices are excluded from the recommendation averages) and
+tells the gateway to forget it via `homeclimate/gateway/cmd`. A removed
+device that reports again comes back active and unassigned, on both sides.
 
 The gateway's own sensor reports as node `indoor0` (location "backdoor")
 every 5 min via MQTT, like a node — `fw_version` is `"gateway"` and
 `batt_v` is null (mains-powered). It counts toward the indoor zone
-average (the recommender matches the `indoor` prefix). The dashboard
-shows "Gateway" in place of a firmware update button for it; the gateway
-itself updates over ElegantOTA at `http://<gateway-ip>/update`.
+average (the recommender groups by location type, not by node name).
+The dashboard shows "Gateway" in place of a firmware update button for
+it; the gateway itself updates over ElegantOTA at
+`http://<gateway-ip>/update`.
 
 ## Health monitoring (#54)
 
@@ -95,8 +99,8 @@ alert went out, and when the next one is due. If an alert fails to
 send (no topic, or ntfy unreachable) the state is left untouched, so
 the next run retries it.
 
-Hidden nodes (removed from the dashboard) are excluded — a removed
-node never reports again, so flagging it would be a permanent false
+Retired devices (removed from the dashboard) are excluded — a removed
+device never reports again, so flagging it would be a permanent false
 alarm.
 
 The timer service needs the ntfy topic, like the logging service —
@@ -138,7 +142,7 @@ sensor recovers.
 State lives in `pi/nan_state.json` (gitignored), one episode per node:
 when it got stuck, when the last alert went out, and when the next one
 is due. If an alert fails to send the state is left untouched, so the
-next run retries it. Hidden nodes are excluded, same as the silence
+next run retries it. Retired devices are excluded, same as the silence
 check.
 
 The GPIO power-switch (firmware 1.1.8, also #75) is the other half of
@@ -236,25 +240,83 @@ false-positives (the live test flagged a healthy node). Flags are
 written to `pi/suspect_state.json` (gitignored) and served by
 `/api/status`; they clear on the node's next normal readings.
 
-**Calibration.** A per-node temp offset in `config.yaml`
-(`calibration: {indoor0: -3.0}`) is added at ingestion, before the
-filter, so the DB, the average, and the detector all see the
-corrected value. The gateway's DHT11 reads ~3°C high from board
-heat; the offset corrects it. The journal still logs the raw
-payload. Tune it by editing config and restarting `homeclimate` —
-no reflash, no code change.
+**Calibration.** A per-device temp offset in `config.yaml` is added
+at ingestion, before the filter, so the DB, the average, and the
+detector all see the corrected value. The offset is keyed by the
+device's MAC (see Node identity (#63)) — a replacement device starts
+uncalibrated and needs re-measuring. The gateway's DHT11 reads ~4.6°C
+high from board heat; the live offset is -4.6 for the gateway MAC.
+The journal still logs the raw payload. Tune it by editing config and
+restarting `homeclimate` — no reflash, no code change.
 
 ## Config validation (#64)
 
 A mis-indented `config.yaml` killed the homeclimate service twice (issues #18 and #21) with a bare `KeyError`. Startup now validates the config up front and fails fast with one clear error naming every missing or wrong-typed key, instead of crashing mid-run.
 
-`pi/config.py` holds the schema and the loader. Keys fall into two tiers: **required** — the ones the code reads with bare `[]` access (`mqtt.host`, `mqtt.port`, `mqtt.topics`, `database.path`) — and **optional** — keys read with `.get()` defaults, where a present value of the wrong type is flagged but an absent key is fine. The validator collects every problem and reports them all at once, so one fix pass covers everything. It also checks that `mqtt.topics` is a non-empty list of strings, that `backup.destinations` (if present) is a list of strings, and that `calibration` (if present) maps node ids to numbers. A missing file, an empty file, or unparseable YAML is a clear error too.
+`pi/config.py` holds the schema and the loader. Keys fall into two tiers: **required** — the ones the code reads with bare `[]` access (`mqtt.host`, `mqtt.port`, `mqtt.topics`, `database.path`) — and **optional** — keys read with `.get()` defaults, where a present value of the wrong type is flagged but an absent key is fine. The validator collects every problem and reports them all at once, so one fix pass covers everything. It also checks that `mqtt.topics` is a non-empty list of strings, that `backup.destinations` (if present) is a list of strings, and that `calibration` (if present) maps device MACs to numbers. A missing file, an empty file, or unparseable YAML is a clear error too.
 
 Both services use the shared loader: `main.py` and `dashboard.py` import `load_config` from `config.py`, and on a `ConfigError` they print the message (flushed, so it reaches the journal before the process exits) and exit 1. The other Pi scripts (`healthcheck.py`, `backup.py`) only read config with `.get()` defaults, so they keep their own tolerant loaders.
 
+## Node identity (#63)
+
+Nodes used to be identified by name (`indoor1`, `outdoor2`). That broke
+when a node moved, was renamed, or was replaced: the history followed
+the name, not the place or the hardware. Identity is now two things:
+
+- **Devices** — a piece of hardware, keyed by its full MAC address
+  (the last 4 characters are the display form). A device has a display
+  name, the firmware version last seen, the sensor type where known,
+  a current location (nullable — an unassigned device is real data,
+  shown separately, not dropped), and an active/retired flag. The
+  gateway is a device too (its DHT11 sensor is `indoor0`, location
+  "backdoor") — one model, no dashboard special case.
+- **Locations** — a place, with an id, a type (`indoor` / `outdoor`,
+  open to more later), a spot slug (stable, lowercase, never changes),
+  a display name (free to rename), and a zone role. The five locations
+  are backdoor, desk, and pantry (indoor, Zone 1) and back_porch and
+  backyard (outdoor, no zone role).
+
+Readings are stamped with the device and the location at ingestion,
+so the history follows the place even if the hardware is replaced.
+The recommender and the suspect detector group by location type,
+not by node name. Calibration follows the device — a replacement
+starts uncalibrated and needs re-measuring.
+
+**Assignment.** The Pi assigns a device to a location when it first
+reports, from the node name it arrived with (`indoor1` → desk, and
+so on). A device with an unknown MAC is created unassigned and shown
+in the dashboard's "Unassigned devices" section; its readings are
+logged but excluded from the recommendation and suspect comparisons.
+There is no assign UI yet — the five known nodes self-assign on first
+report.
+
+**Remove.** The dashboard's Remove button retires the device
+(`active = 0`, location cleared) and tells the gateway to forget it
+(`homeclimate/gateway/cmd`, `{"forget": "<node-id>"}`). Its readings
+stay logged. If it reports again it comes back active and unassigned.
+
+**Gateway replacement.** The gateway holds no history, so replacing
+it loses nothing but its NVS node list. Each node needs a button-press
+re-pair to the new gateway MAC. The Pi-side assignment is untouched.
+
+**LED display numbers.** MAC suffixes have no number to blink, so the
+Pi assigns each device a small display number (1–8, stored in the
+`devices` table, never reused — a retired device keeps its number if
+it reports again; the gateway's own device gets none). The Pi
+publishes the mapping as a retained message on
+`homeclimate/gateway/display`; the gateway blinks that number when
+the device goes stale. The dashboard shows the number on each card.
+Sensor-dead (NaN) double-blink still takes priority over stale, and
+the gateway's own sensor never blinks a number.
+
+The old `node_id` column is still sent by the gateway during the
+transition (and used for the LED forget lookup), but the Pi no longer
+thinks in node ids. The `hidden_nodes` mechanism is gone — replaced
+by the device active/retired flag.
+
 ## MQTT topics
 
-- `homeclimate/sensor/<node-id>` — node readings (JSON from gateway)
+- `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
 - `homeclimate/recommendation` — current OPEN/CLOSED verdict + reasons array
 - `homeclimate/cmd/<node-id>` — downlink commands (e.g. `{"ota": true}`)
 - `homeclimate/status/<node-id>` — node status (e.g. `ota_ready`)
