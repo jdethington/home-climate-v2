@@ -156,9 +156,12 @@ All history lives in one SQLite file on the Pi's SD card. `pi/backup.py`
 runs nightly at 2 AM from a systemd timer (`homeclimate-backup.service` +
 `homeclimate-backup.timer`) and snapshots the database with SQLite's
 online backup API — a consistent copy even while the logging service is
-writing — then gzips it and copies `config.yaml` alongside. Each backup
-is a complete snapshot of the whole database, not an incremental: the
-gzipped file is only ~450 KB, so a month of nightly backups is ~14 MB.
+writing — then gzips it and copies `config.yaml` alongside. Each backup is a 
+complete snapshot of the whole database, not an incremental: the gzipped 
+file is only ~450 KB at the current ~26k readings, so a month of nightly
+backups is ~14 MB. It grows with the database — at the 5-year retention cap
+(~2.6M rows) a snapshot is on the order of tens of MB, so a month of cloud
+backups is on the order of a GB (Drive's free tier is 15 GB, so this fits).
 
 Destinations are a config list (`backup.destinations` in `config.yaml`):
 `rclone:drive:homeclimate-backups` uploads to Google Drive via rclone
@@ -313,6 +316,40 @@ The old `node_id` column is still sent by the gateway during the
 transition (and used for the LED forget lookup), but the Pi no longer
 thinks in node ids. The `hidden_nodes` mechanism is gone — replaced
 by the device active/retired flag.
+
+## Data retention (#62)
+
+The readings table grows by ~1,440 rows a day and would grow forever.
+Three tiers keep it bounded:
+
+- **Raw 5-minute readings** — kept 5 years, then pruned. At full size
+  that's ~2.6M rows (~400 MB).
+- **Hourly averages** — one row per location per hour (temp avg/min/max,
+  humidity avg, sample count), kept forever.
+- **Daily summaries** — one row per location per day (temp high/low/avg,
+  humidity avg, sample count), kept forever.
+
+Aggregation is pure SQL (`INSERT OR REPLACE ... SELECT` per hour/day,
+grouped by location), so a re-run overwrites the same row instead of
+duplicating it — a Pi outage leaves no holes, because the next run
+re-aggregates the window. An hour or day with only NULL readings
+(a stuck sensor) writes no row; a gap stays a gap.
+
+`pi/aggregate.py` runs the jobs: `--hourly` aggregates the
+just-completed hour, `--daily` aggregates yesterday and prunes raw
+readings older than 5 years, `--backfill` aggregates every complete
+hour/day in the readings table (first run after deploy, and the repair
+after an outage). Two systemd timers run it: hourly at :05 past the
+hour (`homeclimate-aggregate.timer`) and daily at 00:10
+(`homeclimate-aggregate-daily.timer`). Both are Persistent, so a
+missed run fires on boot.
+
+`/api/history` picks the table by the range asked for: raw readings
+up to 72 hours (3 days), hourly up to 90 days, daily beyond that.
+Raw is capped at 72 hours by the table choice — a longer request
+never dumps raw rows. Hourly rows carry temp_min/max, daily rows
+temp_high/low; all timestamps are UTC ISO with +00:00. The charts
+still ask for 24 hours, so they read raw and are unchanged.
 
 ## MQTT topics
 

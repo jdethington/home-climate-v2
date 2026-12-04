@@ -103,20 +103,17 @@ def history():
     hours = int(request.args.get("hours", 24))
     db = Database(DB_PATH)
     try:
-        # datetime(ts) normalizes the stored "+00:00" ISO timestamps
-        # into SQLite's canonical form before comparing to the cutoff.
-        rows = db.conn.execute(
-            """SELECT ts, temp_c, humidity FROM readings
-               WHERE node_id = ? AND datetime(ts) >= datetime('now', ?)
-                ORDER BY ts""",
-            (node_id, f"-{hours} hours"),
-        ).fetchall()
-        return jsonify(
-            [{"ts": r[0], "temp_c": r[1], "humidity": r[2]} for r in rows]
-        )
+        # Aggregates are per location, not per node: map the node to
+        # its location from its latest reading, then let get_history
+        # pick the table by range (raw <= 72h, hourly <= 90d, daily
+        # beyond). A node that never reported has no history.
+        location_id = db.get_location_id_for_node(node_id)
+        if location_id is None:
+            return jsonify([])
+        return jsonify(db.get_history(location_id, hours))
     finally:
         db.close()
-
+        
 @app.route("/api/update/<node_id>", methods=["POST"])
 def update_node(node_id):
     """Trigger a version-checked OTA update: publish {"ota": true, "url": ...}

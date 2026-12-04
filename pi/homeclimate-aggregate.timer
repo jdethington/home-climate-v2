@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Home Climate hourly aggregation at :05 past each hour
+
+[Timer]
+OnCalendar=*-*-* *:05:00
+Persistent=true
+Unit=homeclimate-aggregate.service
+
+[Install]
+WantedBy=timers.target

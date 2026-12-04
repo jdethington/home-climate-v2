@@ -1,8 +1,10 @@
 """Tests for the database schema + migrations (issue #63, Module 1)."""
 
+import pytest
 import sqlite3
 
 from database import Database, MIGRATIONS, NODE_LOCATION
+from datetime import datetime, timedelta, timezone
 
 
 def make_v6_db(path, readings):
@@ -57,9 +59,20 @@ def make_v7_db(path, devices):
     conn.commit()
     conn.close()
 
+def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
+    """Insert one reading with an explicit timestamp (tests need
+    readings in specific hours/days, not 'now')."""
+    db.conn.execute(
+        """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (node_id, ts, temp_c, humidity, None, "1.1.8", None, location_id),
+    )
+    db.conn.commit()
+
+
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 8
+    assert db.version == 9
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -85,7 +98,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 8
+    assert db.version == 9
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -129,13 +142,14 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 8
+    assert db.version == 9
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
         "SELECT location_id FROM readings WHERE node_id = 'indoor1'"
     ).fetchone()[0] is not None
     db.close()
+
 
 def test_get_or_create_device_creates_unassigned(tmp_path):
     db = Database(str(tmp_path / "test.db"))
@@ -207,6 +221,7 @@ def test_insert_reading_stores_device_and_location(tmp_path):
     assert row == ("indoor2", "AA:BB:CC:DD:EE:02", 3)
     db.close()
 
+
 def test_get_location_by_id(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     loc = db.get_location(2)
@@ -215,6 +230,7 @@ def test_get_location_by_id(tmp_path):
     assert loc["type"] == "indoor"
     assert loc["zone_role"] == "zone1"
     assert db.get_location(999) is None
+
 
 def test_get_location_sensors(tmp_path):
     db = Database(str(tmp_path / "test.db"))
@@ -337,3 +353,255 @@ def test_retired_device_keeps_display_number(tmp_path):
     assert d2["display_number"] == 2
     # And the retired device is not in the mapping.
     assert db.get_display_mapping() == []
+
+
+def test_migration_9_creates_aggregate_tables(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    assert db.version == 9
+    hourly_cols = {
+        r[1]: r[2]
+        for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
+    }
+    assert hourly_cols == {
+        "location_id": "INTEGER",
+        "hour": "TEXT",
+        "temp_avg": "REAL",
+        "temp_min": "REAL",
+        "temp_max": "REAL",
+        "humidity_avg": "REAL",
+        "sample_count": "INTEGER",
+    }
+    daily_cols = {
+        r[1]: r[2]
+        for r in db.conn.execute("PRAGMA table_info(readings_daily)")
+    }
+    assert daily_cols == {
+        "location_id": "INTEGER",
+        "date": "TEXT",
+        "temp_high": "REAL",
+        "temp_low": "REAL",
+        "temp_avg": "REAL",
+        "humidity_avg": "REAL",
+        "sample_count": "INTEGER",
+    }
+    hourly_sql = db.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'readings_hourly'"
+    ).fetchone()[0]
+    assert "PRIMARY KEY (location_id, hour)" in hourly_sql
+    daily_sql = db.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'readings_daily'"
+    ).fetchone()[0]
+    assert "PRIMARY KEY (location_id, date)" in daily_sql
+    db.close()
+
+
+def test_migration_9_is_idempotent(tmp_path):
+    path = str(tmp_path / "test.db")
+    db = Database(path)
+    assert db.version == 9
+    db.close()
+    # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
+    # the second pass a no-op.
+    db = Database(path)
+    assert db.version == 9
+    db.close()
+
+
+def test_aggregate_tables_enforce_pk(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.conn.execute(
+        """INSERT INTO readings_hourly
+           (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+           VALUES (2, '2026-12-04T10:00:00', 22.0, 21.0, 23.0, 50.0, 12)"""
+    )
+    db.conn.commit()
+    # A plain INSERT with the same (location_id, hour) must fail —
+    # the aggregation in Module 2 uses INSERT OR REPLACE against
+    # this key, so the PK is what makes a re-run overwrite, not duplicate.
+    with pytest.raises(sqlite3.IntegrityError):
+        db.conn.execute(
+            """INSERT INTO readings_hourly
+               (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+               VALUES (2, '2026-12-04T10:00:00', 22.0, 21.0, 23.0, 50.0, 12)"""
+        )
+    db.close()
+
+
+def test_aggregate_hourly(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    # Three valid readings in the 10:00 hour for desk (location 2),
+    # plus one NaN reading (excluded), one reading in another hour,
+    # and one for another location (both excluded from this hour's
+    # desk row, but the other location gets its own row).
+    _add_reading(db, "indoor1", "2026-12-04T10:05:00+00:00", 20.0, 2, humidity=40.0)
+    _add_reading(db, "indoor1", "2026-12-04T10:10:00+00:00", 22.0, 2, humidity=50.0)
+    _add_reading(db, "indoor1", "2026-12-04T10:15:00+00:00", 24.0, 2, humidity=60.0)
+    _add_reading(db, "indoor1", "2026-12-04T10:20:00+00:00", None, 2, humidity=None)
+    _add_reading(db, "indoor1", "2026-12-04T11:05:00+00:00", 30.0, 2)
+    _add_reading(db, "outdoor2", "2026-12-04T10:05:00+00:00", 10.0, 5)
+    assert db.aggregate_hourly("2026-12-04T10:00:00") == 2
+    row = db.conn.execute(
+        "SELECT temp_avg, temp_min, temp_max, humidity_avg, sample_count FROM readings_hourly WHERE location_id = 2 AND hour = '2026-12-04T10:00:00'"
+    ).fetchone()
+    assert row == (22.0, 20.0, 24.0, 50.0, 3)
+    row5 = db.conn.execute(
+        "SELECT temp_avg, temp_min, temp_max, humidity_avg, sample_count FROM readings_hourly WHERE location_id = 5 AND hour = '2026-12-04T10:00:00'"
+    ).fetchone()
+    assert row5 == (10.0, 10.0, 10.0, 50.0, 1)
+    # The 11:00 hour was not aggregated.
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings_hourly WHERE hour = '2026-12-04T11:00:00'"
+    ).fetchone()[0] == 0
+    db.close()
+
+
+def test_aggregate_hourly_skips_all_null_hour(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    _add_reading(db, "indoor1", "2026-12-04T12:05:00+00:00", None, 2, humidity=None)
+    _add_reading(db, "indoor1", "2026-12-04T12:10:00+00:00", None, 2, humidity=None)
+    assert db.aggregate_hourly("2026-12-04T12:00:00") == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM readings_hourly").fetchone()[0] == 0
+    db.close()
+
+
+def test_aggregate_hourly_is_idempotent(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    _add_reading(db, "indoor1", "2026-12-04T10:05:00+00:00", 20.0, 2)
+    _add_reading(db, "indoor1", "2026-12-04T10:10:00+00:00", 22.0, 2)
+    db.aggregate_hourly("2026-12-04T10:00:00")
+    db.aggregate_hourly("2026-12-04T10:00:00")
+    rows = db.conn.execute(
+        "SELECT temp_avg, sample_count FROM readings_hourly WHERE location_id = 2 AND hour = '2026-12-04T10:00:00'"
+    ).fetchall()
+    assert rows == [(21.0, 2)]
+    db.close()
+
+
+def test_aggregate_daily(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    _add_reading(db, "indoor1", "2026-12-04T08:00:00+00:00", 18.0, 2)
+    _add_reading(db, "indoor1", "2026-12-04T12:00:00+00:00", 24.0, 2)
+    _add_reading(db, "indoor1", "2026-12-04T18:00:00+00:00", 20.0, 2)
+    _add_reading(db, "indoor1", "2026-12-05T08:00:00+00:00", 30.0, 2)
+    assert db.aggregate_daily("2026-12-04") == 1
+    row = db.conn.execute(
+        "SELECT temp_high, temp_low, temp_avg, humidity_avg, sample_count FROM readings_daily WHERE location_id = 2 AND date = '2026-12-04'"
+    ).fetchone()
+    assert row[0] == 24.0
+    assert row[1] == 18.0
+    assert row[2] == pytest.approx(20.666666666666668)
+    assert row[3] == 50.0
+    assert row[4] == 3
+    # Dec 5 was not aggregated.
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings_daily WHERE date = '2026-12-05'"
+    ).fetchone()[0] == 0
+    db.close()
+
+
+def test_backfill_aggregates(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    # Two days of readings for desk (location 2), a few hours each.
+    _add_reading(db, "indoor1", "2026-12-02T08:05:00+00:00", 20.0, 2)
+    _add_reading(db, "indoor1", "2026-12-02T08:10:00+00:00", 22.0, 2)
+    _add_reading(db, "indoor1", "2026-12-02T14:05:00+00:00", 24.0, 2)
+    _add_reading(db, "indoor1", "2026-12-03T09:05:00+00:00", 21.0, 2)
+    hours, days = db.backfill_aggregates()
+    assert hours == 3  # Dec 2 08:00, Dec 2 14:00, Dec 3 09:00
+    assert days == 2   # Dec 2, Dec 3
+    assert db.conn.execute("SELECT COUNT(*) FROM readings_hourly").fetchone()[0] == 3
+    assert db.conn.execute("SELECT COUNT(*) FROM readings_daily").fetchone()[0] == 2
+    # A second backfill overwrites, never duplicates.
+    db.backfill_aggregates()
+    assert db.conn.execute("SELECT COUNT(*) FROM readings_hourly").fetchone()[0] == 3
+    assert db.conn.execute("SELECT COUNT(*) FROM readings_daily").fetchone()[0] == 2
+    db.close()
+
+
+def test_prune_readings(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    old_ts = (now - timedelta(days=6 * 365)).isoformat(timespec="seconds")
+    recent_ts = (now - timedelta(days=365)).isoformat(timespec="seconds")
+    now_ts = now.isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", old_ts, 20.0, 2)
+    _add_reading(db, "indoor1", recent_ts, 21.0, 2)
+    _add_reading(db, "indoor1", now_ts, 22.0, 2)
+    assert db.prune_readings() == 1
+    remaining = db.conn.execute(
+        "SELECT temp_c FROM readings ORDER BY ts"
+    ).fetchall()
+    assert [r[0] for r in remaining] == [21.0, 22.0]
+    db.close()
+
+
+def test_get_location_id_for_node(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    _add_reading(db, "indoor1", "2026-12-04T10:05:00+00:00", 20.0, 2)
+    _add_reading(db, "indoor1", "2026-12-04T10:10:00+00:00", 22.0, 2)
+    assert db.get_location_id_for_node("indoor1") == 2
+    assert db.get_location_id_for_node("outdoor9") is None
+    db.close()
+
+
+def test_get_history_raw(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+    older = (now - timedelta(hours=25)).isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", recent, 20.0, 2, humidity=40.0)
+    _add_reading(db, "indoor1", older, 18.0, 2)
+    rows = db.get_history(2, 24)
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 20.0
+    assert rows[0]["humidity"] == 40.0
+    assert "temp_min" not in rows[0]
+    db.close()
+
+
+def test_get_history_hourly(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    hour_dt = (now - timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
+    hour_str = hour_dt.strftime("%Y-%m-%dT%H:00:00")
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=10)).isoformat(timespec="seconds"), 22.0, 2)
+    db.aggregate_hourly(hour_str)
+    rows = db.get_history(2, 168)  # 1 week -> hourly
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 21.0
+    assert rows[0]["temp_min"] == 20.0
+    assert rows[0]["temp_max"] == 22.0
+    assert rows[0]["humidity"] == 50.0
+    db.close()
+
+
+def test_get_history_daily(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    day = (now - timedelta(days=10)).date().isoformat()
+    _add_reading(db, "indoor1", day + "T08:00:00+00:00", 18.0, 2)
+    _add_reading(db, "indoor1", day + "T12:00:00+00:00", 24.0, 2)
+    db.aggregate_daily(day)
+    rows = db.get_history(2, 8760)  # 1 year -> daily
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == pytest.approx(21.0)
+    assert rows[0]["temp_high"] == 24.0
+    assert rows[0]["temp_low"] == 18.0
+    db.close()
+
+
+def test_get_history_raw_capped_at_72h(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    hour_dt = (now - timedelta(days=5)).replace(minute=0, second=0, microsecond=0)
+    hour_str = hour_dt.strftime("%Y-%m-%dT%H:00:00")
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
+    db.aggregate_hourly(hour_str)
+    # 30 days asks for hourly, not raw — the raw reading must not
+    # appear, and the row must have the hourly shape.
+    rows = db.get_history(2, 720)
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 20.0
+    assert "temp_min" in rows[0]
+    db.close()

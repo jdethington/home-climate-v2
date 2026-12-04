@@ -225,6 +225,32 @@ MIGRATIONS = {
     7: _migrate_7,
 
     8: _migrate_8,
+
+    9: [
+        # Data retention (issue #62): per-location aggregate tables.
+        # Hourly averages and daily high/low/averages live forever;
+        # raw readings are pruned after 5 years by the daily job.
+        """CREATE TABLE IF NOT EXISTS readings_hourly (
+            location_id INTEGER NOT NULL,
+            hour TEXT NOT NULL,
+            temp_avg REAL,
+            temp_min REAL,
+            temp_max REAL,
+            humidity_avg REAL,
+            sample_count INTEGER NOT NULL,
+            PRIMARY KEY (location_id, hour)
+        )""",
+        """CREATE TABLE IF NOT EXISTS readings_daily (
+            location_id INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            temp_high REAL,
+            temp_low REAL,
+            temp_avg REAL,
+            humidity_avg REAL,
+            sample_count INTEGER NOT NULL,
+            PRIMARY KEY (location_id, date)
+        )""",
+    ],
 }
 
 def _now_iso():
@@ -364,6 +390,144 @@ class Database:
             (node_id, streak),
         ).fetchone()
         return row[0]
+
+    def get_location_id_for_node(self, node_id):
+        """The location_id of a node's latest reading, or None if the
+        node has never reported. The dashboard maps node_id -> location
+        this way (aggregates are per location, not per node)."""
+        row = self.conn.execute(
+            "SELECT location_id FROM readings WHERE node_id = ? ORDER BY ts DESC LIMIT 1",
+            (node_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def get_history(self, location_id, hours):
+        """History for one location over the last `hours` hours, picking
+        the table by range (issue #62, D6): raw readings <= 72h,
+        hourly <= 90 days (2160h), daily beyond. Raw is capped at 72h
+        by the table choice. Returns a list of dicts ordered by ts;
+        the ts is ISO with +00:00 in every branch. Hourly rows add
+        temp_min/temp_max, daily rows add temp_high/temp_low."""
+        if hours <= 72:
+            rows = self.conn.execute(
+                """SELECT ts, temp_c, humidity FROM readings
+                WHERE location_id = ? AND datetime(ts) >= datetime('now', ?)
+                ORDER BY ts""",
+                (location_id, f"-{hours} hours"),
+            ).fetchall()
+            return [
+                {"ts": r[0], "temp_c": r[1], "humidity": r[2]} for r in rows
+            ]
+        if hours <= 2160:
+            rows = self.conn.execute(
+                """SELECT hour || '+00:00', temp_avg, temp_min, temp_max, humidity_avg
+                FROM readings_hourly
+                WHERE location_id = ? AND datetime(hour) >= datetime('now', ?)
+                ORDER BY hour""",
+                (location_id, f"-{hours} hours"),
+            ).fetchall()
+            return [
+                {"ts": r[0], "temp_c": r[1], "temp_min": r[2], "temp_max": r[3], "humidity": r[4]}
+                for r in rows
+            ]
+        rows = self.conn.execute(
+            """SELECT date || 'T00:00:00+00:00', temp_avg, temp_high, temp_low, humidity_avg
+            FROM readings_daily
+            WHERE location_id = ? AND date >= date('now', ?)
+            ORDER BY date""",
+            (location_id, f"-{hours} hours"),
+        ).fetchall()
+        return [
+            {"ts": r[0], "temp_c": r[1], "temp_high": r[2], "temp_low": r[3], "humidity": r[4]}
+            for r in rows
+        ]
+
+    def aggregate_hourly(self, hour):
+        """Aggregate one hour (ISO hour string, e.g. '2026-12-04T10:00:00')
+        from readings into readings_hourly, per location.
+        Idempotent: a re-run overwrites the same row (INSERT OR REPLACE
+        on the (location_id, hour) key). Returns rows written; 0 when
+        the hour had no valid readings (a gap stays a gap)."""
+        cur = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_hourly
+            (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%dT%H:00:00', ts),
+                    AVG(temp_c), MIN(temp_c), MAX(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%dT%H:00:00', ts) = ?
+            GROUP BY location_id, strftime('%Y-%m-%dT%H:00:00', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (hour,),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def aggregate_daily(self, date):
+        """Aggregate one day (ISO date string, e.g. '2026-12-04') from
+        readings into readings_daily, per location. Idempotent, like
+        aggregate_hourly. temp_high/temp_low are the exact high/low
+        from the raw readings. Returns rows written."""
+        cur = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_daily
+            (location_id, date, temp_high, temp_low, temp_avg, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%d', ts),
+                    MAX(temp_c), MIN(temp_c), AVG(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%d', ts) = ?
+            GROUP BY location_id, strftime('%Y-%m-%d', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (date,),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def backfill_aggregates(self):
+        """Aggregate every complete hour and day present in readings
+        (hour < current hour, date < today). One statement per table —
+        a re-run overwrites, never duplicates. Returns
+        (hours_written, days_written)."""
+        now = datetime.now(timezone.utc)
+        now_hour = now.strftime("%Y-%m-%dT%H:00:00")
+        today = now.strftime("%Y-%m-%d")
+        cur_h = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_hourly
+            (location_id, hour, temp_avg, temp_min, temp_max, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%dT%H:00:00', ts),
+                    AVG(temp_c), MIN(temp_c), MAX(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%dT%H:00:00', ts) < ?
+            GROUP BY location_id, strftime('%Y-%m-%dT%H:00:00', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (now_hour,),
+        )
+        cur_d = self.conn.execute(
+            """INSERT OR REPLACE INTO readings_daily
+            (location_id, date, temp_high, temp_low, temp_avg, humidity_avg, sample_count)
+            SELECT location_id, strftime('%Y-%m-%d', ts),
+                    MAX(temp_c), MIN(temp_c), AVG(temp_c), AVG(humidity), COUNT(temp_c)
+            FROM readings
+            WHERE location_id IS NOT NULL
+                AND strftime('%Y-%m-%d', ts) < ?
+            GROUP BY location_id, strftime('%Y-%m-%d', ts)
+            HAVING COUNT(temp_c) > 0""",
+            (today,),
+        )
+        self.conn.commit()
+        return cur_h.rowcount, cur_d.rowcount
+
+    def prune_readings(self, years=5):
+        """Delete raw readings older than `years` years (default 5,
+        the #62 retention). Returns the count deleted. The aggregate
+        tables are untouched — hourly/daily live forever."""
+        cur = self.conn.execute(
+            "DELETE FROM readings WHERE datetime(ts) < datetime('now', ?)",
+            (f"-{years} years",),
+        )
+        self.conn.commit()
+        return cur.rowcount
 
     def get_location_by_slug(self, slug):
         """A location row as a dict, or None. (issue #63)"""

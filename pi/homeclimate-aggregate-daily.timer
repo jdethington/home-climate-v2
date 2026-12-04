@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Home Climate daily aggregation + raw prune at 00:10
+
+[Timer]
+OnCalendar=*-*-* 00:10:00
+Persistent=true
+Unit=homeclimate-aggregate-daily.service
+
+[Install]
+WantedBy=timers.target
