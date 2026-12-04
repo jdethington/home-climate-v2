@@ -391,6 +391,57 @@ class Database:
         ).fetchone()
         return row[0]
 
+    def get_location_id_for_node(self, node_id):
+        """The location_id of a node's latest reading, or None if the
+        node has never reported. The dashboard maps node_id -> location
+        this way (aggregates are per location, not per node)."""
+        row = self.conn.execute(
+            "SELECT location_id FROM readings WHERE node_id = ? ORDER BY ts DESC LIMIT 1",
+            (node_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def get_history(self, location_id, hours):
+        """History for one location over the last `hours` hours, picking
+        the table by range (issue #62, D6): raw readings <= 72h,
+        hourly <= 90 days (2160h), daily beyond. Raw is capped at 72h
+        by the table choice. Returns a list of dicts ordered by ts;
+        the ts is ISO with +00:00 in every branch. Hourly rows add
+        temp_min/temp_max, daily rows add temp_high/temp_low."""
+        if hours <= 72:
+            rows = self.conn.execute(
+                """SELECT ts, temp_c, humidity FROM readings
+                WHERE location_id = ? AND datetime(ts) >= datetime('now', ?)
+                ORDER BY ts""",
+                (location_id, f"-{hours} hours"),
+            ).fetchall()
+            return [
+                {"ts": r[0], "temp_c": r[1], "humidity": r[2]} for r in rows
+            ]
+        if hours <= 2160:
+            rows = self.conn.execute(
+                """SELECT hour || '+00:00', temp_avg, temp_min, temp_max, humidity_avg
+                FROM readings_hourly
+                WHERE location_id = ? AND datetime(hour) >= datetime('now', ?)
+                ORDER BY hour""",
+                (location_id, f"-{hours} hours"),
+            ).fetchall()
+            return [
+                {"ts": r[0], "temp_c": r[1], "temp_min": r[2], "temp_max": r[3], "humidity": r[4]}
+                for r in rows
+            ]
+        rows = self.conn.execute(
+            """SELECT date || 'T00:00:00+00:00', temp_avg, temp_high, temp_low, humidity_avg
+            FROM readings_daily
+            WHERE location_id = ? AND date >= date('now', ?)
+            ORDER BY date""",
+            (location_id, f"-{hours} hours"),
+        ).fetchall()
+        return [
+            {"ts": r[0], "temp_c": r[1], "temp_high": r[2], "temp_low": r[3], "humidity": r[4]}
+            for r in rows
+        ]
+
     def aggregate_hourly(self, hour):
         """Aggregate one hour (ISO hour string, e.g. '2026-12-04T10:00:00')
         from readings into readings_hourly, per location.

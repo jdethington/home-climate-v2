@@ -534,4 +534,74 @@ def test_prune_readings(tmp_path):
     assert [r[0] for r in remaining] == [21.0, 22.0]
     db.close()
 
-    
+
+def test_get_location_id_for_node(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    _add_reading(db, "indoor1", "2026-12-04T10:05:00+00:00", 20.0, 2)
+    _add_reading(db, "indoor1", "2026-12-04T10:10:00+00:00", 22.0, 2)
+    assert db.get_location_id_for_node("indoor1") == 2
+    assert db.get_location_id_for_node("outdoor9") is None
+    db.close()
+
+
+def test_get_history_raw(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+    older = (now - timedelta(hours=25)).isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", recent, 20.0, 2, humidity=40.0)
+    _add_reading(db, "indoor1", older, 18.0, 2)
+    rows = db.get_history(2, 24)
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 20.0
+    assert rows[0]["humidity"] == 40.0
+    assert "temp_min" not in rows[0]
+    db.close()
+
+
+def test_get_history_hourly(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    hour_dt = (now - timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
+    hour_str = hour_dt.strftime("%Y-%m-%dT%H:00:00")
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=10)).isoformat(timespec="seconds"), 22.0, 2)
+    db.aggregate_hourly(hour_str)
+    rows = db.get_history(2, 168)  # 1 week -> hourly
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 21.0
+    assert rows[0]["temp_min"] == 20.0
+    assert rows[0]["temp_max"] == 22.0
+    assert rows[0]["humidity"] == 50.0
+    db.close()
+
+
+def test_get_history_daily(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    day = (now - timedelta(days=10)).date().isoformat()
+    _add_reading(db, "indoor1", day + "T08:00:00+00:00", 18.0, 2)
+    _add_reading(db, "indoor1", day + "T12:00:00+00:00", 24.0, 2)
+    db.aggregate_daily(day)
+    rows = db.get_history(2, 8760)  # 1 year -> daily
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == pytest.approx(21.0)
+    assert rows[0]["temp_high"] == 24.0
+    assert rows[0]["temp_low"] == 18.0
+    db.close()
+
+
+def test_get_history_raw_capped_at_72h(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    hour_dt = (now - timedelta(days=5)).replace(minute=0, second=0, microsecond=0)
+    hour_str = hour_dt.strftime("%Y-%m-%dT%H:00:00")
+    _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
+    db.aggregate_hourly(hour_str)
+    # 30 days asks for hourly, not raw — the raw reading must not
+    # appear, and the row must have the hourly shape.
+    rows = db.get_history(2, 720)
+    assert len(rows) == 1
+    assert rows[0]["temp_c"] == 20.0
+    assert "temp_min" in rows[0]
+    db.close()
