@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <cstring>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "parse.h" // validNodeId()
 
 #define LED_WIFI 16
