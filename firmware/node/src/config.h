@@ -18,7 +18,7 @@ struct NodeConfig
 // config, saves it, and reboots. Never returns unconfigured.
 NodeConfig loadConfig();
 
-// Writes all five keys to NVS ("climate" namespace).
+// Writes all keys to NVS ("climate" namespace).
 void saveConfig(const NodeConfig &cfg);
 
 // Reads whatever is stored (possibly partial) without triggering

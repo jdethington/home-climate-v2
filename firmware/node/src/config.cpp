@@ -60,7 +60,7 @@ NodeConfig loadConfig()
     cfg.wifi_pass = prefs.getString("wifi_pass", "");
     cfg.gw_mac = prefs.getString("gw_mac", "");
     cfg.esp_channel = prefs.getUChar("esp_channel", 0);
-    cfg.channel_confirmed = false;
+    cfg.channel_confirmed = prefs.getBool("ch_confirmed", false);
     cfg.node_id = prefs.getString("node_id", "");
     cfg.node_name = prefs.getString("node_name", "");
     prefs.end();
@@ -89,7 +89,7 @@ NodeConfig loadConfig()
     }
 
     Serial.printf("Config: node %s (%s), gateway %s, SSID %s, channel %d%s\n",
-                  cfg.node_id, cfg.node_name, cfg.gw_mac, cfg.wifi_ssid, cfg.esp_channel,
+                  cfg.node_id.c_str(), cfg.node_name.c_str(), cfg.gw_mac.c_str(), cfg.wifi_ssid.c_str(), cfg.esp_channel,
                   cfg.channel_confirmed ? " (confirmed)" : " (unconfirmed)");
     return cfg;
 }

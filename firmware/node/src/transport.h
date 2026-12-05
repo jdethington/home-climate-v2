@@ -25,11 +25,14 @@ struct SendResult
 // channel: the channel to send on. 0 = unknown — scan channels 1-13
 //   (send once per channel) until a MAC-ACK arrives; the working channel
 //   is returned in result.channel (save it to NVS).
+// channelConfirmed: true if the stored channel was already confirmed by
+//   a beacon. If false, the send waits up to 5 s for a beacon after a
+//   successful delivery and adopts the beacon's channel (issue #56 fix).
 // On a known channel, retries up to 3 times on no MAC-ACK, then gives up
 // — the node sleeps regardless. After a delivery, listens 2 s for a
 // downlink command. result.ota is true if an OTA command arrived; a
 // rename command is reported via renameOut (present = true).
-SendResult sendPayload(const SensorPayload &pkt, const char *gwMacStr, uint8_t channel, bool channelConfirmed, char *urlOut, size_t urlOutLen, char *renameOut);
+SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t channel, bool channelConfirmed, char *urlOut, size_t urlOutLen, RenameCmd *renameOut);
 
 // Sends a JSON status message (e.g. ota_ready) to the gateway by ESP-NOW.
 // channel: the channel to send on (must be known — the caller learns it

@@ -119,7 +119,6 @@ static uint8_t scanChannelForGateway(const uint8_t *gwMac, const SensorPayload &
     return 0;
 }
 
-
 SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t channel, bool channelConfirmed, char *urlOut, size_t urlOutLen, RenameCmd *renameOut)
 {
     uint8_t gwMac[6];
@@ -175,7 +174,30 @@ SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t
     if (!delivered)
         return {false, false, 0, false}; // nothing heard us — no downlink to wait for
 
+    // Confirm the channel from the beacon (issue #56 fix). The send-scan
+    // can "succeed" on an adjacent channel because Wi-Fi channels overlap,
+    // so a stored channel learned by the old scan may be wrong. Until the
+    // stored channel is confirmed by a beacon, wait up to 5 s (one beacon
+    // interval) for a beacon and adopt its channel — this guarantees the
+    // correction on the next boot instead of relying on a beacon landing
+    // in the short listen window. Once confirmed, skip the long wait.
     bool confirmed = channelConfirmed;
+    if (!confirmed)
+    {
+        unsigned long bstart = millis();
+        while (beaconChannel == 0 && millis() - bstart < 5000 && !downlinkGot)
+            delay(50);
+    }
+    if (beaconChannel != 0)
+    {
+        if (beaconChannel != usedChannel)
+        {
+            Serial.printf("Beacon: gateway is on channel %d (was using %d) — correcting\n", beaconChannel, usedChannel);
+            usedChannel = beaconChannel;
+            esp_wifi_set_channel(usedChannel, WIFI_SECOND_CHAN_NONE);
+        }
+        confirmed = true;
+    }
 
     // Downlink listen window: the gateway may send a command (OTA trigger).
     // The receive callback is live from esp_now_init, so a command arriving
@@ -184,11 +206,22 @@ SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t
     while (millis() - start < 2000 && !downlinkGot)
         delay(10);
 
-    while (millis() - start < 2000 && !downlinkGot)
-        delay(10);
-        
+    // A beacon may have arrived during the listen window — adopt it and
+    // confirm (covers the stored path, and the confirmed path when a
+    // beacon happens to arrive).
+    if (beaconChannel != 0)
+    {
+        if (beaconChannel != usedChannel)
+        {
+            Serial.printf("Beacon: gateway is on channel %d (was using %d) — correcting\n", beaconChannel, usedChannel);
+            usedChannel = beaconChannel;
+            esp_wifi_set_channel(usedChannel, WIFI_SECOND_CHAN_NONE);
+        }
+        confirmed = true;
+    }
+
     if (!downlinkGot)
-        return {true, false, usedChannel};
+        return {true, false, usedChannel, confirmed};
     // OTA command: {"ota": true, "url": "http://..."}. Substring checks
     // are enough for this fixed shape; if commands grow, switch to
     // ArduinoJson.
@@ -215,7 +248,7 @@ SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t
             }
         }
         Serial.printf("Downlink: firmware URL: %s\n", urlOut);
-        return {true, true, usedChannel};
+        return {true, true, usedChannel, confirmed};
     }
 
     // Rename command (issue #21): {"rename": {"node_id": "...",
@@ -240,11 +273,11 @@ SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t
         {
             Serial.println("Downlink: rename ignored — bad or missing fields");
         }
-        return {true, false, usedChannel};
+        return {true, false, usedChannel, confirmed};
     }
 
     Serial.printf("Downlink: unknown command ignored: %s\n", downlinkBuf);
-    return {true, false, usedChannel};
+    return {true, false, usedChannel, confirmed};
 }
 
 bool sendStatus(const String &gwMacStr, uint8_t channel, const String &json)
