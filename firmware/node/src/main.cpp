@@ -14,7 +14,8 @@
 #define DHT_PIN 4         // same pon as v1 hub DHT - sensing code
 #define BATT_ADC_PIN 32   // ADC1 (ADC2 can't read while WiFi is active) - sensing code
 
-RTC_DATA_ATTR uint32_t bootCount = 0; // incremented on every boot, survives deep sleep
+RTC_DATA_ATTR uint32_t bootCount = 0;   // incremented on every boot, survives deep sleep
+RTC_DATA_ATTR uint8_t failedCycles = 0; // consecutive cycles with no MAC-ACK (#56, D2); survives deep sleep
 
 void setup()
 {
@@ -58,13 +59,59 @@ void setup()
     Serial.printf("Node %s: %.1fC %.1f%% batt %.2fV boot %lu\n",
                   pkt.node_id, pkt.temp_c, pkt.humidity, pkt.batt_v, pkt.boot_count);
 
-    // 5. Send — unicast to gw_mac, 2–3 retries on no MAC-ACK, then sleep regardless;
-    //    stays awake 2 s after for a downlink command. Wi-Fi/ESP-NOW init lives in here.
-    //    Returns true if an OTA command arrived in the listen window; the
-    //    command's firmware URL (if any) lands in otaUrl.
+    // 5. Send — unicast to gw_mac on the stored channel (0 = unknown:
+    //    scan, issue #56 D1/D3). If the gateway has been silent for 3
+    //    cycles (15 min, D2), force a scan. The result says whether the
+    //    payload was delivered, whether an OTA command arrived, and which
+    //    channel was used — the old bool return conflated "not delivered"
+    //    with "delivered but no OTA command".
+    uint8_t chToUse = cfg.esp_channel;
+    if (failedCycles >= 3)
+    {
+        chToUse = 0;
+        Serial.println("Gateway silent 3 cycles — forcing a channel scan");
+    }
     char otaUrl[96] = {0};
     RenameCmd rename = {};
-    bool otaRequested = sendPayload(pkt, cfg.gw_mac, otaUrl, sizeof(otaUrl), &rename);
+    SendResult res = sendPayload(pkt, cfg.gw_mac, chToUse, cfg.channel_confirmed, cfg.esp_channel, otaUrl, sizeof(otaUrl), &rename);
+    if (res.delivered)
+    {
+        failedCycles = 0;
+        // Save a newly learned/corrected channel, the beacon
+        // confirmation, and a newly learned gateway MAC to NVS.
+        bool changed = false;
+        if (res.channel != 0 && res.channel != cfg.esp_channel)
+        {
+            cfg.esp_channel = res.channel;
+            changed = true;
+            Serial.printf("Channel learned: %d (saved to NVS)\n", res.channel);
+        }
+        if (res.confirmed && !cfg.channel_confirmed)
+        {
+            cfg.channel_confirmed = true;
+            changed = true;
+            Serial.println("Channel confirmed by beacon (saved to NVS)");
+        }
+        if (!res.gw_mac.isEmpty() && res.gw_mac != cfg.gw_mac)
+        {
+            cfg.gw_mac = res.gw_mac;
+            changed = true;
+            Serial.printf("Gateway MAC learned: %s (saved to NVS)\n", res.gw_mac.c_str());
+        }
+        if (changed)
+            saveConfig(cfg);
+    }
+    else
+    {
+        // A scan that found nothing still counts as one failed cycle, but
+        // reset the counter so we wait 3 more cycles before scanning again
+        // — bounds the battery cost while the gateway is down (D5).
+        if (chToUse == 0)
+            failedCycles = 0;
+        else
+            failedCycles++;
+    }
+    bool otaRequested = res.ota;
 
     // 6. Rename (issue #21): a rename arrived in the listen window. Save
     //    the new identity and reboot — the next cycle reports under the

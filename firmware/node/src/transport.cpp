@@ -19,13 +19,52 @@ static void onSent(const wifi_tx_info_t *info, esp_now_send_status_t status)
 
 static char downlinkBuf[128];
 
+// The gateway beacon's channel field, captured by onDownlink when a beacon
+// arrives (issue #56 fix). 0 = no beacon heard yet. The beacon is the
+// ground truth for the gateway's channel — the send-scan can "succeed" on
+// an adjacent channel because Wi-Fi channels overlap, so a MAC-ACK on ch 5
+// does not prove the gateway is on 5.
+static volatile uint8_t beaconChannel = 0;
+
+// The source MAC of the latest beacon heard (issue #56, Module 2).
+// Set by onDownlink alongside beaconChannel; listenForBeacon waits for
+// beaconHeard to become true.
+static volatile bool beaconHeard = false;
+static uint8_t beaconMac[6] = {0};
+
+// Extract the integer after "channel": in a beacon JSON string.
+// Returns 0 if not found or out of range.
+static uint8_t parseBeaconChannel(const char *json)
+{
+    const char *p = strstr(json, "\"channel\":");
+    if (p == nullptr)
+        return 0;
+    int ch = atoi(p + 10); // skip past "\"channel\":"
+    if (ch < 1 || ch > 13)
+        return 0;
+    return (uint8_t)ch;
+}
+
 static void onDownlink(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
-    (void)info;
-    // Ignore gateway beacons (issue #21) — they're for pairing nodes, not
-    // for us, and they must not cut the OTA-command listen window short.
+    // Gateway beacons (issue #21) are for pairing nodes, not for us — but
+    // the beacon's channel field is the ground truth for the gateway's
+    // channel (issue #56 fix), and its source address is the gateway's MAC
+    // (issue #56, Module 2). Capture both before ignoring the beacon.
+    // A beacon is not a command, so it must not set downlinkGot.
     if (len >= 16 && data[0] == '{' && memcmp(data, "{\"type\":\"beacon\"", 16) == 0)
+    {
+        char buf[128];
+        int n = len < (int)sizeof(buf) - 1 ? len : (int)sizeof(buf) - 1;
+        memcpy(buf, data, n);
+        buf[n] = '\0';
+        uint8_t ch = parseBeaconChannel(buf);
+        if (ch != 0)
+            beaconChannel = ch;
+        memcpy(beaconMac, info->src_addr, 6);
+        beaconHeard = true;
         return;
+    }
     int n = len < (int)sizeof(downlinkBuf) - 1 ? len : (int)sizeof(downlinkBuf) - 1;
     memcpy(downlinkBuf, data, n);
     downlinkBuf[n] = '\0';
@@ -47,6 +86,13 @@ static bool parseMac(const String &s, uint8_t mac[6])
     return true;
 }
 
+// Format a 6-byte MAC as "AA:BB:CC:DD:EE:FF" (17 chars + null).
+static void formatMac(const uint8_t mac[6], char *out)
+{
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 // One send attempt: queue the packet, then wait up to 500 ms for the
 // MAC-ACK callback. esp_now_send() only queues — the callback is the truth.
 static bool sendOnce(const uint8_t *peer, const SensorPayload &pkt)
@@ -61,47 +107,180 @@ static bool sendOnce(const uint8_t *peer, const SensorPayload &pkt)
     return sendDone && sendOk;
 }
 
-bool sendPayload(const SensorPayload &pkt, const String &gwMacStr, char *urlOut, size_t urlOutLen, RenameCmd *renameOut)
+// Scan channels 1-13 for the gateway: send the payload once per channel
+// and stop at the first MAC-ACK. Returns the working channel, or 0.
+// (Issue #56, Module 1 — channel learning by send-scan.) The peer is
+// deleted and re-added per channel because ESP-NOW sends on the peer's
+// stored channel, not the radio's current one.
+static uint8_t scanChannelForGateway(const uint8_t *gwMac, const SensorPayload &pkt)
+{
+    for (uint8_t ch = 1; ch <= 13; ch++)
+    {
+        esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+        esp_now_del_peer(gwMac); // ignore failure — peer may not exist yet
+        esp_now_peer_info_t peer = {};
+        memcpy(peer.peer_addr, gwMac, 6);
+        peer.channel = ch;
+        peer.encrypt = false;
+        if (esp_now_add_peer(&peer) != ESP_OK)
+            continue;
+        if (sendOnce(gwMac, pkt))
+        {
+            Serial.printf("Channel scan: gateway answered on channel %d\n", ch);
+            return ch;
+        }
+    }
+    Serial.println("Channel scan: no channel answered");
+    return 0;
+}
+
+// Listen on the given channel for a gateway beacon (issue #56, D4).
+// Returns true if a beacon was heard within 5 s; fills macOut (6 bytes)
+// and channelOut (the beacon's channel field). Returns false if no beacon
+// arrived or the channel is 0 (unknown). The receive callback must already
+// be registered (it is, from sendPayload).
+static bool listenForBeacon(uint8_t channel, uint8_t macOut[6], uint8_t *channelOut)
+{
+    if (channel == 0)
+        return false;
+    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+    beaconHeard = false;
+    beaconChannel = 0;
+    memset(beaconMac, 0, 6);
+    unsigned long start = millis();
+    while (!beaconHeard && millis() - start < 5000)
+        delay(50);
+    if (!beaconHeard)
+        return false;
+    memcpy(macOut, beaconMac, 6);
+    *channelOut = beaconChannel;
+    return true;
+}
+
+SendResult sendPayload(const SensorPayload &pkt, const String &gwMacStr, uint8_t channel, bool channelConfirmed, uint8_t storedChannel, char *urlOut, size_t urlOutLen, RenameCmd *renameOut)
 {
     uint8_t gwMac[6];
     if (!parseMac(gwMacStr, gwMac))
     {
         Serial.printf("Bad gateway MAC in NVS - cannot send");
-        return false;
+        return {false, false, 0, false, ""};
     }
 
     WiFi.mode(WIFI_STA); // no WiFi.begin — nodes never join the AP
-    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (esp_now_init() != ESP_OK)
     {
         Serial.printf("ESP-NOW init failed");
-        return false;
+        return {false, false, 0, false, ""};
     }
     esp_now_register_send_cb(onSent);
     esp_now_register_recv_cb(onDownlink);
-
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, gwMac, 6);
-    peer.channel = ESPNOW_CHANNEL;
-    peer.encrypt = false;
-    if (esp_now_add_peer(&peer) != ESP_OK)
-    {
-        Serial.printf("Failed to add gateway peer");
-        return false;
-    }
+    beaconChannel = 0; // fresh capture for this cycle (issue #56 fix)
 
     bool delivered = false;
-    for (int attempt = 1; attempt <= 3 && !delivered; attempt++)
+    uint8_t usedChannel = channel;
+    String newGwMac = ""; // gateway MAC learned from a beacon (Module 2)
+    if (channel == 0)
     {
-        delivered = sendOnce(gwMac, pkt);
+        // No channel learned yet (issue #56, D1) — scan for the gateway.
+        Serial.println("No channel stored — scanning 1-13 for the gateway...");
+        usedChannel = scanChannelForGateway(gwMac, pkt);
+        delivered = (usedChannel != 0);
         if (!delivered)
         {
-
-            Serial.printf("Send attempt %d failed - retrying\n", attempt);
-            delay(100); // small delay before retrying
+            // The scan found nothing — the gateway MAC may have changed
+            // (issue #56, D4). Listen for a beacon on the stored channel
+            // to learn a replacement gateway's MAC + channel.
+            uint8_t newMac[6];
+            uint8_t newChannel = 0;
+            if (listenForBeacon(storedChannel, newMac, &newChannel))
+            {
+                Serial.println("Beacon heard — learning the replacement gateway...");
+                char macStr[18];
+                formatMac(newMac, macStr);
+                newGwMac = macStr;
+                Serial.printf("New gateway MAC: %s, channel %d\n", macStr, newChannel);
+                // Send the reading to the new gateway (3 attempts, like
+                // the stored-channel path — we know the channel now).
+                esp_wifi_set_channel(newChannel, WIFI_SECOND_CHAN_NONE);
+                esp_now_peer_info_t peer = {};
+                memcpy(peer.peer_addr, newMac, 6);
+                peer.channel = newChannel;
+                peer.encrypt = false;
+                if (esp_now_add_peer(&peer) == ESP_OK)
+                {
+                    for (int attempt = 1; attempt <= 3 && !delivered; attempt++)
+                    {
+                        delivered = sendOnce(newMac, pkt);
+                        if (!delivered)
+                        {
+                            Serial.printf("Send attempt %d failed - retrying\n", attempt);
+                            delay(100);
+                        }
+                    }
+                    Serial.println(delivered ? "Delivered (MAC-ACK)" : "Failed to deliver after 3 attempts - sleeping anyway");
+                }
+                if (delivered)
+                    usedChannel = newChannel;
+                else
+                    newGwMac = ""; // don't report a MAC we couldn't reach
+            }
+            else
+            {
+                Serial.println("No beacon heard — gateway may be down or replaced on another channel");
+            }
         }
     }
-    Serial.println(delivered ? "Delivered (MAC-ACK)" : "Failed to deliver after 3 attempts - sleeping anyway");
+    else
+    {
+        esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+        esp_now_peer_info_t peer = {};
+        memcpy(peer.peer_addr, gwMac, 6);
+        peer.channel = channel;
+        peer.encrypt = false;
+        if (esp_now_add_peer(&peer) != ESP_OK)
+        {
+            Serial.printf("Failed to add gateway peer");
+            return {false, false, 0, false, ""};
+        }
+        for (int attempt = 1; attempt <= 3 && !delivered; attempt++)
+        {
+            delivered = sendOnce(gwMac, pkt);
+            if (!delivered)
+            {
+                Serial.printf("Send attempt %d failed - retrying\n", attempt);
+                delay(100); // small delay before retrying
+            }
+        }
+        Serial.println(delivered ? "Delivered (MAC-ACK)" : "Failed to deliver after 3 attempts - sleeping anyway");
+    }
+
+    if (!delivered)
+        return {false, false, 0, false, ""}; // nothing heard us — no downlink to wait for
+
+    // Confirm the channel from the beacon (issue #56 fix). The send-scan
+    // can "succeed" on an adjacent channel because Wi-Fi channels overlap,
+    // so a stored channel learned by the old scan may be wrong. Until the
+    // stored channel is confirmed by a beacon, wait up to 5 s (one beacon
+    // interval) for a beacon and adopt its channel — this guarantees the
+    // correction on the next boot instead of relying on a beacon landing
+    // in the short listen window. Once confirmed, skip the long wait.
+    bool confirmed = channelConfirmed;
+    if (!confirmed)
+    {
+        unsigned long bstart = millis();
+        while (beaconChannel == 0 && millis() - bstart < 5000 && !downlinkGot)
+            delay(50);
+    }
+    if (beaconChannel != 0)
+    {
+        if (beaconChannel != usedChannel)
+        {
+            Serial.printf("Beacon: gateway is on channel %d (was using %d) — correcting\n", beaconChannel, usedChannel);
+            usedChannel = beaconChannel;
+            esp_wifi_set_channel(usedChannel, WIFI_SECOND_CHAN_NONE);
+        }
+        confirmed = true;
+    }
 
     // Downlink listen window: the gateway may send a command (OTA trigger).
     // The receive callback is live from esp_now_init, so a command arriving
@@ -109,8 +288,23 @@ bool sendPayload(const SensorPayload &pkt, const String &gwMacStr, char *urlOut,
     unsigned long start = millis();
     while (millis() - start < 2000 && !downlinkGot)
         delay(10);
+
+    // A beacon may have arrived during the listen window — adopt it and
+    // confirm (covers the stored path, and the confirmed path when a
+    // beacon happens to arrive).
+    if (beaconChannel != 0)
+    {
+        if (beaconChannel != usedChannel)
+        {
+            Serial.printf("Beacon: gateway is on channel %d (was using %d) — correcting\n", beaconChannel, usedChannel);
+            usedChannel = beaconChannel;
+            esp_wifi_set_channel(usedChannel, WIFI_SECOND_CHAN_NONE);
+        }
+        confirmed = true;
+    }
+
     if (!downlinkGot)
-        return false;
+        return {true, false, usedChannel, confirmed, newGwMac};
     // OTA command: {"ota": true, "url": "http://..."}. Substring checks
     // are enough for this fixed shape; if commands grow, switch to
     // ArduinoJson.
@@ -137,13 +331,12 @@ bool sendPayload(const SensorPayload &pkt, const String &gwMacStr, char *urlOut,
             }
         }
         Serial.printf("Downlink: firmware URL: %s\n", urlOut);
-        return true;
+        return {true, true, usedChannel, confirmed, newGwMac};
     }
 
     // Rename command (issue #21): {"rename": {"node_id": "...",
     // "node_name": "..."}}. Same substring extraction as the OTA URL —
-    // the shape is fixed. Reported via renameOut; the return value
-    // stays false (no OTA command).
+    // the shape is fixed. Reported via renameOut; result.ota stays false.
     if (strstr(downlinkBuf, "\"rename\"") != nullptr)
     {
         Serial.println("Downlink: rename command received");
@@ -163,14 +356,14 @@ bool sendPayload(const SensorPayload &pkt, const String &gwMacStr, char *urlOut,
         {
             Serial.println("Downlink: rename ignored — bad or missing fields");
         }
-        return false;
+        return {true, false, usedChannel, confirmed, newGwMac};
     }
 
     Serial.printf("Downlink: unknown command ignored: %s\n", downlinkBuf);
-    return false;
+    return {true, false, usedChannel, confirmed, newGwMac};
 }
 
-bool sendStatus(const String &gwMacStr, const String &json)
+bool sendStatus(const String &gwMacStr, uint8_t channel, const String &json)
 {
     esp_now_register_send_cb(onSent);
 
@@ -184,7 +377,7 @@ bool sendStatus(const String &gwMacStr, const String &json)
     // already exists, which we ignore) so this also works standalone.
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, gwMac, 6);
-    peer.channel = ESPNOW_CHANNEL;
+    peer.channel = channel;
     peer.encrypt = false;
     esp_now_add_peer(&peer);
 

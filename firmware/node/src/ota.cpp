@@ -33,13 +33,12 @@ void runOtaMode(const NodeConfig &cfg, const char *url)
     String ip = WiFi.localIP().toString();
     Serial.printf("OTA mode: Wi-Fi connected, IP %s\n", ip.c_str());
 
-    // Announce readiness via ESP-NOW (still alive on channel 6 — the AP is
-    // on the same channel, so joining Wi-Fi didn't move the radio). The
-    // gateway clears the queued command on ota_ready.
+    // Announce readiness via ESP-NOW. The radio is on the AP's channel
+    // after joining Wi-Fi, so WiFi.channel() is the channel to send on.
     char buf[128];
     snprintf(buf, sizeof(buf), "{\"node_id\":\"%s\",\"status\":\"ota_ready\",\"ip\":\"%s\"}",
              cfg.node_id.c_str(), ip.c_str());
-    if (sendStatus(cfg.gw_mac, String(buf)))
+    if (sendStatus(cfg.gw_mac, WiFi.channel(), String(buf)))
         Serial.println("OTA mode: ota_ready sent");
     else
         Serial.println("OTA mode: ota_ready send failed (continuing anyway)");
