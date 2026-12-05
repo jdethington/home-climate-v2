@@ -61,7 +61,7 @@ bool runPairingMode(NodeConfig &cfg)
     char buf[128];
     snprintf(buf, sizeof(buf), "{\"type\":\"pair\",\"node_id\":\"%s\",\"mac\":\"%s\"}",
              cfg.node_id.c_str(), WiFi.macAddress().c_str());
-    if (sendStatus(cfg.gw_mac, String(buf)))
+    if (sendStatus(cfg.gw_mac, ESPNOW_CHANNEL, String(buf)))
         Serial.println("Pairing: announcement sent");
     else
         Serial.println("Pairing: announcement send failed (gateway learns us from the next reading anyway)");

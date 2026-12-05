@@ -3,11 +3,14 @@
 
 struct NodeConfig
 {
-    String wifi_ssid; // Wi-Fi SSID for provisioning
-    String wifi_pass; // Wi-Fi password for provisioning
-    String gw_mac;    // AA:BB:CC:DD:EE:FF — MAC of the gateway to unicast to
-    String node_id;   // e.g. "indoor1" — matches MQTT topic, SensorPayload.node_id
-    String node_name; // e.g. "Back porch" — matches SensorPayload.location
+    String wifi_ssid;       // Wi-Fi SSID for provisioning
+    String wifi_pass;       // Wi-Fi password for provisioning
+    String gw_mac;          // AA:BB:CC:DD:EE:FF — MAC of the gateway to unicast to
+    String node_id;         // e.g. "indoor1" — matches MQTT topic, SensorPayload.node_id
+    String node_name;       // e.g. "Back porch" — matches SensorPayload.location
+    uint8_t esp_channel;    // ESP-NOW channel, learned from the gateway (#56);
+                            // 0 = not learned yet (learn on first send)
+    bool channel_confirmed; // true once the stored channel was confirmed by a beacon
 };
 
 // Reads NVS ("climate" namespace). If nothing is stored yet, starts the

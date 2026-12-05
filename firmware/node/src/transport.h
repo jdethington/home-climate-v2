@@ -12,17 +12,26 @@ struct RenameCmd
     bool present;       // true if a valid rename arrived
 };
 
+// Result of a sendPayload call (issue #56, Module 1).
+struct SendResult
+{
+    bool delivered;  // true if the gateway MAC-ACKed the packet
+    bool ota;        // true if the gateway sent us an OTA command
+    uint8_t channel; // the channel the packet went out on (0 if not delivered)
+    bool confirmed;  // true if the channel was confirmed by a beacon this cycle
+};
+
 // Sends the payload to the gateway by ESP-NOW unicast (MAC from NVS).
-// Retries up to 3 times on no MAC-ACK, then gives up — the node sleeps
-// regardless, never burns battery retrying. After sending, listens 2 s
-// for a downlink command from the gateway.
-// Returns true if an OTA command ({"ota": true, ...}) arrived in the
-// window. If the command carries a "url", it is copied to urlOut
-// (up to urlOutLen-1 chars); urlOut is empty when there is no URL.
-// A rename command is reported via renameOut (present = true); the
-// return value stays false (no OTA command).
-bool sendPayload(const SensorPayload &pkt, const String &gwMacStr, char *urlOut, size_t urlOutLen, RenameCmd *renameOut);
+// channel: the channel to send on. 0 = unknown — scan channels 1-13
+//   (send once per channel) until a MAC-ACK arrives; the working channel
+//   is returned in result.channel (save it to NVS).
+// On a known channel, retries up to 3 times on no MAC-ACK, then gives up
+// — the node sleeps regardless. After a delivery, listens 2 s for a
+// downlink command. result.ota is true if an OTA command arrived; a
+// rename command is reported via renameOut (present = true).
+SendResult sendPayload(const SensorPayload &pkt, const char *gwMacStr, uint8_t channel, bool channelConfirmed, char *urlOut, size_t urlOutLen, char *renameOut);
 
 // Sends a JSON status message (e.g. ota_ready) to the gateway by ESP-NOW.
-// Same 3-attempt MAC-ACK retry as sendPayload. Returns true if delivered.
-bool sendStatus(const String &gwMacStr, const String &json);
+// channel: the channel to send on (must be known — the caller learns it
+// first). Same 3-attempt MAC-ACK retry. Returns true if delivered.
+bool sendStatus(const String &gwMacStr, uint8_t channel, const String &json);
