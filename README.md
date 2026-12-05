@@ -317,6 +317,45 @@ transition (and used for the LED forget lookup), but the Pi no longer
 thinks in node ids. The `hidden_nodes` mechanism is gone — replaced
 by the device active/retired flag.
 
+## Beacon learning (#56)
+
+Nodes learn the ESP-NOW channel and the gateway MAC from the gateway
+beacon instead of relying on a compile-time channel or a manual
+button-press re-pair. This removes the hard dependency on the AP's
+2.4 GHz channel (the Cox XB6 router picks it automatically and it
+cannot be set manually).
+
+**Channel learning (firmware 1.1.9–1.1.11).** The node stores its
+channel in NVS (`esp_channel`, 0 = unknown). On first boot it scans
+channels 1–13, sending once per channel, and the first MAC-ACK wins.
+Wi-Fi channels overlap, so a MAC-ACK only proves a *working* channel,
+not the *true* one — a gateway on channel 6 also ACKs on channel 5.
+The beacon's `channel` field is the ground truth, so the node refines
+the scanned channel from the beacon. An NVS flag `channel_confirmed`
+(default false) makes the node wait up to 5 s for a beacon after every
+successful delivery until the channel is confirmed; once confirmed it
+skips the long wait. A node that goes silent for 3 cycles (15 min)
+forces a re-scan.
+
+**Gateway re-learn (firmware 1.1.12).** If the send-scan finds nothing
+(the gateway was replaced, so the stored MAC is wrong), the node
+listens for a beacon on the stored channel (up to 5 s), learns the new
+gateway's MAC from the beacon's source address and the channel from the
+beacon JSON, saves both, and sends the reading to the new gateway. A
+gateway replacement recovers in ~15–20 min with no re-pair. A channel
++ MAC change at the same time is not auto-handled — use a button-press
+re-pair for that.
+
+**Pairing (firmware 1.1.13).** Pairing mode scans channels 1–13
+(5 s per channel, worst ~65 s), parses the beacon's `channel` field,
+and saves the MAC + channel + confirmed. The compile-time
+`ESPNOW_CHANNEL` define is deleted — pairing was its last user and
+the gateway never used it.
+
+Firmware versions: 1.1.9 channel learning, 1.1.10 beacon refine,
+1.1.11 `channel_confirmed`, 1.1.12 gateway re-learn, 1.1.13 pairing
+scan + delete define. All four nodes on 1.1.13.
+
 ## Data retention (#62)
 
 The readings table grows by ~1,440 rows a day and would grow forever.
