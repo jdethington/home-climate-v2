@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-#define FW_VERSION "1.1.11" // bump on every release
+#define FW_VERSION "1.1.12" // bump on every release
 #define ESPNOW_CHANNEL 6    // must match the gateway's Wi-Fi channel (the AP's channel)
 
 struct SensorPayload

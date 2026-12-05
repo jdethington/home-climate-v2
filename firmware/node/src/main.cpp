@@ -73,12 +73,12 @@ void setup()
     }
     char otaUrl[96] = {0};
     RenameCmd rename = {};
-    SendResult res = sendPayload(pkt, cfg.gw_mac, chToUse, cfg.channel_confirmed, otaUrl, sizeof(otaUrl), &rename);
+    SendResult res = sendPayload(pkt, cfg.gw_mac, chToUse, cfg.channel_confirmed, cfg.esp_channel, otaUrl, sizeof(otaUrl), &rename);
     if (res.delivered)
     {
         failedCycles = 0;
-        // Save a newly learned/corrected channel and the beacon
-        // confirmation to NVS.
+        // Save a newly learned/corrected channel, the beacon
+        // confirmation, and a newly learned gateway MAC to NVS.
         bool changed = false;
         if (res.channel != 0 && res.channel != cfg.esp_channel)
         {
@@ -91,6 +91,12 @@ void setup()
             cfg.channel_confirmed = true;
             changed = true;
             Serial.println("Channel confirmed by beacon (saved to NVS)");
+        }
+        if (!res.gw_mac.isEmpty() && res.gw_mac != cfg.gw_mac)
+        {
+            cfg.gw_mac = res.gw_mac;
+            changed = true;
+            Serial.printf("Gateway MAC learned: %s (saved to NVS)\n", res.gw_mac.c_str());
         }
         if (changed)
             saveConfig(cfg);
