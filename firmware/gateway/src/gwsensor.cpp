@@ -3,8 +3,9 @@
 #include <DHT.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
-#include "mqtt.h" // mqttPublish()
-#include "leds.h" // ledsMarkNodeFresh()
+#include "payload.h" // GW_FW_VERSION
+#include "mqtt.h"    // mqttPublish()
+#include "leds.h"    // ledsMarkNodeFresh()
 
 #define DHT_PIN 4
 #define DHT_TYPE DHT11
@@ -49,7 +50,7 @@ void gwsensorLoop()
     doc["mac"] = WiFi.macAddress(); // D6 (#63): the Pi keys devices by MAC
     doc["location"] = SENSOR_LOCATION;
     doc["sensor_model"] = SENSOR_MODEL;
-    doc["fw_version"] = "gateway";
+    doc["fw_version"] = GW_FW_VERSION;
     doc["temp_c"] = t;
     doc["humidity"] = h;
     doc["batt_v"] = nullptr; // mains-powered, no battery

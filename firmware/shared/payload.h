@@ -4,7 +4,8 @@
 
 #include <cstdint>
 
-#define FW_VERSION "1.1.13" // bump on every release
+#define FW_VERSION "1.1.13"   // bump on every release
+#define GW_FW_VERSION "1.0.2" // bump on every release (gateway)
 
 struct SensorPayload
 {

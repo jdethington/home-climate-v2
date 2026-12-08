@@ -156,8 +156,8 @@ All history lives in one SQLite file on the Pi's SD card. `pi/backup.py`
 runs nightly at 2 AM from a systemd timer (`homeclimate-backup.service` +
 `homeclimate-backup.timer`) and snapshots the database with SQLite's
 online backup API — a consistent copy even while the logging service is
-writing — then gzips it and copies `config.yaml` alongside. Each backup is a 
-complete snapshot of the whole database, not an incremental: the gzipped 
+writing — then gzips it and copies `config.yaml` alongside. Each backup is a
+complete snapshot of the whole database, not an incremental: the gzipped
 file is only ~450 KB at the current ~26k readings, so a month of nightly
 backups is ~14 MB. It grows with the database — at the 5-year retention cap
 (~2.6M rows) a snapshot is on the order of tens of MB, so a month of cloud
@@ -328,8 +328,8 @@ cannot be set manually).
 **Channel learning (firmware 1.1.9–1.1.11).** The node stores its
 channel in NVS (`esp_channel`, 0 = unknown). On first boot it scans
 channels 1–13, sending once per channel, and the first MAC-ACK wins.
-Wi-Fi channels overlap, so a MAC-ACK only proves a *working* channel,
-not the *true* one — a gateway on channel 6 also ACKs on channel 5.
+Wi-Fi channels overlap, so a MAC-ACK only proves a _working_ channel,
+not the _true_ one — a gateway on channel 6 also ACKs on channel 5.
 The beacon's `channel` field is the ground truth, so the node refines
 the scanned channel from the beacon. An NVS flag `channel_confirmed`
 (default false) makes the node wait up to 5 s for a beacon after every
@@ -343,8 +343,9 @@ listens for a beacon on the stored channel (up to 5 s), learns the new
 gateway's MAC from the beacon's source address and the channel from the
 beacon JSON, saves both, and sends the reading to the new gateway. A
 gateway replacement recovers in ~15–20 min with no re-pair. A channel
-+ MAC change at the same time is not auto-handled — use a button-press
-re-pair for that.
+
+- MAC change at the same time is not auto-handled — use a button-press
+  re-pair for that.
 
 **Pairing (firmware 1.1.13).** Pairing mode scans channels 1–13
 (5 s per channel, worst ~65 s), parses the beacon's `channel` field,
@@ -389,6 +390,49 @@ Raw is capped at 72 hours by the table choice — a longer request
 never dumps raw rows. Hourly rows carry temp_min/max, daily rows
 temp_high/low; all timestamps are UTC ISO with +00:00. The charts
 still ask for 24 hours, so they read raw and are unchanged.
+
+## Gateway Wi-Fi reconnect (#80)
+
+The gateway used to hang if the AP was down at boot: `setup()` waited
+forever for Wi-Fi, so it never reached `loop()` — no ESP-NOW, no MQTT,
+no LEDs — until someone power-cycled it. Found during a router factory
+reset (Dec 4, 2026); a second outage (Dec 5) showed the gateway also
+needed to reconnect on its own when Wi-Fi returned mid-run.
+
+**Non-blocking connect + loop retry (gateway firmware 1.0.1).**
+`setup()` waits up to 30 s for Wi-Fi, then continues to `loop()`
+regardless. `loop()` retries Wi-Fi every 10 s with the stored
+credentials; MQTT only runs when Wi-Fi is up. ESP-NOW, the LEDs, and
+the gateway's own sensor keep running during an outage — they do not
+need the AP. Node readings received while MQTT is down are dropped
+(store-and-forward is #82). The gateway also got a real firmware
+version (`GW_FW_VERSION` in `payload.h`, reported by the gateway
+sensor instead of the literal `"gateway"`); the dashboard detects the
+gateway by node_id `indoor0` instead of `fw_version === "gateway"`.
+
+**Reboot backstop (gateway firmware 1.0.2).** If Wi-Fi stays down for
+10 continuous minutes, the gateway scans for the AP before deciding
+whether to reboot. If the AP is visible but the gateway still cannot
+connect, the Wi-Fi stack is stuck and it reboots (`ESP.restart()`) for
+a clean slate. If the AP is not visible, the network itself is down —
+rebooting is pointless, so it resets the clock and keeps retrying. The
+scan disconnects first: `WiFi.scanNetworks()` returns empty while the
+station is mid-connection-attempt, so the connection attempt is
+stopped, the scan runs on a clean radio, and connecting resumes if the
+gateway does not reboot.
+
+**Beacon fix.** The ESP-NOW peer channel is set to 0 (follow the
+radio's home channel) instead of baking in `WiFi.channel()` at setup.
+With the non-blocking connect, setup can run before Wi-Fi connects, and
+a baked-in channel made every beacon send fail once Wi-Fi came up on a
+different channel. Channel 0 also survives an AP channel hop while the
+gateway is running.
+
+Verified live: boot with the AP off (30 s wait, no hang, reconnects
+when the AP returns), AP drop mid-run (auto-reconnect, no power
+cycle), 10 min down with the AP absent (scan, no reboot, kept
+retrying), AP present but wrong password (scan found the AP,
+rebooted, clean retry).
 
 ## MQTT topics
 
