@@ -434,6 +434,61 @@ cycle), 10 min down with the AP absent (scan, no reboot, kept
 retrying), AP present but wrong password (scan found the AP,
 rebooted, clean retry).
 
+## Dashboard auth + view page (#58)
+
+The dashboard used to be wide open: anyone with the tunnel URL could
+view home data and hit the state-changing endpoints. Now there are
+two surfaces. The **view page** (`/`) is public anywhere — LAN or
+tunnel, no password — showing the recommendation and reasons, node
+cards with temperature and Relative Humidity (RH), a C/F toggle, and
+8-hour / 24-hour graphs of average indoor vs outdoor temperature/RH.
+An Admin link renders only for LAN requests. Everything else is
+**admin**: the full dashboard at `/admin`, the full status API, the
+state-changing endpoints (Over-The-Air (OTA) update, remove, name,
+acknowledge), and firmware download are reachable only from the LAN,
+and admin actions also need the password session. From outside,
+admin and firmware return 404 — they do not appear to exist.
+
+**LAN vs tunnel detection.** A request counts as LAN when its source
+address is in `dashboard.lan_subnet` (default `192.168.0.0/24`) and
+it carries no Cloudflare headers. Tunnel requests arrive from
+cloudflared on the Pi with Cloudflare headers, so they never pass;
+neither signal can be faked from outside. Flask `ProxyFix` is
+deliberately not used, so `request.remote_addr` stays the real
+connection peer. Since the login page itself is LAN-only, internet
+brute-force is cut off entirely; Cross-Site Request Forgery (CSRF)
+from a malicious site visited on the LAN is blocked by the session
+cookie's `SameSite=Lax`.
+
+**Password and session.** One shared password. Its hash and the
+Flask secret key come from the environment — on the Pi, an
+`EnvironmentFile` (`/etc/homeclimate/dashboard.env`, mode 600)
+referenced by a systemd override — never the repo. If the hash is
+unset, admin login is disabled with a loud journal warning while
+the view page keeps working. Sessions use a sliding 90-day
+inactivity expiry (`dashboard.session_days`), `HttpOnly` +
+`SameSite=Lax`, so normal use never re-prompts. Changing the
+password is a new hash in the env file plus a dashboard restart;
+rotating the secret key invalidates every existing session. (A sold
+product cannot assume shell access, so first-run admin setup is
+tracked in #26.)
+
+**Hardening.** Five failed logins from one address lock login for
+that address for 10 minutes (`dashboard.login_max_attempts` /
+`dashboard.login_lockout_minutes`), checked before the password so
+a guesser gets no signal; failures and lockouts print to the
+journal. Every response carries `nosniff`, `X-Frame-Options: DENY`,
+and `Referrer-Policy: no-referrer` headers. The trimmed public API
+(`/api/view`, `/api/averages`) returns only what the view page
+displays — no MAC addresses, firmware versions, or health state.
+MQTT broker authentication is separate (#69).
+
+Verified live: LAN login/logout, wrong password rejected, session
+survives browser restart, tunnel `/` shows the view page with no
+Admin link while `/admin`, `/login`, and firmware 404, firmware
+loads on the LAN, lockout after five failures, security headers
+present. 193 tests pass.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
@@ -451,7 +506,7 @@ nodeId, location, sensorModel, fw_version, tempC, humidity, battV, bootCount.
 ## Product direction
 
 Built for home use, architected for product: NVS-based config, captive-portal
-provisioning, button-press pairing, and version-checked Over-The-Air (OTA) are first-class
+provisioning, button-press pairing, and (OTA) are first-class
 requirements. See issues labeled `product`.
 
 ## Layout (planned)

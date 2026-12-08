@@ -15,12 +15,17 @@ answers ota_ready on homeclimate/status/<node-id> while it updates.
 """
 
 import hashlib
+import ipaddress
 import os
+import secrets
 import sqlite3
+import time
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 
-from flask import Flask, render_template, jsonify, request, send_from_directory, abort
+from flask import Flask, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
+from werkzeug.security import check_password_hash
 from database import Database
 from paho.mqtt import publish as mqtt_publish
 
@@ -57,11 +62,253 @@ MQTT_PORT = config["mqtt"]["port"]
 FIRMWARE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             config.get("firmware", {}).get("dir", "firmware"))
 
+# --- Admin auth (issue #58) ---
+# The view page (Module 2) is public; everything else -- the admin
+# page, the full status API, state-changing endpoints, firmware
+# download -- is reachable only from the Local Area Network (LAN)
+# and, for admin actions, only with the password session. Requests
+# arriving through the Cloudflare tunnel carry Cloudflare headers
+# and come from cloudflared on this machine, so they never pass the
+# LAN check and get a plain 404: from outside, admin does not
+# appear to exist.
+#
+# Secrets come from the environment (systemd override on the Pi),
+# never the repo. If the password hash is unset, admin login is
+# disabled (locked) with a loud warning, so code can deploy before
+# secrets are configured. If the secret key is unset, an ephemeral
+# one is generated: sessions work but die on restart.
+DASHBOARD_PASSWORD_HASH = os.environ.get("DASHBOARD_PASSWORD_HASH")
+_secret_key = os.environ.get("DASHBOARD_SECRET_KEY")
+if _secret_key:
+    app.secret_key = _secret_key
+else:
+    app.secret_key = secrets.token_hex(32)
+    print("WARNING: DASHBOARD_SECRET_KEY not set -- using an ephemeral "
+          "session key; logins will not survive a dashboard restart.",
+          flush=True)
+if not DASHBOARD_PASSWORD_HASH:
+    print("WARNING: DASHBOARD_PASSWORD_HASH not set -- admin login is "
+          "DISABLED until it is configured.", flush=True)
+
+_dashboard_cfg = config.get("dashboard", {})
+# Sliding inactivity expiry: require_admin re-issues the cookie on
+# every admin request, so normal use never re-prompts, but a
+# session unused for session_days dies.
+app.permanent_session_lifetime = timedelta(
+    days=_dashboard_cfg.get("session_days", 90))
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+# SameSite=Lax is the Cross-Site Request Forgery (CSRF) defense: a
+# malicious site visited on the LAN cannot make the browser attach
+# this cookie to a forged POST, so the Pi sees a logged-out request.
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+# No Secure flag: admin is served over plain HTTP on the LAN only;
+# the tunnel (HTTPS) never reaches admin routes.
+LAN_NETWORK = ipaddress.ip_network(
+    _dashboard_cfg.get("lan_subnet", "192.168.0.0/24"))
+
+# Login rate limiting (issue #58, Module 3): login is LAN-only,
+# but a compromised device on the LAN could still guess the
+# password. After LOGIN_MAX_ATTEMPTS failures from one address,
+# login locks for that address for the lockout period. State is
+# in memory only: a dashboard restart clears it, which is fine
+# for this threat. Failures and lockouts print to the journal.
+LOGIN_MAX_ATTEMPTS = _dashboard_cfg.get("login_max_attempts", 5)
+LOGIN_LOCKOUT_SECONDS = _dashboard_cfg.get("login_lockout_minutes", 10) * 60
+_failed_logins = {}       # remote_addr -> [monotonic failure times]
+_login_locked_until = {}  # remote_addr -> monotonic unlock time
+
+
+def _login_lockout_remaining(addr):
+    """Seconds left on this address's login lockout, or 0."""
+    return max(0, _login_locked_until.get(addr, 0) - time.monotonic())
+
+
+def _record_failed_login(addr):
+    now = time.monotonic()
+    failures = [t for t in _failed_logins.get(addr, [])
+                if now - t < LOGIN_LOCKOUT_SECONDS]
+    failures.append(now)
+    _failed_logins[addr] = failures
+    print(f"Failed admin login from {addr} "
+          f"({len(failures)}/{LOGIN_MAX_ATTEMPTS})", flush=True)
+    if len(failures) >= LOGIN_MAX_ATTEMPTS:
+        _login_locked_until[addr] = now + LOGIN_LOCKOUT_SECONDS
+        _failed_logins[addr] = []
+        print(f"Admin login locked for {addr} for "
+              f"{LOGIN_LOCKOUT_SECONDS // 60} minutes", flush=True)
+
+
+def is_lan_request():
+    """True if this request came from the LAN, not the tunnel.
+
+    Tunnel requests arrive from cloudflared on this machine and
+    carry Cloudflare headers (CF-Connecting-IP / Cf-Ray); neither
+    the headers nor a LAN source address can be faked from
+    outside. Loopback without Cloudflare headers (curl on the Pi
+    itself) counts as LAN, as do IPv6 link-local / private sources
+    so mDNS access keeps working.
+    """
+    if request.headers.get("CF-Connecting-IP") or request.headers.get("Cf-Ray"):
+        return False
+    try:
+        addr = ipaddress.ip_address(request.remote_addr or "")
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in LAN_NETWORK
+    return addr.is_link_local or addr.is_private
+
+
+def _admin_session_ok():
+    return bool(session.get("admin"))
+
+
+def require_admin(api=False):
+    """Gate a route: LAN-only, then password session.
+
+    Outside the LAN: 404. On the LAN without a session: API routes
+    get 401 JSON, page routes redirect to the login page.
+    """
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            if not is_lan_request():
+                abort(404)
+            if not _admin_session_ok():
+                if api:
+                    return jsonify({"ok": False,
+                                    "error": "login required"}), 401
+                return redirect(url_for("login"))
+            session.permanent = True
+            session.modified = True  # sliding expiry: re-issue cookie
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
+def lan_only(view):
+    """Gate a route to the LAN only (404 from outside)."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not is_lan_request():
+            abort(404)
+        return view(*args, **kwargs)
+    return wrapped
+
+
+@app.after_request
+def _security_headers(response):
+    # nosniff: browsers must not guess content types.
+    # DENY framing: admin cannot be clickjacked inside a frame.
+    # no-referrer: the tunnel hostname must not leak to the
+    # Chart.js Content Delivery Network (CDN), or anywhere, in a
+    # Referer header.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @app.route("/")
 def index():
+    # Public view page (issue #58, Module 2): the only page
+    # reachable from outside the LAN. The Admin button renders
+    # only for LAN requests; from the tunnel there is no sign
+    # admin exists.
+    return render_template("view.html", is_lan=is_lan_request())
+
+
+@app.route("/admin")
+@require_admin()
+def admin():
     return render_template("index.html")
 
+
+@app.route("/login", methods=["GET", "POST"])
+@lan_only
+def login():
+    if _admin_session_ok():
+        return redirect(url_for("admin"))
+    error = None
+    status = 200
+    if request.method == "POST":
+        remaining = _login_lockout_remaining(request.remote_addr)
+        if remaining:
+            error = (f"Too many failed attempts. Try again in "
+                    f"{int(remaining // 60) + 1} minute(s).")
+            status = 429
+        elif not DASHBOARD_PASSWORD_HASH:
+            error = "Admin login is disabled (password not configured)."
+        elif check_password_hash(DASHBOARD_PASSWORD_HASH,
+                                request.form.get("password", "")):
+            _failed_logins.pop(request.remote_addr, None)
+            session.clear()
+            session["admin"] = True
+            session.permanent = True
+            return redirect(url_for("admin"))
+        else:
+            _record_failed_login(request.remote_addr)
+            error = "Wrong password."
+    return render_template("login.html", error=error,
+                        disabled=not DASHBOARD_PASSWORD_HASH), status
+
+@app.route("/logout")
+@lan_only
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/api/view")
+def api_view():
+    """Trimmed public status for the view page (issue #58).
+
+    Only what the view page displays: verdict, reasons, and each
+    location's latest temperature and Relative Humidity (RH). No
+    Media Access Control (MAC) addresses, firmware versions,
+    device management, or health state -- those stay behind admin
+    in /api/status.
+    """
+    db = Database(DB_PATH)
+    try:
+        verdict, reasons = db.get_latest_recommendation()
+        sensors = [
+            {
+                "display_name": s["display_name"],
+                "type": s["type"],
+                "temp_c": s["temp_c"],
+                "humidity": s["humidity"],
+                "ts": s["ts"],
+            }
+            for s in db.get_location_sensors()
+        ]
+        return jsonify({"recommendation": verdict, "reasons": reasons,
+                        "sensors": sensors})
+    finally:
+        db.close()
+
+
+@app.route("/api/averages")
+def api_averages():
+    """Average indoor vs outdoor series for the view graphs."""
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "hours must be an integer"}), 400
+    hours = max(1, min(hours, 48))
+    db = Database(DB_PATH)
+    try:
+        return jsonify(db.get_average_series(hours))
+    finally:
+        db.close()
+
+
+
 @app.route("/api/status")
+@require_admin(api=True)
 def api_status():
     db = Database(DB_PATH)
     try:
@@ -97,7 +344,9 @@ def api_status():
     finally:
         db.close()
 
+
 @app.route("/api/history")
+@require_admin(api=True)
 def history():
     node_id = request.args.get("node_id")
     hours = int(request.args.get("hours", 24))
@@ -113,8 +362,10 @@ def history():
         return jsonify(db.get_history(location_id, hours))
     finally:
         db.close()
+
         
 @app.route("/api/update/<node_id>", methods=["POST"])
+@require_admin(api=True)
 def update_node(node_id):
     """Trigger a version-checked OTA update: publish {"ota": true, "url": ...}
     to the node's command topic. The gateway queues it and forwards it on
@@ -135,7 +386,9 @@ def update_node(node_id):
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
 
+
 @app.route("/api/remove/<mac>", methods=["POST"])
+@require_admin(api=True)
 def remove_device(mac):
     """Remove a device (issue #63, D9): tell the gateway to forget
     it, then retire + unassign it in the DB (its readings stay
@@ -165,8 +418,10 @@ def remove_device(mac):
         return jsonify({"ok": True, "mac": mac})
     finally:
         db.close()
+
         
 @app.route("/api/acknowledge", methods=["POST"])
+@require_admin(api=True)
 def acknowledge():
     """Acknowledge the current silent episode (issue #54): re-alerts
     switch from hourly to every 24h until it recovers."""
@@ -179,7 +434,9 @@ def acknowledge():
         return jsonify({"ok": True, "next_alert_at": state["next_alert_at"]})
     return jsonify({"ok": False, "error": "no silent episode to acknowledge"}), 409
 
+
 @app.route("/api/name", methods=["POST"])
+@require_admin(api=True)
 def name_device():
     """Name a newly paired device (issue #21): publish a rename command
     to the device's provisional node_id and drop it from the unnamed list.
@@ -217,7 +474,9 @@ def name_device():
     finally:
         db.close()
 
+
 @app.route("/firmware/<path:filename>")
+@lan_only
 def firmware_file(filename):
     """Serve a firmware file (binary or manifest) from the firmware dir.
 
@@ -232,6 +491,7 @@ def firmware_file(filename):
         with open(path, "rb") as f:
             response.headers["X-MD5"] = hashlib.md5(f.read()).hexdigest()
     return response
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=config.get("dashboard", {}).get("port", 5000))

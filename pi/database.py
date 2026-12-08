@@ -8,7 +8,7 @@ ingestion, in UTC ISO format: never trust a deep-sleep node's clock
 """
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import json
 
@@ -462,6 +462,45 @@ class Database:
         )
         self.conn.commit()
         return cur.rowcount
+
+    def get_average_series(self, hours, bucket_minutes=15):
+        """Average indoor vs outdoor temp/RH in time buckets (#58, Module 2).
+
+        Buckets raw readings from the last `hours` hours into
+        bucket_minutes-wide buckets and averages each bucket by
+        location type, so the public view page can graph average
+        indoor against average outdoor. NULL readings (stuck
+        sensors) are excluded by AVG. A bucket with no readings of
+        a type reports None for that type. Returns a list of
+        {ts, indoor_temp_c, outdoor_temp_c, indoor_humidity,
+        outdoor_humidity} ordered by bucket; ts is the bucket
+        start, UTC ISO.
+        """
+        bucket_seconds = bucket_minutes * 60
+        since = (datetime.now(timezone.utc)
+                - timedelta(hours=hours)).isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            """SELECT CAST(strftime('%s', r.ts) AS INTEGER) / ? * ? AS bucket,
+                    l.type, AVG(r.temp_c), AVG(r.humidity)
+            FROM readings r
+            JOIN locations l ON l.id = r.location_id
+            WHERE r.ts >= ?
+            GROUP BY bucket, l.type
+            ORDER BY bucket""",
+            (bucket_seconds, bucket_seconds, since),
+        ).fetchall()
+        series = {}
+        for bucket, loc_type, avg_temp, avg_humidity in rows:
+            entry = series.setdefault(bucket, {
+                "ts": datetime.fromtimestamp(
+                    bucket, timezone.utc).isoformat(timespec="seconds"),
+                "indoor_temp_c": None, "outdoor_temp_c": None,
+                "indoor_humidity": None, "outdoor_humidity": None,
+            })
+            if loc_type in ("indoor", "outdoor"):
+                entry[f"{loc_type}_temp_c"] = avg_temp
+                entry[f"{loc_type}_humidity"] = avg_humidity
+        return [series[b] for b in sorted(series)]
 
     def aggregate_daily(self, date):
         """Aggregate one day (ISO date string, e.g. '2026-12-04') from

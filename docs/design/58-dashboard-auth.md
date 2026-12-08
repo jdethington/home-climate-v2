@@ -1,7 +1,9 @@
 # Dashboard auth (#58) — design
 
-**Status: LOCKED Dec 8, 2026 (Jacob).** Modules delivered as snippets at
-Jacob's "ready"; he types the code. Docs + Pull Request (PR) after live tests pass.
+**Status: LOCKED Dec 8, 2026 (Jacob); implemented Dec 8, 2026.**
+Modules 1–3 delivered as snippets at Jacob's "ready" and verified
+live on the Pi (193 tests pass); Module 4 is this docs update plus
+the pull request.
 
 ## Problem
 

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Home Climate</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 1rem;
+        }
+
+        .rec-open {
+            color: green;
+        }
+
+        .rec-closed {
+            color: #b00;
+        }
+
+        .cards {
+            display: flex;
+            gap: 1rem;
+            flex-wrap: wrap;
+        }
+
+        .card {
+            border: 1px solid #ccc;
+            border-radius: 8px;
+            padding: 1rem;
+            min-width: 200px;
+        }
+
+        .card .type {
+            color: #666;
+            font-size: 0.85rem;
+            text-transform: capitalize;
+        }
+
+        .card .as-of {
+            color: #666;
+            font-size: 0.85rem;
+        }
+
+        canvas {
+            max-height: 260px;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Home Climate</h1>
+    {% if is_lan %}
+    <p><a href="/admin">Admin</a></p>
+    {% endif %}
+    <p>Recommendation: <strong id="recommendation">…</strong>
+        <button id="unit-toggle">°C / °F</button>
+    </p>
+    <ul id="reasons"></ul>
+    <div class="cards" id="cards"></div>
+    <h2>Last 8 hours — average indoor vs outdoor</h2>
+    <canvas id="chart-8h"></canvas>
+    <h2>Last 24 hours — average indoor vs outdoor</h2>
+    <canvas id="chart-24h"></canvas>
+    <script>
+        let unit = localStorage.getItem("homeclimate-unit") || "C";
+        let lastView = null;
+        const charts = {};
+
+        const toDisplay = (c) => c === null ? "—" : (unit === "F" ? (c * 9 / 5 + 32) : c).toFixed(1);
+        // Reasons arrive in Celsius. In °F mode, convert the numbers —
+        // absolute temperatures (13.4C -> 56.1F) and differences (10.8C
+        // cooler -> 19.4F cooler) use different math, so tell them apart
+        // by what follows/precedes the number. (Same logic as admin.)
+        function convertReason(reason) {
+            if (unit === "C") return reason;
+            return reason.replace(/(-?\d+(?:\.\d+)?)C/g, (match, num, offset, str) => {
+                const value = parseFloat(num);
+                const after = str.slice(offset + match.length);
+                const before = str.slice(0, offset);
+                const isDiff = /^( cooler| warmer)/.test(after)
+                    || /(margin|hold|open) $/.test(before);
+                const f = isDiff ? value * 9 / 5 : value * 9 / 5 + 32;
+                return f.toFixed(1) + "F";
+            });
+        }
+
+        const unitLabel = () => unit === "F" ? "°F" : "°C";
+        const fmtTime = (ts) => new Date(ts).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+        const convertTemp = (c) => c === null ? null : (unit === "F" ? c * 9 / 5 + 32 : c);
+
+        function renderView(data) {
+            const rec = document.getElementById("recommendation");
+            rec.textContent = data.recommendation;
+            rec.className = data.recommendation === "OPEN" ? "rec-open" : "rec-closed";
+            const reasonsEl = document.getElementById("reasons");
+            reasonsEl.innerHTML = "";
+            (data.reasons || []).forEach((r) => {
+                const li = document.createElement("li");
+                li.textContent = convertReason(r);
+                reasonsEl.appendChild(li);
+            });
+            const cardsEl = document.getElementById("cards");
+            cardsEl.innerHTML = "";
+            (data.sensors || []).forEach((s) => {
+                const card = document.createElement("div");
+                card.className = "card";
+                const title = document.createElement("h3");
+                title.textContent = s.display_name;
+                const type = document.createElement("p");
+                type.className = "type";
+                type.textContent = s.type;
+                const reading = document.createElement("p");
+                reading.textContent = s.temp_c === null
+                    ? "No reading"
+                    : `${toDisplay(s.temp_c)}${unitLabel()}  ${s.humidity === null ? "—" : s.humidity + "% RH"}`;
+                const asOf = document.createElement("p");
+                asOf.className = "as-of";
+                asOf.textContent = "as of " + fmtTime(s.ts);
+                card.append(title, type, reading, asOf);
+                cardsEl.appendChild(card);
+            });
+        }
+
+        async function loadView() {
+            const data = await (await fetch("/api/view")).json();
+            lastView = data;
+            renderView(data);
+        }
+
+        function renderChart(canvasId, rows) {
+            if (charts[canvasId]) charts[canvasId].destroy();
+            charts[canvasId] = new Chart(document.getElementById(canvasId), {
+                type: "line",
+                data: {
+                    labels: rows.map((r) => fmtTime(r.ts)),
+                    datasets: [
+                        { label: "Indoor temp " + unitLabel(), data: rows.map((r) => convertTemp(r.indoor_temp_c)), borderColor: "red", yAxisID: "y", spanGaps: true },
+                        { label: "Outdoor temp " + unitLabel(), data: rows.map((r) => convertTemp(r.outdoor_temp_c)), borderColor: "orange", yAxisID: "y", spanGaps: true },
+                        { label: "Indoor humidity %", data: rows.map((r) => r.indoor_humidity), borderColor: "blue", yAxisID: "y1", spanGaps: true },
+                        { label: "Outdoor humidity %", data: rows.map((r) => r.outdoor_humidity), borderColor: "teal", yAxisID: "y1", spanGaps: true },
+                    ],
+                },
+                options: { responsive: true, scales: { y: { position: "left" }, y1: { position: "right", min: 0, max: 100 } } },
+            });
+        }
+
+        let lastAverages = {};
+        async function loadCharts() {
+            for (const hours of [8, 24]) {
+                const rows = await (await fetch(`/api/averages?hours=${hours}`)).json();
+                lastAverages[hours] = rows;
+                renderChart(`chart-${hours}h`, rows);
+            }
+        }
+
+        document.getElementById("unit-toggle").addEventListener("click", () => {
+            unit = unit === "C" ? "F" : "C";
+            localStorage.setItem("homeclimate-unit", unit);
+            if (lastView) renderView(lastView);
+            for (const hours of [8, 24]) {
+                if (lastAverages[hours]) renderChart(`chart-${hours}h`, lastAverages[hours]);
+            }
+        });
+
+        loadView().catch(console.error);
+        loadCharts().catch(console.error);
+        setInterval(() => loadView().catch(console.error), 60 * 1000);
+        setInterval(() => loadCharts().catch(console.error), 5 * 60 * 1000);
+    </script>
+</body>
+
+</html>
