@@ -5,11 +5,11 @@ Status: LOCKED (Jacob, Dec 4, 2026 — D1 revised per his call, D2–D6 + module
 ## The issue (from GitHub, 2026-11-17, Phase 11)
 
 Two related pieces, both using the beacon (which already carries the
-channel and the gateway MAC):
+channel and the gateway Media Access Control (MAC)):
 
 1. Channel learning — nodes learn the ESP-NOW channel from the gateway
    instead of a compile-time define. Nodes on the wrong channel silently
-   stop reporting (seen when the AP moved to channel 6).
+   stop reporting (seen when the Access Point (AP) moved to channel 6).
 2. Gateway re-learn — if a node's gateway goes silent, it re-learns the
    gateway MAC from the beacon, so replacing a broken gateway doesn't
    need a button-press re-pair on every node.
@@ -22,19 +22,19 @@ channel and the gateway MAC):
 - Node `transport.cpp::sendPayload` / `sendStatus` set
   `esp_wifi_set_channel(ESPNOW_CHANNEL, ...)` and
   `peer.channel = ESPNOW_CHANNEL`.
-- Node NVS ("climate" namespace): wifi_ssid, wifi_pass, gw_mac,
+- Node Non-Volatile Storage (NVS) ("climate" namespace): wifi_ssid, wifi_pass, gw_mac,
   node_id, node_name. No channel stored.
 - Gateway `espnow.cpp::beaconLoop` broadcasts every 5 s:
   `{"type":"beacon","gw_mac":"<mac>","channel":<WiFi.channel()>}`
-  on its own channel (the AP's channel, since the gateway is a STA).
+  on its own channel (the AP's channel, since the gateway is a station (STA)).
 - Node `pairing.cpp::runPairingMode` listens for the beacon on
   ESPNOW_CHANNEL (compile-time) and takes the gateway MAC from
   `info->src_addr` — it ignores the beacon's `channel` field. It runs
   on a TAP press or when gw_mac is empty. Timeout 60 s.
 - Node `transport.cpp::onDownlink` explicitly ignores beacons (so they
-  don't cut the OTA listen window short).
+  don't cut the Over-The-Air (OTA) listen window short).
 - Node cycle: deep sleep 5 min; each wake runs setup() → loadConfig()
-  → sense → sendPayload (3 attempts, 500 ms MAC-ACK wait each) → sleep.
+  → sense → sendPayload (3 attempts, 500 ms MAC acknowledgment (MAC-ACK) wait each) → sleep.
   A failed cycle = all 3 attempts got no MAC-ACK.
 - Failure counters that survive deep sleep already exist as precedent:
   `bootCount` and `stuckCount` are `RTC_DATA_ATTR`.
@@ -134,7 +134,7 @@ channel move and covers the both-changed case from D5.
 ## Module plan
 
 - Module 1 — Channel learning (D1, D2, D3): NVS `esp_channel`
-  (0 = unknown), learn-on-first-boot, RTC failure counter, send-scan
+  (0 = unknown), learn-on-first-boot, Real-Time Clock (RTC) failure counter, send-scan
   - beacon refine (D3 revised Dec 4: the scan alone learns an adjacent
     channel because Wi-Fi channels overlap — the beacon's channel field
     is the truth). The send path stops using ESPNOW_CHANNEL; pairing
@@ -162,7 +162,7 @@ channel move and covers the both-changed case from D5.
   channel confirmed (it came from a beacon, so no 5 s wait on the next
   send). `pairing.cpp` is the only file that used the define; the
   gateway never did.
-- Module 4 — Docs + PR: README "Beacon learning (#56)" section,
+- Module 4 — Docs + Pull Request (PR): README "Beacon learning (#56)" section,
   branch review, PR text.
 
 ## Verification

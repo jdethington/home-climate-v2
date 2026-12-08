@@ -3,10 +3,10 @@
 # home-climate-v2
 
 Home climate monitoring, rebuilt from scratch: an ESP32 sensor network reporting
-over ESP-NOW to a gateway, with a Raspberry Pi as the brain — MQTT broker,
+over ESP-NOW to a gateway, with a Raspberry Pi as the brain — Message Queuing Telemetry Transport (MQTT) broker,
 recommendation engine, SQLite history, dashboard, remote access, and phone alerts.
 
-v1 (Wi-Fi HTTP polling, LAN-only dashboard) lives at
+v1 (Wi-Fi HTTP polling, Local Area Network (LAN)-only dashboard) lives at
 [jdethington/home-climate-esp32](https://github.com/jdethington/home-climate-esp32)
 and is untouched by this repo.
 
@@ -28,12 +28,12 @@ decision logic live on the Pi in Python, so tuning is a config edit, not a refla
 ## Gateway LEDs + sensor
 
 The gateway runs on the v1 hub's breadboard with the same wiring, and has
-its own indication lights plus a DHT11 sensor (GPIO 4).
+its own indication lights plus a DHT11 sensor (General-Purpose Input/Output (GPIO) 4).
 
 LEDs (all on the gateway board):
 
-- WiFi (GPIO 16) — on when connected to the AP.
-- RGB (GPIO 13/14/18, common-cathode, PWM) — green (0,180,0) when the
+- WiFi (GPIO 16) — on when connected to the Access Point (AP).
+- RGB (GPIO 13/14/18, common-cathode, Pulse-Width Modulation (PWM)) — green (0,180,0) when the
   Pi's verdict is OPEN, red (200,0,0) when CLOSED. Driven from the
   `homeclimate/recommendation` MQTT topic.
 - Indoor (GPIO 19) and outdoor (GPIO 25) — per-node freshness tracking.
@@ -45,7 +45,7 @@ LEDs (all on the gateway board):
   - A node stale → LED dims to 1/4 brightness, and once per minute it
     blinks the missing node's Pi-assigned display number at full
     brightness (two blinks = display number 2; see Node identity (#63)).
-  - A node reporting with a broken sensor (NaN readings) → fast
+  - A node reporting with a broken sensor (Not a Number (NaN) readings) → fast
     double-blink (two 150 ms flashes, 1 s pause, repeating) at full
     brightness. Sensor-dead takes priority over the stale blink.
   - The gateway's own sensor (`indoor0`) never blinks a number — if it
@@ -53,9 +53,9 @@ LEDs (all on the gateway board):
   - Un-named (provisional `node-XXXX`) nodes aren't tracked until named.
 - RX (GPIO 2, onboard) — blinks 150 ms on each ESP-NOW packet received.
 
-The gateway tracks devices by MAC (see Node identity (#63)), so a
+The gateway tracks devices by Media Access Control (MAC) (see Node identity (#63)), so a
 renamed or replaced node keeps its identity — no phantom stale entry.
-The known-device list is stored in the gateway's NVS (namespace
+The known-device list is stored in the gateway's Non-Volatile Storage (NVS) (namespace
 `climate`), so it survives a reboot — loaded devices get a 6-min grace
 window to report. Stale devices are never removed automatically: the
 dashboard's Remove button retires the device (its readings stay logged,
@@ -209,7 +209,7 @@ data, all in `pi/recommendation.py` and `pi/main.py`:
 
 **Ingestion filter.** `ReadingFilter` drops a reading before it is
 stored: the first reading after a (re)boot (the node's `boot_count`
-lives in RTC memory, which clears on power-on, so a drop means a
+lives in Real-Time Clock (RTC) memory, which clears on power-on, so a drop means a
 reboot — but it increments on every wake, so it is a wake counter,
 not a power-on counter), a temp outside -40..85°C or a humidity
 outside 0..100%, and a jump of more than `max_jump_c` (default 10°C)
@@ -234,7 +234,7 @@ on its card. It never excludes the readings from the average. Three
 checks: an indoor majority vote (with 3+ indoor nodes, one reading
 more than `suspect_indoor_c` from the average of the others); an
 outdoor pair check (the two outdoor nodes disagreeing by more than
-`suspect_outdoor_c`, with the NWS hourly forecast as arbitrator — if
+`suspect_outdoor_c`, with the National Weather Service (NWS) hourly forecast as arbitrator — if
 it clearly sides with one, only the other is flagged, else both);
 and a stuck check (a temp that hasn't moved more than
 `suspect_stuck_c` over `suspect_stuck_hours`). The indoor threshold
@@ -327,7 +327,7 @@ cannot be set manually).
 
 **Channel learning (firmware 1.1.9–1.1.11).** The node stores its
 channel in NVS (`esp_channel`, 0 = unknown). On first boot it scans
-channels 1–13, sending once per channel, and the first MAC-ACK wins.
+channels 1–13, sending once per channel, and the first MAC acknowledgment (MAC-ACK) wins.
 Wi-Fi channels overlap, so a MAC-ACK only proves a _working_ channel,
 not the _true_ one — a gateway on channel 6 also ACKs on channel 5.
 The beacon's `channel` field is the ground truth, so the node refines
@@ -451,7 +451,7 @@ nodeId, location, sensorModel, fw_version, tempC, humidity, battV, bootCount.
 ## Product direction
 
 Built for home use, architected for product: NVS-based config, captive-portal
-provisioning, button-press pairing, and version-checked OTA are first-class
+provisioning, button-press pairing, and version-checked Over-The-Air (OTA) are first-class
 requirements. See issues labeled `product`.
 
 ## Layout (planned)

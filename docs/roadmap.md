@@ -10,7 +10,7 @@ the tracker; the phases below are the planned build order.
 - Phase 3 — Pi brain (#10–#14)
 - Phase 4 — Remote + alerts (#16, #17; #15 deferred)
 - Phase 5 — Hardening (#18–#24; #25 deferred)
-- Gateway LEDs + sensor (PR #50)
+- Gateway LEDs + sensor (Pull Request (PR) #50)
 - LED node tracking (PR #51)
 
 Phase 6 (stretch sensors, #26–#30) was deferred behind the foundation
@@ -26,7 +26,7 @@ Small, Pi-side, no dependencies. Data safety and failure visibility first.
 
 ## Phase 8 — Data model
 
-- #63 Node identity redesign — stable device IDs (MAC suffix), locations,
+- #63 Node identity redesign — stable device IDs (Media Access Control (MAC) suffix), locations,
   zones; history survives replacement. The largest item on the list and
   the foundation for Phases 9–10 and #30.
 
@@ -47,7 +47,7 @@ Small, Pi-side, no dependencies. Data safety and failure visibility first.
 ## Phase 11 — Gateway management
 
 - #56 Nodes learn from the gateway beacon — channel + gateway MAC.
-- #57 Remote gateway updates — Pi-triggered gateway OTA.
+- #57 Remote gateway updates — Pi-triggered gateway Over-The-Air (OTA).
 - #55 Gateway LED polish — marker cleanup + RGB semantics.
 
 ## Phase 12 — Permanent hardware
@@ -66,7 +66,7 @@ Small, Pi-side, no dependencies. Data safety and failure visibility first.
   nodes + the zones from #63.
 - #15 Permanent URL + fridge QR. Blocked only on the domain cost decision.
 - Wind node (no issue yet) — wireless roof/eave wind sensor. After #25.
-- #26 Pre-flashed Pi SD image + product items (per-device AP password,
+- #26 Pre-flashed Pi SD image + product items (per-device Access Point (AP) password,
   cloud backend). Deferred.
 
 ## Decision points

@@ -1,14 +1,14 @@
 # Dashboard auth (#58) — design
 
 **Status: LOCKED Dec 8, 2026 (Jacob).** Modules delivered as snippets at
-Jacob's "ready"; he types the code. Docs + PR after live tests pass.
+Jacob's "ready"; he types the code. Docs + Pull Request (PR) after live tests pass.
 
 ## Problem
 
 The Flask dashboard (`pi/dashboard.py`, `0.0.0.0:5000`) has no
-authentication. It is reachable on the LAN and through the Cloudflare
+authentication. It is reachable on the Local Area Network (LAN) and through the Cloudflare
 quick tunnel, so anyone with the tunnel URL can view home data and hit
-the state-changing endpoints (OTA update, remove device, name device,
+the state-changing endpoints (Over-The-Air (OTA) update, remove device, name device,
 acknowledge). There is no `test_dashboard.py` yet.
 
 Routes today: `GET /`, `/api/status`, `/api/history`;
@@ -20,7 +20,7 @@ here directly — they cannot log in).
 
 - **View page (`/`) + public API** — accessible anywhere (LAN and
   tunnel), no password. Shows recommendations (verdict + reasons),
-  C/F toggle, node cards (temp + RH), an 8-hour graph, and a 24-hour
+  C/F toggle, node cards (temp + Relative Humidity (RH)), an 8-hour graph, and a 24-hour
   graph of average indoor vs outdoor temp/RH. An **Admin button is
   rendered only for LAN requests**; from outside there is no admin or
   login button and nothing hinting admin exists.
@@ -44,10 +44,11 @@ is allowed only when the source IP is in the configured LAN subnet
 fake a LAN source IP, and cannot strip headers Cloudflare adds; the
 header check also covers cloudflared ever moving off the Pi onto
 another LAN machine. Do not add Flask `ProxyFix` — `request.remote_addr`
-must stay the real TCP peer for this check to mean anything.
+must stay the real Transmission Control Protocol (TCP) peer for this check to mean anything.
 
-Because the login page itself is LAN-only, internet brute-force and
-CSRF against admin are cut off entirely.
+Because the login page itself is LAN-only, internet brute-force
+against admin is cut off entirely; Cross-Site Request Forgery (CSRF)
+is blocked by the SameSite=Lax session cookie.
 
 ## Decisions
 
@@ -150,7 +151,7 @@ the view page still works.
 
 ## Known limits / out of scope
 
-- **#69 MQTT broker auth** is the Phase 10 companion (Mosquitto is
+- **#69 Message Queuing Telemetry Transport (MQTT) broker auth** is the Phase 10 companion (Mosquitto is
   currently anonymous). Separate surface — gateway firmware would
   need MQTT credentials — so #58 is dashboard-only; #69 follows.
 - Single shared password: no per-user accounts, no view/admin roles

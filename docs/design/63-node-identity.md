@@ -28,13 +28,13 @@ The same problem applies to the gateway. If the gateway breaks, you need to know
 
 The redesign separates three things that are currently one string:
 
-- **Device** — a piece of hardware, identified by its full MAC address. The last 4 characters of the MAC are the short display form, for example on the dashboard or in a log line. A device can be moved, renamed, or retired without changing what it is.
+- **Device** — a piece of hardware, identified by its full Media Access Control (MAC) address. The last 4 characters of the MAC are the short display form, for example on the dashboard or in a log line. A device can be moved, renamed, or retired without changing what it is.
 - **Location** — a place you care about, such as desk, back porch, kitchen, or a bedroom. A location has a type (indoor, outdoor, and more later), a specific spot, and optionally a zone role for recommendations. Locations keep existing when the hardware at them changes.
 - **Reading** — stamped at ingestion on the Pi with both the device that sent it and the location that device was assigned to at that moment. History therefore follows the location, and you can still tell which hardware produced a given reading.
 
 The assignment — which device is at which location — lives on the Pi, not on the node. Moving a node is a Pi-side assignment change, not a reflash. Replacing a node is: retire the old device, assign the new device to the same location, and the location's history continues.
 
-For the gateway, the answer to your November 17 question is reassuring: the gateway holds no history. All history is in the Pi's database. Replacing a gateway loses only its tracked-node list in NVS, which rebuilds as nodes report — but each node would need a button-press re-pair to the new gateway MAC. That re-pair step belongs in the runbook, not in the database design.
+For the gateway, the answer to your November 17 question is reassuring: the gateway holds no history. All history is in the Pi's database. Replacing a gateway loses only its tracked-node list in Non-Volatile Storage (NVS), which rebuilds as nodes report — but each node would need a button-press re-pair to the new gateway MAC. That re-pair step belongs in the runbook, not in the database design.
 
 ## Decisions to lock
 
@@ -93,7 +93,7 @@ Test nodes `indoor9` and `node-B204` do not get locations. They were already rem
 
 ### D6. Gateway payload: the Pi needs the sender's MAC
 
-**Recommended:** The gateway includes the sending node's MAC in the MQTT JSON it publishes to the Pi, so the Pi can key the reading by hardware.
+**Recommended:** The gateway includes the sending node's MAC in the Message Queuing Telemetry Transport (MQTT) JSON it publishes to the Pi, so the Pi can key the reading by hardware.
 
 Without this, the Pi only has the old `node_id` string and the whole redesign has nothing solid to key on. Decide the field name now and whether the gateway also keeps sending the old `node_id` during the transition in D4. Keeping both for one release makes the Pi-side change testable before the old path is removed. Field name: use `mac`, the same key the pairing announcement already sends (`"mac":"04:B2:47:82:E4:EC"`), so the Pi parses it one way in both paths.
 
@@ -128,7 +128,7 @@ MAC suffixes have no number to blink, so the current once-a-minute number-blink 
 - **Pi-assigned display numbers** — closest to today, stable while a device is tracked, and the number means nothing outside the LED. Recommended.
 - **Blink a count** — for example, blink how many nodes in a zone are stale. Simpler, but it tells you less: you learn something is stale, not which node.
 
-Whichever you pick, preserve the priorities already verified live: sensor-dead (NaN) fast double-blink takes priority over stale, stale is dimmed, and the gateway's own sensor (`indoor0` today) never blinks a number. This decision is designed this morning; the gateway change itself is #55 territory if it grows, so keep #63's LED work to the minimum that keeps tracking correct.
+Whichever you pick, preserve the priorities already verified live: sensor-dead (Not a Number (NaN)) fast double-blink takes priority over stale, stale is dimmed, and the gateway's own sensor (`indoor0` today) never blinks a number. This decision is designed this morning; the gateway change itself is #55 territory if it grows, so keep #63's LED work to the minimum that keeps tracking correct.
 
 ## Proposed schema
 
@@ -156,7 +156,7 @@ In the same module-by-module pattern as #52 and #64 — one module at a time, te
 4. **Recommender and suspect grouping** — zone and indoor/outdoor grouping read location type and zone role instead of the name prefix; suspect comparisons group by location type.
 5. **Dashboard** — cards per location, with the device at that location shown on the card; unassigned devices shown separately; Remove works in the new terms (D9). A full visual overhaul is still #60 — this module only keeps the dashboard correct on the new model.
 6. **LED tracking** — gateway tracking keyed by the new identity, with the D10 display-number scheme; verify stale, sensor-dead, and forget behaviour live.
-7. **Docs and PR** — README section explaining devices, locations, assignment, and gateway replacement; branch review; PR closing #63.
+7. **Docs and Pull Request (PR)** — README section explaining devices, locations, assignment, and gateway replacement; branch review; PR closing #63.
 
 ## What waits for home
 

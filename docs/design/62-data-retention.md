@@ -25,7 +25,7 @@ location (builds after #63). /api/history picks the table by range.
 - Temp avg/min/max use non-NULL temp_c only. humidity_avg uses
   non-NULL humidity only. sample_count = COUNT(temp_c).
 - NULL temp and NULL humidity always coincide (the node sends both as
-  NaN together — see get_nan_streak), so COUNT(temp_c) is the honest
+  Not a Number (NaN) together — see get_nan_streak), so COUNT(temp_c) is the honest
   count of readings that contributed.
 - An hour/day with zero valid readings produces NO row (not a row of
   NULLs). A gap stays a gap; the backfill can fill it later if data
@@ -77,4 +77,4 @@ location (builds after #63). /api/history picks the table by range.
 3. Job script + systemd timers (pi/aggregate.py, two timers).
 4. /api/history picks the table by range (dashboard.py + a
    get_history(location_id, hours) database method, testable).
-5. README + PR.
+5. README + Pull Request (PR).

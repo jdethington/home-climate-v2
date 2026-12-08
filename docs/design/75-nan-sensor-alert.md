@@ -2,7 +2,7 @@
 
 ## The gap it closes
 
-Outdoor2's DHT sensor got stuck on 2026-11-30 at ~3:48 PM and sent NaN for about 6 hours. The node kept reporting every 5 minutes, so the #54 health checker never tripped — it watches for _silence_, and a NaN sensor is not silent. The dashboard showed a blank temp/RH, but nothing told you. The GPIO power-switch (issue #75, firmware 1.1.8) will recover a stuck sensor on its own; this alert is the other half — it tells you within 30 minutes that a sensor is stuck, instead of hours later when you happen to look at the dashboard.
+Outdoor2's DHT sensor got stuck on 2026-11-30 at ~3:48 PM and sent Not a Number (NaN) for about 6 hours. The node kept reporting every 5 minutes, so the #54 health checker never tripped — it watches for _silence_, and a NaN sensor is not silent. The dashboard showed a blank temp/Relative Humidity (RH), but nothing told you. The General-Purpose Input/Output (GPIO) power-switch (issue #75, firmware 1.1.8) will recover a stuck sensor on its own; this alert is the other half — it tells you within 30 minutes that a sensor is stuck, instead of hours later when you happen to look at the dashboard.
 
 ## How it fits what exists
 
@@ -49,7 +49,7 @@ In the same module-by-module pattern as #52 and #64 — one module at a time, te
 1. **Detection + tests** — `database.py`: the per-node NULL-streak query. `healthcheck.py`: `check_nan_sensors(db, streak)` returning the stuck nodes, hidden nodes excluded. Tests: a node with 6 NULLs is flagged; 5 NULLs is not; a node with a good reading mixed in is not; a hidden node with NULLs is not. Pytest only — no live change yet.
 2. **Alerting + state** — `nan_state.json` (gitignored) with per-node episode state; `format_nan_alert()` for stuck / re-alert / recovered; `decide_nan_alert()` mirroring `decide_alert()` but with `respect_quiet_hours=True`; wire it into the checker's `run_check` so the timer run sends it. Config: `health.nan_streak_readings: 6` and `health.nan_realert_hours: 1` in `config.yaml` (and add both to the #64 validator's OPTIONAL schema so a typo is caught at startup). Tests for the state transitions.
 3. **Dashboard flag** — `/api/status` gains the stuck-node list; `index.html` renders "Sensor stuck — no reading for X min" on the card. Verify live by watching a stuck node (or a forced NaN publish) show the flag, then clear on recovery.
-4. **Docs + PR** — README section (where the health-monitoring section is); branch review; PR. This is a new issue or a follow-up to #54 — decide when starting whether it gets its own issue number or rides as part of the sensor-health follow-up.
+4. **Docs + Pull Request (PR)** — README section (where the health-monitoring section is); branch review; PR. This is a new issue or a follow-up to #54 — decide when starting whether it gets its own issue number or rides as part of the sensor-health follow-up.
 
 ## What this does not do
 
