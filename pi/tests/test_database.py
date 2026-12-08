@@ -605,3 +605,49 @@ def test_get_history_raw_capped_at_72h(tmp_path):
     assert rows[0]["temp_c"] == 20.0
     assert "temp_min" in rows[0]
     db.close()
+
+
+
+def _bucket_start(dt):
+    return dt.replace(minute=(dt.minute // 15) * 15, second=0, microsecond=0)
+
+
+def test_average_series_buckets_by_type(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    base = _bucket_start(datetime.now(timezone.utc))
+    t1 = (base + timedelta(minutes=1)).isoformat(timespec="seconds")
+    t2 = (base + timedelta(minutes=2)).isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", t1, 20.0, 2, humidity=40.0)   # desk
+    _add_reading(db, "indoor2", t2, 22.0, 3, humidity=50.0)   # pantry
+    _add_reading(db, "outdoor1", t1, 30.0, 4, humidity=20.0)  # back porch
+    _add_reading(db, "outdoor2", t2, 32.0, 5, humidity=30.0)  # backyard
+    series = db.get_average_series(8)
+    assert len(series) == 1
+    row = series[0]
+    assert row["indoor_temp_c"] == pytest.approx(21.0)
+    assert row["outdoor_temp_c"] == pytest.approx(31.0)
+    assert row["indoor_humidity"] == pytest.approx(45.0)
+    assert row["outdoor_humidity"] == pytest.approx(25.0)
+    db.close()
+
+
+def test_average_series_excludes_null_and_old(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    base = _bucket_start(datetime.now(timezone.utc))
+    t1 = (base + timedelta(minutes=1)).isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", t1, 20.0, 2, humidity=40.0)
+    _add_reading(db, "indoor2", t1, None, 3, humidity=None)  # stuck sensor
+    old = (base - timedelta(hours=30)).isoformat(timespec="seconds")
+    _add_reading(db, "indoor1", old, 5.0, 2, humidity=90.0)
+    series = db.get_average_series(24)
+    assert len(series) == 1
+    assert series[0]["indoor_temp_c"] == pytest.approx(20.0)
+    assert series[0]["outdoor_temp_c"] is None
+    db.close()
+
+
+def test_average_series_empty(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    assert db.get_average_series(24) == []
+    db.close()
+

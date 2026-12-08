@@ -168,10 +168,11 @@ def lan_only(view):
 
 @app.route("/")
 def index():
-    # Interim (Module 1): the public view page arrives in Module 2.
-    # Until then / sends you to admin (login first if needed); from
-    # the tunnel that lands on a 404, since admin is LAN-only.
-    return redirect(url_for("admin"))
+    # Public view page (issue #58, Module 2): the only page
+    # reachable from outside the LAN. The Admin button renders
+    # only for LAN requests; from the tunnel there is no sign
+    # admin exists.
+    return render_template("view.html", is_lan=is_lan_request())
 
 
 @app.route("/admin")
@@ -206,6 +207,52 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("login"))
+
+
+@app.route("/api/view")
+def api_view():
+    """Trimmed public status for the view page (issue #58).
+
+    Only what the view page displays: verdict, reasons, and each
+    location's latest temperature and Relative Humidity (RH). No
+    Media Access Control (MAC) addresses, firmware versions,
+    device management, or health state -- those stay behind admin
+    in /api/status.
+    """
+    db = Database(DB_PATH)
+    try:
+        verdict, reasons = db.get_latest_recommendation()
+        sensors = [
+            {
+                "display_name": s["display_name"],
+                "type": s["type"],
+                "temp_c": s["temp_c"],
+                "humidity": s["humidity"],
+                "ts": s["ts"],
+            }
+            for s in db.get_location_sensors()
+        ]
+        return jsonify({"recommendation": verdict, "reasons": reasons,
+                        "sensors": sensors})
+    finally:
+        db.close()
+
+
+@app.route("/api/averages")
+def api_averages():
+    """Average indoor vs outdoor series for the view graphs."""
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "hours must be an integer"}), 400
+    hours = max(1, min(hours, 48))
+    db = Database(DB_PATH)
+    try:
+        return jsonify(db.get_average_series(hours))
+    finally:
+        db.close()
+
 
 
 @app.route("/api/status")

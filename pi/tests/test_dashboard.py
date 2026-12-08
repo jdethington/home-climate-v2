@@ -56,11 +56,66 @@ def login(client, password=PASSWORD):
                        environ_base=LAN)
 
 
-def test_root_redirects_to_admin(client):
+def test_view_page_lan_shows_admin_button(client):
     resp = client.get("/", environ_base=LAN)
-    assert resp.status_code == 302
-    assert resp.headers["Location"].endswith("/admin")
+    assert resp.status_code == 200
+    assert b'href="/admin"' in resp.data
 
+
+def test_view_page_tunnel_hides_admin_button(client):
+    resp = client.get("/", environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert resp.status_code == 200
+    assert b"/admin" not in resp.data
+
+
+def load_dashboard_with_db(monkeypatch, tmp_path):
+    """Dashboard backed by a seeded temp database (view API tests)."""
+    dashboard = load_dashboard(monkeypatch)
+    from database import Database
+
+    db_path = str(tmp_path / "view.db")
+    db = Database(db_path)
+    db.set_latest_recommendation("OPEN", ["outdoor cooler"])
+    db.insert_reading("indoor1", 21.0, 45.0, None, "1.1.13", location_id=2)
+    db.insert_reading("outdoor1", 15.0, 30.0, None, "1.1.13", location_id=4)
+    db.close()
+    monkeypatch.setattr(dashboard, "DB_PATH", db_path)
+    return dashboard
+
+
+def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/api/view", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert set(data) == {"recommendation", "reasons", "sensors"}
+    assert data["recommendation"] == "OPEN"
+    assert len(data["sensors"]) == 2
+    for sensor in data["sensors"]:
+        assert set(sensor) == {"display_name", "type", "temp_c",
+                               "humidity", "ts"}
+    assert b"device_mac" not in resp.data
+    assert b"fw_version" not in resp.data
+
+
+def test_api_averages_tunnel(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/api/averages?hours=8", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 200
+    series = resp.get_json()
+    assert len(series) >= 1
+    assert series[-1]["indoor_temp_c"] == 21.0
+    assert series[-1]["outdoor_temp_c"] == 15.0
+
+
+def test_api_averages_bad_hours(client):
+    resp = client.get("/api/averages?hours=abc", environ_base=LAN)
+    assert resp.status_code == 400
+    
 
 def test_admin_from_tunnel_is_404(client):
     resp = client.get("/admin", environ_base=TUNNEL,
