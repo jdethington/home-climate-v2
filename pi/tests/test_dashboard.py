@@ -229,3 +229,48 @@ def test_admin_disabled_without_password_hash(monkeypatch):
     # No session was granted.
     resp = client.get("/admin", environ_base=LAN)
     assert resp.status_code == 302
+
+
+def test_login_lockout_after_max_failures(client):
+    for _ in range(5):
+        resp = login(client, password="wrong")
+        assert resp.status_code == 200
+        assert b"Wrong password" in resp.data
+    # Locked: even the correct password is refused.
+    resp = login(client)
+    assert resp.status_code == 429
+    assert b"Too many failed attempts" in resp.data
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 302
+
+
+def test_login_lockout_expires(monkeypatch):
+    dashboard = load_dashboard(monkeypatch)
+    client = dashboard.app.test_client()
+    for _ in range(5):
+        login(client, password="wrong")
+    assert login(client).status_code == 429
+    # Simulate the lockout period passing.
+    dashboard._login_locked_until[LAN["REMOTE_ADDR"]] = 0
+    resp = login(client)
+    assert resp.status_code == 302
+
+
+def test_successful_login_clears_failures(client):
+    for _ in range(4):
+        login(client, password="wrong")
+    assert login(client).status_code == 302
+    client.get("/logout", environ_base=LAN)
+    # Counter was cleared by the success: 4 more failures do not
+    # lock, and the correct password still works.
+    for _ in range(4):
+        login(client, password="wrong")
+    assert login(client).status_code == 302
+
+
+def test_security_headers(client):
+    resp = client.get("/", environ_base=LAN)
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["X-Frame-Options"] == "DENY"
+    assert resp.headers["Referrer-Policy"] == "no-referrer"
+

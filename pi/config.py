@@ -43,6 +43,8 @@ OPTIONAL = {
     "dashboard.port": int,
     "dashboard.lan_subnet": str,
     "dashboard.session_days": int,
+    "dashboard.login_max_attempts": int,
+    "dashboard.login_lockout_minutes": int,
     "firmware.dir": str,
     "firmware.base_url": str,
     "ntfy.enabled": bool,

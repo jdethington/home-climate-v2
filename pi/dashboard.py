@@ -19,6 +19,7 @@ import ipaddress
 import os
 import secrets
 import sqlite3
+import time
 import json
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -105,6 +106,37 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 LAN_NETWORK = ipaddress.ip_network(
     _dashboard_cfg.get("lan_subnet", "192.168.0.0/24"))
 
+# Login rate limiting (issue #58, Module 3): login is LAN-only,
+# but a compromised device on the LAN could still guess the
+# password. After LOGIN_MAX_ATTEMPTS failures from one address,
+# login locks for that address for the lockout period. State is
+# in memory only: a dashboard restart clears it, which is fine
+# for this threat. Failures and lockouts print to the journal.
+LOGIN_MAX_ATTEMPTS = _dashboard_cfg.get("login_max_attempts", 5)
+LOGIN_LOCKOUT_SECONDS = _dashboard_cfg.get("login_lockout_minutes", 10) * 60
+_failed_logins = {}       # remote_addr -> [monotonic failure times]
+_login_locked_until = {}  # remote_addr -> monotonic unlock time
+
+
+def _login_lockout_remaining(addr):
+    """Seconds left on this address's login lockout, or 0."""
+    return max(0, _login_locked_until.get(addr, 0) - time.monotonic())
+
+
+def _record_failed_login(addr):
+    now = time.monotonic()
+    failures = [t for t in _failed_logins.get(addr, [])
+                if now - t < LOGIN_LOCKOUT_SECONDS]
+    failures.append(now)
+    _failed_logins[addr] = failures
+    print(f"Failed admin login from {addr} "
+          f"({len(failures)}/{LOGIN_MAX_ATTEMPTS})", flush=True)
+    if len(failures) >= LOGIN_MAX_ATTEMPTS:
+        _login_locked_until[addr] = now + LOGIN_LOCKOUT_SECONDS
+        _failed_logins[addr] = []
+        print(f"Admin login locked for {addr} for "
+              f"{LOGIN_LOCKOUT_SECONDS // 60} minutes", flush=True)
+
 
 def is_lan_request():
     """True if this request came from the LAN, not the tunnel.
@@ -166,6 +198,19 @@ def lan_only(view):
     return wrapped
 
 
+@app.after_request
+def _security_headers(response):
+    # nosniff: browsers must not guess content types.
+    # DENY framing: admin cannot be clickjacked inside a frame.
+    # no-referrer: the tunnel hostname must not leak to the
+    # Chart.js Content Delivery Network (CDN), or anywhere, in a
+    # Referer header.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @app.route("/")
 def index():
     # Public view page (issue #58, Module 2): the only page
@@ -187,20 +232,27 @@ def login():
     if _admin_session_ok():
         return redirect(url_for("admin"))
     error = None
+    status = 200
     if request.method == "POST":
-        if not DASHBOARD_PASSWORD_HASH:
+        remaining = _login_lockout_remaining(request.remote_addr)
+        if remaining:
+            error = (f"Too many failed attempts. Try again in "
+                    f"{int(remaining // 60) + 1} minute(s).")
+            status = 429
+        elif not DASHBOARD_PASSWORD_HASH:
             error = "Admin login is disabled (password not configured)."
         elif check_password_hash(DASHBOARD_PASSWORD_HASH,
-                                 request.form.get("password", "")):
+                                request.form.get("password", "")):
+            _failed_logins.pop(request.remote_addr, None)
             session.clear()
             session["admin"] = True
             session.permanent = True
             return redirect(url_for("admin"))
         else:
+            _record_failed_login(request.remote_addr)
             error = "Wrong password."
     return render_template("login.html", error=error,
-                           disabled=not DASHBOARD_PASSWORD_HASH)
-
+                        disabled=not DASHBOARD_PASSWORD_HASH), status
 
 @app.route("/logout")
 @lan_only
