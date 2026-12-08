@@ -12,6 +12,7 @@
 // Wi-Fi reconnect state (issue #80, Module 1 — D1, D2, D4)
 static GatewayConfig gwCfg;               // Wi-Fi creds from NVS, for reconnects in loop()
 static unsigned long lastWifiAttempt = 0; // last millis() we called WiFi.begin()
+static unsigned long wifiDownSince = 0;   // millis() Wi-Fi was first seen down, 0 = Wi-Fi up (D3)
 
 void setup()
 {
@@ -55,18 +56,63 @@ void setup()
 
 void loop()
 {
-    // Wi-Fi reconnect check (D2): every 10 s, if Wi-Fi is down, retry with
-    // the stored credentials (D4). ESP-NOW, LEDs, and the gateway sensor
-    // keep running regardless — they do not need the AP.
+    // Wi-Fi reconnect check (D2) + reboot backstop (D3): if Wi-Fi is down,
+    // retry every 10 s with the stored credentials (D4). ESP-NOW, LEDs, and
+    // the gateway sensor keep running regardless — they do not need the AP.
+    // If Wi-Fi stays down for 10 min straight, reboot for a clean slate.
     if (WiFi.status() != WL_CONNECTED)
     {
         unsigned long now = millis();
+        if (wifiDownSince == 0)
+        {
+            wifiDownSince = now; // Wi-Fi just went down — start the clock
+        }
         if (now - lastWifiAttempt >= 10000)
         {
             lastWifiAttempt = now;
             Serial.println("Wi-Fi down — reconnecting...");
             WiFi.begin(gwCfg.wifi_ssid.c_str(), gwCfg.wifi_pass.c_str());
         }
+        // Reboot backstop (D3): if Wi-Fi stays down for 10 min, check whether
+        // the AP is visible before rebooting. If the AP is in range but the
+        // gateway still cannot connect, the Wi-Fi stack is stuck and a reboot
+        // helps. If the AP is not visible at all, the network is down and
+        // rebooting is pointless — just keep retrying (D2).
+        if (now - wifiDownSince >= 600000)
+        {
+            Serial.println("Wi-Fi down for 10 min — scanning for the AP...");
+            WiFi.disconnect(); // stop the connection attempt so the scan gets a clean radio
+            delay(100);        // let the disconnect settle before scanning
+            bool apVisible = false;
+            int n = WiFi.scanNetworks();
+            Serial.printf("Scan found %d networks\n", n);
+            for (int i = 0; i < n; i++)
+            {
+                if (WiFi.SSID(i) == gwCfg.wifi_ssid)
+                {
+                    apVisible = true;
+                    break;
+                }
+            }
+            WiFi.scanDelete();
+            if (apVisible)
+            {
+                Serial.println("AP is visible but gateway cannot connect — rebooting...");
+                Serial.flush();
+                ESP.restart();
+            }
+            else
+            {
+                Serial.println("AP not visible — network is down, will keep retrying (no reboot)");
+                wifiDownSince = millis();                                     // wait another 10 min before scanning again
+                WiFi.begin(gwCfg.wifi_ssid.c_str(), gwCfg.wifi_pass.c_str()); // resume connecting
+                lastWifiAttempt = millis();
+            }
+        }
+    }
+    else
+    {
+        wifiDownSince = 0; // Wi-Fi is up — reset the downtime clock
     }
 
     // MQTT only when Wi-Fi is up (D2) — MQTT attempts with no Wi-Fi are

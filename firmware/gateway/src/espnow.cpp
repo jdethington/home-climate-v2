@@ -259,7 +259,7 @@ bool espnowSend(const String &nodeId, const uint8_t *data, unsigned int length)
     }
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, e->mac, 6);
-    peer.channel = WiFi.channel();
+    peer.channel = 0; // 0 = follow the radio's home channel
     peer.encrypt = false;
     // add_peer fails if the peer already exists — that's fine, ignore it
     esp_now_add_peer(&peer);
@@ -304,7 +304,7 @@ void espnowSetup()
     uint8_t broadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     esp_now_peer_info_t bcast = {};
     memcpy(bcast.peer_addr, broadcastMac, 6);
-    bcast.channel = WiFi.channel();
+    bcast.channel = 0; // 0 = follow the radio's home channel (robust to boot-without-Wi-Fi and AP channel hops)
     bcast.encrypt = false;
     esp_now_add_peer(&bcast);
     Serial.println("ESP-NOW ready");
