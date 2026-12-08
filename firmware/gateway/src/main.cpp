@@ -51,7 +51,7 @@ void setup()
     espnowSetup();   // ESP-NOW init + receive callback (rides the Wi-Fi channel)
     mqttSetup();     // MQTT connect + subscribe homeclimate/cmd/#
     gwsensorSetup(); // gateway's own DHT11/22 (GPIO 4)
-    otaSetup();      // ElegantOTA update page (Wi-Fi is already up)
+    otaSetup();      // ElegantOTA update page (serves once Wi-Fi is up)
 }
 
 void loop()
