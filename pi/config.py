@@ -41,6 +41,8 @@ OPTIONAL = {
     "data_quality.suspect_stuck_hours": (int, float),
     "data_quality.suspect_stuck_c": (int, float),
     "dashboard.port": int,
+    "dashboard.lan_subnet": str,
+    "dashboard.session_days": int,
     "firmware.dir": str,
     "firmware.base_url": str,
     "ntfy.enabled": bool,

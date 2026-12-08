@@ -1,0 +1,176 @@
+"""Dashboard auth tests (issue #58, Module 1).
+
+The admin surface -- /admin, the full status API, state-changing
+endpoints, firmware download -- must be reachable only from the
+Local Area Network (LAN), and admin actions only with the password
+session. Tunnel requests (cloudflared on the Pi, Cloudflare
+headers present) get a plain 404. These tests simulate both by
+setting REMOTE_ADDR and headers per request; they assert gating
+behavior only, never database contents.
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+from werkzeug.security import generate_password_hash
+
+PI_DIR = Path(__file__).resolve().parent.parent
+PASSWORD = "test-password"
+LAN = {"REMOTE_ADDR": "192.168.0.50"}
+TUNNEL = {"REMOTE_ADDR": "127.0.0.1"}
+TUNNEL_HEADERS = {"CF-Connecting-IP": "203.0.113.9", "Cf-Ray": "test-ray"}
+
+
+def load_dashboard(monkeypatch, password=PASSWORD):
+    """Import dashboard fresh with the given password configured.
+
+    dashboard.py reads its secrets from the environment and its
+    config from config.yaml in the working directory at import
+    time, so set both up first, then import a clean copy.
+    password=None simulates the unconfigured (admin disabled) Pi.
+    """
+    monkeypatch.chdir(PI_DIR)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "test-secret-key")
+    if password is None:
+        monkeypatch.delenv("DASHBOARD_PASSWORD_HASH", raising=False)
+    else:
+        monkeypatch.setenv(
+            "DASHBOARD_PASSWORD_HASH",
+            generate_password_hash(password, method="pbkdf2:sha256:1000"),
+        )
+    sys.modules.pop("dashboard", None)
+    import dashboard
+
+    dashboard.app.config["TESTING"] = True
+    return dashboard
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    return load_dashboard(monkeypatch).app.test_client()
+
+
+def login(client, password=PASSWORD):
+    return client.post("/login", data={"password": password},
+                       environ_base=LAN)
+
+
+def test_root_redirects_to_admin(client):
+    resp = client.get("/", environ_base=LAN)
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith("/admin")
+
+
+def test_admin_from_tunnel_is_404(client):
+    resp = client.get("/admin", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_admin_lan_logged_out_redirects_to_login(client):
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith("/login")
+
+
+def test_login_page_loads_on_lan(client):
+    resp = client.get("/login", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b'name="password"' in resp.data
+
+
+def test_login_page_from_tunnel_is_404(client):
+    resp = client.get("/login", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_cloudflare_header_blocks_even_with_lan_address(client):
+    # A request claiming a LAN source but carrying Cloudflare
+    # headers came through the tunnel: still 404.
+    resp = client.get("/admin", environ_base=LAN,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_wrong_password_rejected(client):
+    resp = login(client, password="wrong")
+    assert resp.status_code == 200
+    assert b"Wrong password" in resp.data
+    # Still logged out afterwards.
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 302
+
+
+def test_correct_password_logs_in(client):
+    resp = login(client)
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith("/admin")
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 200
+
+
+def test_session_cookie_flags(client):
+    resp = login(client)
+    cookie = resp.headers.get("Set-Cookie", "")
+    assert "HttpOnly" in cookie
+    assert "SameSite=Lax" in cookie
+
+
+def test_logout_clears_session(client):
+    login(client)
+    resp = client.get("/logout", environ_base=LAN)
+    assert resp.status_code == 302
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 302
+    assert resp.headers["Location"].endswith("/login")
+
+
+def test_api_status_from_tunnel_is_404(client):
+    resp = client.get("/api/status", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_api_status_lan_logged_out_is_401(client):
+    resp = client.get("/api/status", environ_base=LAN)
+    assert resp.status_code == 401
+
+
+def test_api_post_lan_logged_out_is_401(client):
+    resp = client.post("/api/acknowledge", environ_base=LAN)
+    assert resp.status_code == 401
+
+
+def test_api_post_from_tunnel_is_404(client):
+    resp = client.post("/api/acknowledge", environ_base=TUNNEL,
+                       headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_firmware_lan_only(monkeypatch, tmp_path):
+    dashboard = load_dashboard(monkeypatch)
+    monkeypatch.setattr(dashboard, "FIRMWARE_DIR", str(tmp_path))
+    (tmp_path / "version.json").write_text("{}")
+    client = dashboard.app.test_client()
+    # Nodes download from the LAN without logging in.
+    resp = client.get("/firmware/version.json", environ_base=LAN)
+    assert resp.status_code == 200
+    resp = client.get("/firmware/version.json", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+
+
+def test_admin_disabled_without_password_hash(monkeypatch):
+    dashboard = load_dashboard(monkeypatch, password=None)
+    client = dashboard.app.test_client()
+    resp = client.get("/login", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b"disabled" in resp.data
+    resp = client.post("/login", data={"password": "anything"},
+                       environ_base=LAN)
+    assert b"disabled" in resp.data
+    # No session was granted.
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 302
