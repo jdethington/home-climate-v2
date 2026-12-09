@@ -670,3 +670,64 @@ def test_reading_exists_window(tmp_path):
     assert not db.reading_exists("indoor1", "2026-12-05T03:05:00+00:00")
     assert not db.reading_exists("outdoor1", "2026-12-05T03:00:00+00:00")
 
+
+def _seed_export_db(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    desk = db.get_location_by_slug("desk")["id"]
+    porch = db.get_location_by_slug("back_porch")["id"]
+    _add_reading(db, "indoor1", "2026-12-01T10:00:00+00:00", 20.0, desk)
+    _add_reading(db, "indoor1", "2026-12-02T10:00:00+00:00", 21.0, desk)
+    _add_reading(db, "outdoor1", "2026-12-02T10:05:00+00:00", 10.0, porch)
+    _add_reading(db, "indoor1", "2026-12-05T10:00:00+00:00", 22.0, desk)
+    db.conn.execute(
+        "INSERT INTO readings_hourly VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (desk, "2026-12-02T10:00:00", 21.0, 20.5, 21.5, 40.0, 12))
+    db.conn.execute(
+        "INSERT INTO readings_daily VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (desk, "2026-12-02", 23.0, 18.0, 20.5, 41.0, 288))
+    db.conn.commit()
+    return db
+
+
+def test_export_raw_all_locations(tmp_path):
+    db = _seed_export_db(tmp_path)
+    rows = list(db.export_rows("raw", None, "2026-12-01", "2026-12-02"))
+    assert [r[1] for r in rows] == ["indoor1", "indoor1", "outdoor1"]
+    assert rows[0][2] == "desk"
+    assert rows[2][2] == "back_porch"
+    assert rows[0][3] == 20.0
+
+
+def test_export_raw_location_filter_and_bounds(tmp_path):
+    db = _seed_export_db(tmp_path)
+    rows = list(db.export_rows("raw", "desk", "2026-12-02", "2026-12-02"))
+    assert len(rows) == 1
+    assert rows[0][0] == "2026-12-02T10:00:00+00:00"
+    # Inclusive to_date: the Dec 5 reading is in when to is Dec 5,
+    # out when to is Dec 4.
+    assert len(list(db.export_rows("raw", "desk",
+                                   "2026-12-01", "2026-12-05"))) == 3
+    assert len(list(db.export_rows("raw", "desk",
+                                   "2026-12-01", "2026-12-04"))) == 2
+
+
+def test_export_hourly_and_daily(tmp_path):
+    db = _seed_export_db(tmp_path)
+    hourly = list(db.export_rows("hourly", None,
+                                 "2026-12-01", "2026-12-31"))
+    assert hourly == [("2026-12-02T10:00:00", "desk", 21.0, 20.5,
+                       21.5, 40.0, 12)]
+    daily = list(db.export_rows("daily", "desk",
+                                "2026-12-01", "2026-12-31"))
+    assert daily == [("2026-12-02", "desk", 20.5, 23.0, 18.0,
+                      41.0, 288)]
+    assert list(db.export_rows("daily", "backyard",
+                               "2026-12-01", "2026-12-31")) == []
+
+
+def test_get_locations(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    slugs = [loc["slug"] for loc in db.get_locations()]
+    assert slugs == ["back_porch", "backdoor", "backyard", "desk",
+                     "pantry"]
+

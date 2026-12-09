@@ -26,6 +26,18 @@ LOCATIONS_SEED = [
     ("backyard", "Backyard", "outdoor", None),
 ]
 
+# CSV export columns per resolution (issue #61, D2). The dashboard
+# writes these as the header row; export_rows yields tuples in this
+# order.
+EXPORT_COLUMNS = {
+    "raw": ["ts", "node_id", "location", "temp_c", "humidity",
+            "batt_v", "fw_version"],
+    "hourly": ["hour", "location", "temp_avg", "temp_min", "temp_max",
+               "humidity_avg", "sample_count"],
+    "daily": ["date", "location", "temp_avg", "temp_high", "temp_low",
+              "humidity_avg", "sample_count"],
+}
+
 # node_id -> location slug, for backfilling old readings (D5). The
 # assumption is named in #63: each node was always where it is now.
 NODE_LOCATION = {
@@ -466,6 +478,59 @@ class Database:
             {"ts": r[0], "temp_c": r[1], "temp_high": r[2], "temp_low": r[3], "humidity": r[4]}
             for r in rows
         ]
+
+    def get_locations(self):
+        """All locations as dicts, slug order (export form, #61)."""
+        rows = self.conn.execute(
+            "SELECT id, slug, display_name, type FROM locations ORDER BY slug"
+        ).fetchall()
+        return [
+            {"id": r[0], "slug": r[1], "display_name": r[2], "type": r[3]}
+            for r in rows
+        ]
+
+    def export_rows(self, resolution, location_slug, from_date, to_date):
+        """Yield export rows (tuples, EXPORT_COLUMNS order) for a
+        resolution and inclusive date range (issue #61).
+        location_slug None means all locations. Dates are
+        'YYYY-MM-DD' strings; bounds compare against each table's
+        own timestamp format. The caller validates inputs. This is
+        a generator: rows stream from the cursor, so a year of raw
+        readings never loads into memory at once."""
+        # Exclusive upper bound: the day after to_date. String
+        # comparison works because every stored format starts with
+        # the ISO date ('2026-12-09T...' >= '2026-12-09').
+        end = (datetime.strptime(to_date, "%Y-%m-%d")
+            + timedelta(days=1)).strftime("%Y-%m-%d")
+        if resolution == "raw":
+            sql = """SELECT r.ts, r.node_id, l.slug, r.temp_c, r.humidity,
+                            r.batt_v, r.fw_version
+                    FROM readings r
+                    LEFT JOIN locations l ON l.id = r.location_id
+                    WHERE r.ts >= ? AND r.ts < ?"""
+            params = [from_date, end]
+            order = " ORDER BY r.ts, r.node_id"
+        elif resolution == "hourly":
+            sql = """SELECT h.hour, l.slug, h.temp_avg, h.temp_min,
+                            h.temp_max, h.humidity_avg, h.sample_count
+                    FROM readings_hourly h
+                    JOIN locations l ON l.id = h.location_id
+                    WHERE h.hour >= ? AND h.hour < ?"""
+            params = [from_date, end]
+            order = " ORDER BY h.hour, l.slug"
+        else:  # daily
+            sql = """SELECT d.date, l.slug, d.temp_avg, d.temp_high,
+                            d.temp_low, d.humidity_avg, d.sample_count
+                    FROM readings_daily d
+                    JOIN locations l ON l.id = d.location_id
+                    WHERE d.date >= ? AND d.date <= ?"""
+            params = [from_date, to_date]
+            order = " ORDER BY d.date, l.slug"
+        if location_slug is not None:
+            sql += " AND l.slug = ?"
+            params.append(location_slug)
+        cur = self.conn.execute(sql + order, params)
+        yield from cur
 
     def aggregate_hourly(self, hour):
         """Aggregate one hour (ISO hour string, e.g. '2026-12-04T10:00:00')
