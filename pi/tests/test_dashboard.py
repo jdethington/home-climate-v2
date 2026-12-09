@@ -274,3 +274,60 @@ def test_security_headers(client):
     assert resp.headers["X-Frame-Options"] == "DENY"
     assert resp.headers["Referrer-Policy"] == "no-referrer"
 
+# --- Data export (issue #61, Module 2) ---
+
+def test_export_csv_download(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.get("/api/export", environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/csv"
+    assert "attachment" in resp.headers["Content-Disposition"]
+    assert "homeclimate-raw-all-" in resp.headers["Content-Disposition"]
+    lines = resp.data.decode().strip().splitlines()
+    assert lines[0] == "ts,node_id,location,temp_c,humidity,batt_v,fw_version"
+    assert any(",indoor1,desk,21.0,45.0,,1.1.13" in line for line in lines)
+    assert any(",outdoor1,back_porch,15.0,30.0,,1.1.13" in line
+               for line in lines)
+
+
+def test_export_location_and_resolution(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.get("/api/export?location=desk", environ_base=LAN)
+    assert b"indoor1" in resp.data
+    assert b"outdoor1" not in resp.data
+    resp = client.get("/api/export?resolution=daily", environ_base=LAN)
+    lines = resp.data.decode().strip().splitlines()
+    assert lines == ["date,location,temp_avg,temp_high,temp_low,"
+                     "humidity_avg,sample_count"]
+
+
+def test_export_validation(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    for query in ("resolution=weekly", "from=not-a-date",
+                  "from=2026-12-05&to=2026-12-01",
+                  "location=attic",
+                  "from=2020-01-01&to=2021-06-01"):
+        resp = client.get(f"/api/export?{query}", environ_base=LAN)
+        assert resp.status_code == 400, query
+    # Hourly is uncapped.
+    resp = client.get("/api/export?resolution=hourly"
+                      "&from=2020-01-01&to=2026-12-01",
+                      environ_base=LAN)
+    assert resp.status_code == 200
+
+
+def test_export_gating(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/api/export", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    assert resp.status_code == 404
+    resp = client.get("/api/export", environ_base=LAN)
+    assert resp.status_code == 401
+

@@ -91,6 +91,27 @@
     <div class="cards" id="cards"></div>
     <div id="unassigned"></div>
     <div id="charts"></div>
+    <h2>Export data</h2>
+    <form id="export-form" method="get" action="/api/export">
+        <label>Resolution
+            <select name="resolution">
+                <option value="raw">Raw readings</option>
+                <option value="hourly">Hourly</option>
+                <option value="daily">Daily</option>
+            </select>
+        </label>
+        <label>Location
+            <select name="location">
+                <option value="all">All locations</option>
+                {% for loc in locations %}
+                <option value="{{ loc.slug }}">{{ loc.display_name }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>From <input type="date" name="from" value="{{ export_from }}"></label>
+        <label>To <input type="date" name="to" value="{{ export_to }}"></label>
+        <button type="submit">Download CSV</button>
+    </form>
     <script>
         let unit = localStorage.getItem("homeclimate-unit") || "C";
         let sensors = [];
@@ -449,6 +470,29 @@
             scheduleStatus();
             scheduleCharts();
         });
+
+        // Client-side mirror of the server validation (#61): pop up
+        // instead of landing on a JSON error page. The server still
+        // enforces both rules for direct URL hits.
+        document.getElementById("export-form")
+            .addEventListener("submit", (event) => {
+                const form = event.target;
+                const from = form.elements.from.valueAsDate;
+                const to = form.elements.to.valueAsDate;
+                if (from && to && from > to) {
+                    alert("From date must not be after To date.");
+                    event.preventDefault();
+                    return;
+                }
+                if (form.elements.resolution.value === "raw" && from && to) {
+                    const days = (to - from) / 86400000 + 1;
+                    if (days > 366) {
+                        alert("Raw export is capped at 366 days. " +
+                            "Use hourly or daily for longer ranges.");
+                        event.preventDefault();
+                    }
+                }
+            });
     </script>
 </body>
 

@@ -14,7 +14,9 @@ client here; the node downloads the firmware from the URL itself and
 answers ota_ready on homeclimate/status/<node-id> while it updates.
 """
 
+import csv
 import hashlib
+import io
 import ipaddress
 import os
 import secrets
@@ -24,9 +26,9 @@ import json
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
-from flask import Flask, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
+from flask import Flask, Response, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
 from werkzeug.security import check_password_hash
-from database import Database
+from database import Database, EXPORT_COLUMNS
 from paho.mqtt import publish as mqtt_publish
 
 
@@ -223,8 +225,16 @@ def index():
 @app.route("/admin")
 @require_admin()
 def admin():
-    return render_template("index.html")
-
+    db = Database(DB_PATH)
+    try:
+        locations = db.get_locations()
+    finally:
+        db.close()
+    today = datetime.now(timezone.utc).date()
+    return render_template(
+        "index.html", locations=locations,
+        export_from=(today - timedelta(days=30)).isoformat(),
+        export_to=today.isoformat())
 
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
@@ -306,7 +316,6 @@ def api_averages():
         db.close()
 
 
-
 @app.route("/api/status")
 @require_admin(api=True)
 def api_status():
@@ -363,7 +372,76 @@ def history():
     finally:
         db.close()
 
-        
+
+EXPORT_RAW_MAX_DAYS = 366
+
+
+@app.route("/api/export")
+@require_admin(api=True)
+def export():
+    """CSV download of readings history (issue #61).
+
+    Admin-only (LAN + session, 404 outside). Parameters:
+    resolution=raw|hourly|daily, location=<slug>|all,
+    from/to=YYYY-MM-DD inclusive. Defaults: raw, all locations,
+    last 30 days. Streamed so a year of raw readings never loads
+    into memory."""
+    resolution = request.args.get("resolution", "raw")
+    if resolution not in EXPORT_COLUMNS:
+        return jsonify({"error": "resolution must be raw, hourly, "
+                                 "or daily"}), 400
+    location = request.args.get("location", "all")
+    today = datetime.now(timezone.utc).date()
+    try:
+        to_date = (datetime.strptime(request.args["to"], "%Y-%m-%d").date()
+                   if "to" in request.args else today)
+        from_date = (datetime.strptime(request.args["from"],
+                                       "%Y-%m-%d").date()
+                     if "from" in request.args
+                     else to_date - timedelta(days=30))
+    except ValueError:
+        return jsonify({"error": "from/to must be YYYY-MM-DD "
+                                 "dates"}), 400
+    if from_date > to_date:
+        return jsonify({"error": "from must not be after to"}), 400
+    if (resolution == "raw"
+            and (to_date - from_date).days + 1 > EXPORT_RAW_MAX_DAYS):
+        return jsonify(
+            {"error": f"raw export is capped at {EXPORT_RAW_MAX_DAYS} "
+                      "days; use hourly or daily for longer "
+                      "ranges"}), 400
+    db = Database(DB_PATH)
+    try:
+        if location != "all" and db.get_location_by_slug(location) is None:
+            return jsonify({"error": f"unknown location: {location}"}), 400
+    finally:
+        db.close()
+    from_s = from_date.isoformat()
+    to_s = to_date.isoformat()
+    slug = None if location == "all" else location
+
+    def generate():
+        db = Database(DB_PATH)
+        try:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(EXPORT_COLUMNS[resolution])
+            yield buf.getvalue()
+            for row in db.export_rows(resolution, slug, from_s, to_s):
+                buf.seek(0)
+                buf.truncate(0)
+                writer.writerow(["" if v is None else v for v in row])
+                yield buf.getvalue()
+        finally:
+            db.close()
+
+    filename = f"homeclimate-{resolution}-{location}-{from_s}-{to_s}.csv"
+    return Response(
+        generate(), mimetype="text/csv",
+        headers={"Content-Disposition":
+                 f'attachment; filename="{filename}"'})
+
+
 @app.route("/api/update/<node_id>", methods=["POST"])
 @require_admin(api=True)
 def update_node(node_id):
