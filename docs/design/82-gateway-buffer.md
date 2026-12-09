@@ -1,8 +1,8 @@
 # Gateway buffer (#82) — design
 
-**Status: LOCKED Dec 9, 2026 (Jacob).** Modules delivered as snippets at
-Jacob's "ready"; he types the code. Docs + Pull Request (PR) after live
-tests pass.
+**Status: LOCKED Dec 9, 2026 (Jacob); implemented Dec 9, 2026.**
+Modules delivered as snippets at Jacob's "ready"; he types the code.
+Docs + Pull Request (PR) after live tests pass.
 
 ## Problem
 
@@ -32,14 +32,17 @@ clock. Accuracy is within a second or two even after a 7-hour
 outage (crystal drift is tiny), and it works if the gateway booted
 during the outage and never synced. No NTP code on the gateway.
 
-**D2. Random Access Memory (RAM) ring buffer, 1,024 entries.** Each
-entry is a compact struct: the `SensorPayload`, the sender Media
-Access Control (MAC) address, and receipt `millis()` (~72 bytes,
-~72 KB total). At 5 nodes reporting every 5 minutes (60 readings per
-hour) that is ~17 hours of outage, more than double the Dec 5 event.
-Overflow drops the oldest entry and counts the drops in the serial
-log. Known limitation: a gateway reboot or power loss wipes the
-buffer — including the #80 backstop reboot (Access Point (AP)
+**D2. Random Access Memory (RAM) ring buffer, 1,024 entries.**
+Entries are compact (24 bytes: node index, temperature, humidity,
+battery, boot count, receipt `millis()`); the payload strings live
+once per node in a Media Access Control (MAC)-keyed table, refreshed
+on every reading. The original design repeated the strings in every
+entry (~72 bytes each) and overflowed the DRAM segment at link
+time. At 5 nodes reporting every 5 minutes (60 readings per hour)
+1,024 entries is ~17 hours of outage, more than double the Dec 5
+event. Overflow drops the oldest entry and counts the drops in the
+serial log. Known limitation: a gateway reboot or power loss wipes
+the buffer — including the #80 backstop reboot (Access Point (AP)
 visible but unconnectable for 10 minutes), where the buffer fills,
 reboots, and repeats until a human fixes the connection. Flash
 storage would survive that but needs partition and power-loss-safe
@@ -84,17 +87,17 @@ unchanged (`age_s` exists only in the gateway-to-Pi JSON).
    logging (buffered count, drain progress, drops), version bump.
 3. **Docs + PR** after live tests pass.
 
-## Verification plan
+## Verification
 
-- Full Pi test suite green after Module 1, with new tests for
-  backfill timestamping, bypass, dedup, and clamping.
-- Live: stop Mosquitto on the Pi for ~15 minutes (same code path as
-  Wi-Fi loss — `mqttPublish` returns false either way), confirm
-  serial log shows buffering, restart Mosquitto, confirm drain and
-  that the database shows readings spread across the outage at their
-  true times, with no verdict flip caused by backfill.
-- Live: brief AP-off test if practical, confirming the same
-  behavior across a real Wi-Fi loss and #80 reconnect.
+- 199 Pi tests pass, including new backfill timestamping, bypass,
+  dedup, and clamping tests. Module 1 verified live with fake
+  `age_s` publishes stored exactly one hour before publish.
+- Live outage test Dec 9, 2026: Mosquitto stopped ~11 minutes
+  (same code path as Wi-Fi loss — `mqttPublish` returns false
+  either way), 13 readings buffered across all 5 nodes, drained
+  oldest-first on reconnect (ages 662 s down to 15 s), buffer
+  empty, database cadence unbroken through the outage at true
+  timestamps, no verdict flip from backfill.
 
 ## Future direction: node-side buffering
 
@@ -102,15 +105,16 @@ Raised by Jacob, Dec 9, 2026. If each node retained its own
 readings, the same entry count covers ~5x the time (a node buffers
 only itself: 12 readings per hour instead of the gateway's 60), and
 it would cover the gateway-down case this design cannot. Costs:
-nodes deep-sleep between readings, so the buffer must live in RTC
-memory (~8 KB, a few hundred compact entries, lost on power loss)
-or flash (full capacity, wear management); draining needs a
-stay-awake streaming protocol with acknowledgements, which spends
-battery; and node-side age tracking counts sleep intervals, whose
-oscillator drift makes old timestamps off by potentially hours,
-versus seconds for the gateway's crystal-timed age. The strong
-architecture is both layers — gateway buffer for Wi-Fi outages,
-node buffer for gateway outages. Not in scope for #82.
+nodes deep-sleep between readings, so the buffer must live in
+Real-Time Clock (RTC) memory (~8 KB, a few hundred compact entries,
+lost on power loss) or flash (full capacity, wear management);
+draining needs a stay-awake streaming protocol with
+acknowledgements, which spends battery; and node-side age tracking
+counts sleep intervals, whose oscillator drift makes old timestamps
+off by potentially hours, versus seconds for the gateway's
+crystal-timed age. The strong architecture is both layers — gateway
+buffer for Wi-Fi outages, node buffer for gateway outages. Not in
+scope for #82; no separate issue for now (Jacob, Dec 9, 2026).
 
 ## Out of scope
 

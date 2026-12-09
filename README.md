@@ -489,6 +489,53 @@ Admin link while `/admin`, `/login`, and firmware 404, firmware
 loads on the LAN, lockout after five failures, security headers
 present. 193 tests pass.
 
+## Gateway buffer (#82)
+
+When the gateway loses Wi-Fi, it keeps receiving node readings over
+ESP-NOW but cannot forward them — MQTT needs Wi-Fi. Those readings
+used to be dropped (a ~7.5-hour outage on Dec 5, 2026 lost every
+reading in it). Now both publish paths — ESP-NOW receive and the
+gateway's own sensor — go through `publishOrBuffer` in
+`firmware/gateway/src/buffer.cpp`: publish live when MQTT is up,
+otherwise hold the reading in a Random Access Memory (RAM) ring
+buffer and drain oldest-first when MQTT returns.
+
+**Timestamps without a gateway clock.** The gateway has no
+wall-clock time during an outage (no Network Time Protocol (NTP)
+without Wi-Fi), so it never computes a timestamp. Each buffered
+entry keeps its receipt `millis()`; at drain the gateway sends
+`age_s`, the seconds between receipt and drain, and the Pi computes
+the true timestamp as arrival minus age with its own NTP-correct
+clock. Accuracy is within a second or two even after a multi-hour
+outage, and it works if the gateway booted mid-outage.
+
+**Buffer.** 1,024 entries, ~17 hours at 5 nodes reporting every
+5 minutes. Entries are compact (24 bytes: node index, values,
+receipt time); the payload strings live once per node in a
+MAC-keyed table — repeating them per entry overflowed the DRAM
+segment at link time. Overflow drops the oldest entry and counts
+the drops in the serial log. Drain is paced a few entries per
+`loop()` pass so the beacon, LEDs, and sensor never stall, and a
+live reading arriving mid-drain publishes immediately. Known
+limitation: a gateway reboot or power loss wipes the buffer,
+including the #80 backstop reboot. Status and pairing messages are
+not buffered. Node-side buffering (covers the gateway-down case,
+~5x the storage time) is recorded as a future direction in the
+design doc.
+
+**Pi backfill.** A reading older than 10 minutes is backfill:
+stored at its computed timestamp, but it skips the reading filter,
+recommender, suspect detector, and flip alerts, so an hours-old
+temperature cannot move the current verdict. A dedup check
+(same device within ±2 seconds) keeps an interrupted drain from
+double-storing on retry, and `age_s` is sanity-clamped.
+
+Verified live: Mosquitto stopped ~12 minutes, 13 readings buffered
+across all 5 nodes, drained oldest-first on reconnect (ages 662 s
+down to 15 s), buffer empty, and the database shows unbroken
+5-minute cadence through the outage at true timestamps. 199 tests
+pass. Gateway firmware 1.1.0.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
