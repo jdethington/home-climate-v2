@@ -8,6 +8,7 @@
 #include "ota.h"      // otaSetup(), otaLoop() - ElegantOTA update server
 #include "leds.h"     // ledsSetup(), ledsLoop() - status LEDs
 #include "gwsensor.h" // gwsensorSetup(), gwsensorLoop() - gateway's own DHT11
+#include "buffer.h"   // bufferLoop() - store-and-forward drain (#82)
 
 // Wi-Fi reconnect state (issue #80, Module 1 — D1, D2, D4)
 static GatewayConfig gwCfg;               // Wi-Fi creds from NVS, for reconnects in loop()
@@ -121,6 +122,7 @@ void loop()
     {
         mqttLoop(); // keeps MQTT alive, reconnects if needed
     }
+    bufferLoop();   // drains buffered readings when MQTT is up (#82)
     espnowLoop();   // turns off the RX LED after its blink
     otaLoop();      // serves the /update page
     ledsLoop();     // status LEDs: Wi-Fi, indoor/outdoor freshness, verdict

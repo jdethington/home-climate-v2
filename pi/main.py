@@ -11,7 +11,7 @@ service (pi/homeclimate.service).
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import paho.mqtt.client as mqtt
 
 from database import Database
@@ -24,6 +24,15 @@ import threading
 from nws_alerts import fetch_dust_alerts
 from nws_forecast import get_forecast_temp_c
 from config import ConfigError, load_config
+
+# Backfill handling (issue #82): the gateway buffers readings during
+# a Wi-Fi outage and drains them with age_s (seconds between receipt
+# at the gateway and drain). The Pi computes the true timestamp from
+# its own clock. Readings older than the threshold are backfill:
+# stored at their computed time, but they must not move the current
+# verdict, the reading filter, or flip alerts.
+BACKFILL_THRESHOLD_S = 600  # 10 min
+MAX_AGE_S = 7 * 24 * 3600   # sanity clamp: ignore older ages
 
 
 def save_suspects(path, suspects):
@@ -40,6 +49,18 @@ def save_suspects(path, suspects):
             )
     except OSError as e:
         print(f"Could not write {path}: {e}")
+
+def reading_timestamp(payload):
+    """(ts_iso, age_s) for a sensor payload. ts is None for a live
+    reading (store at arrival). A bogus age_s (wrong type, negative,
+    absurdly large) is ignored and the reading treated as live."""
+    age = payload.get("age_s")
+    if not isinstance(age, (int, float)) or isinstance(age, bool):
+        return None, 0
+    if age <= 0 or age > MAX_AGE_S:
+        return None, 0
+    ts = datetime.now(timezone.utc) - timedelta(seconds=age)
+    return ts.isoformat(timespec="seconds"), age
 
 def on_connect(client, userdata, flags, reason_code, properties=None):
     print(f"Connected to broker: {reason_code}")
@@ -95,6 +116,27 @@ def on_message(client, userdata, msg):
     )
     humidity = payload.get("humidity")
 
+    ts, age_s = reading_timestamp(payload)
+    if age_s > BACKFILL_THRESHOLD_S:
+        # Backfill (issue #82): store at the computed timestamp only.
+        # No filter, recommender, suspect check, or flip logic — an
+        # hours-old reading must not move the current verdict.
+        if userdata["db"].reading_exists(node_id, ts, device_id=device_id):
+            print(f"Backfill {node_id} at {ts} already stored, skipped", flush=True)
+            return
+        userdata["db"].insert_reading(
+            node_id,
+            temp_c,
+            humidity,
+            payload.get("batt_v"),
+            payload.get("fw_version"),
+            device_id=device_id,
+            location_id=location_id,
+            ts=ts,
+        )
+        print(f"Backfill {node_id} stored at {ts} (age {int(age_s)}s)", flush=True)
+        return
+
     accepted, reason = userdata["filter"].check(
         node_id, temp_c, humidity,
         payload.get("boot_count"),
@@ -111,6 +153,7 @@ def on_message(client, userdata, msg):
         payload.get("fw_version"),
         device_id=device_id,
         location_id=location_id,
+        ts=ts,
     )
     userdata["db"].clear_node_status(node_id)
     userdata["recommender"].update(

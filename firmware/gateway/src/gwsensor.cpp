@@ -2,9 +2,8 @@
 #include <math.h>
 #include <DHT.h>
 #include <WiFi.h>
-#include <ArduinoJson.h>
-#include "payload.h" // GW_FW_VERSION
-#include "mqtt.h"    // mqttPublish()
+#include "payload.h" // SensorPayload, GW_FW_VERSION
+#include "buffer.h"  // publishOrBuffer() - store-and-forward (#82)
 #include "leds.h"    // ledsMarkNodeFresh()
 
 #define DHT_PIN 4
@@ -45,25 +44,16 @@ void gwsensorLoop()
     }
     ledsMarkNodeFresh(gwMac, true, SENSOR_NODE_ID); // sensor is alive — mark fresh on read, like the ESP-NOW nodes
 
-    JsonDocument doc;
-    doc["node_id"] = SENSOR_NODE_ID;
-    doc["mac"] = WiFi.macAddress(); // D6 (#63): the Pi keys devices by MAC
-    doc["location"] = SENSOR_LOCATION;
-    doc["sensor_model"] = SENSOR_MODEL;
-    doc["fw_version"] = GW_FW_VERSION;
-    doc["temp_c"] = t;
-    doc["humidity"] = h;
-    doc["batt_v"] = nullptr; // mains-powered, no battery
-    doc["boot_count"] = 0;
+    SensorPayload pkt = {};
+    snprintf(pkt.node_id, sizeof(pkt.node_id), "%s", SENSOR_NODE_ID);
+    snprintf(pkt.location, sizeof(pkt.location), "%s", SENSOR_LOCATION);
+    snprintf(pkt.sensor_model, sizeof(pkt.sensor_model), "%s", SENSOR_MODEL);
+    snprintf(pkt.fw_version, sizeof(pkt.fw_version), "%s", GW_FW_VERSION);
+    pkt.temp_c = t;
+    pkt.humidity = h;
+    pkt.batt_v = NAN; // mains-powered, no battery (JSON null)
+    pkt.boot_count = 0;
 
-    String jsonStr;
-    serializeJson(doc, jsonStr);
-
-    String topic = "homeclimate/sensor/" + String(SENSOR_NODE_ID);
-    if (mqttPublish(topic, jsonStr))
-    {
-        Serial.printf("GWSENSOR %s: %.1fC %.1f%% -> %s\n", SENSOR_NODE_ID, t, h, topic.c_str());
-    }
-    else
-        Serial.println("GWSENSOR: MQTT not connected, reading dropped");
+    // Publish now, or buffer for drain if MQTT is down (#82).
+    publishOrBuffer(pkt, gwMac);
 }

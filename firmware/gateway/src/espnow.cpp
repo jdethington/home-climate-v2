@@ -3,8 +3,9 @@
 #include <esp_now.h>
 #include <ArduinoJson.h>
 #include "payload.h"
-#include "mqtt.h" // mqttPublish()
-#include "leds.h" // ledsMarkNodeFresh()
+#include "mqtt.h"   // mqttPublish()
+#include "buffer.h" // publishOrBuffer() - store-and-forward (#82)
+#include "leds.h"   // ledsMarkNodeFresh()
 #include <math.h>
 
 #define RX_LED_PIN 2
@@ -218,33 +219,8 @@ static void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data
     digitalWrite(RX_LED_PIN, HIGH);
     rxLedOnMs = millis();
 
-    // D6 (#63): stamp every reading with the sender's MAC, in the same
-    // "AA:BB:CC:DD:EE:FF" format WiFi.macAddress() uses — the Pi keys
-    // devices by MAC, so this is how it learns a node's identity.
-    char macStr[18];
-    snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
-             info->src_addr[0], info->src_addr[1], info->src_addr[2],
-             info->src_addr[3], info->src_addr[4], info->src_addr[5]);
-
-    JsonDocument doc;
-    doc["node_id"] = pkt.node_id;
-    doc["mac"] = macStr;
-    doc["location"] = pkt.location;
-    doc["sensor_model"] = pkt.sensor_model;
-    doc["fw_version"] = pkt.fw_version;
-    doc["temp_c"] = pkt.temp_c;
-    doc["humidity"] = pkt.humidity;
-    doc["batt_v"] = pkt.batt_v;
-    doc["boot_count"] = pkt.boot_count;
-
-    String jsonStr;
-    serializeJson(doc, jsonStr);
-
-    String topic = "homeclimate/sensor/" + String(pkt.node_id);
-    if (mqttPublish(topic, jsonStr))
-        Serial.printf("RX %s: %.1fC %.1f%% -> %s\n", pkt.node_id, pkt.temp_c, pkt.humidity, topic.c_str());
-    else
-        Serial.println("RX: MQTT not connected, reading dropped");
+    // Publish now, or buffer for drain if MQTT is down (#82).
+    publishOrBuffer(pkt, info->src_addr);
 
     sendPending(pkt.node_id);
 }
