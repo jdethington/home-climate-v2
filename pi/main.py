@@ -122,7 +122,7 @@ def on_message(client, userdata, msg):
         # No filter, recommender, suspect check, or flip logic — an
         # hours-old reading must not move the current verdict.
         if userdata["db"].reading_exists(node_id, ts, device_id=device_id):
-            print(f"Backfill {node_id} at {ts} already stored, skipped")
+            print(f"Backfill {node_id} at {ts} already stored, skipped", flush=True)
             return
         userdata["db"].insert_reading(
             node_id,
@@ -134,7 +134,7 @@ def on_message(client, userdata, msg):
             location_id=location_id,
             ts=ts,
         )
-        print(f"Backfill {node_id} stored at {ts} (age {int(age_s)}s)")
+        print(f"Backfill {node_id} stored at {ts} (age {int(age_s)}s)", flush=True)
         return
 
     accepted, reason = userdata["filter"].check(
