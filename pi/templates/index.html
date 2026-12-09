@@ -91,6 +91,27 @@
     <div class="cards" id="cards"></div>
     <div id="unassigned"></div>
     <div id="charts"></div>
+    <h2>Export data</h2>
+    <form method="get" action="/api/export">
+        <label>Resolution
+            <select name="resolution">
+                <option value="raw">Raw readings</option>
+                <option value="hourly">Hourly</option>
+                <option value="daily">Daily</option>
+            </select>
+        </label>
+        <label>Location
+            <select name="location">
+                <option value="all">All locations</option>
+                {% for loc in locations %}
+                <option value="{{ loc.slug }}">{{ loc.display_name }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>From <input type="date" name="from" value="{{ export_from }}"></label>
+        <label>To <input type="date" name="to" value="{{ export_to }}"></label>
+        <button type="submit">Download CSV</button>
+    </form>
     <script>
         let unit = localStorage.getItem("homeclimate-unit") || "C";
         let sensors = [];
