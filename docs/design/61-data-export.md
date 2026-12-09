@@ -1,6 +1,7 @@
 # Data export (#61) — design
 
-**Status: LOCKED Dec 9, 2026 (Jacob).** Modules delivered as snippets
+**Status: LOCKED Dec 9, 2026 (Jacob); implemented Dec 9, 2026.**
+Modules delivered as snippets
 at Jacob's "ready"; he types the code. Docs + Pull Request (PR)
 after live tests pass.
 
@@ -63,6 +64,15 @@ page.
   a spreadsheet, spot-check rows against the database; confirm the
   tunnel gets 404 on `/api/export`; confirm an over-cap raw range
   returns 400.
+
+## Verification
+
+- 207 tests pass, including export query bounds/filtering and
+  endpoint content, validation, and gating tests.
+- Live Dec 9, 2026: downloads at all three resolutions from the
+  admin form, location filtering, over-cap raw range pops up a
+  warning in the form (server 400 as backstop), tunnel gets 404
+  on `/api/export`.
 
 ## Out of scope
 

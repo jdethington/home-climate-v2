@@ -536,6 +536,32 @@ down to 15 s), buffer empty, and the database shows unbroken
 5-minute cadence through the outage at true timestamps. 199 tests
 pass. Gateway firmware 1.1.0.
 
+## Data export (#61)
+
+The admin dashboard has an Export data form that downloads readings
+history as Comma-Separated Values (CSV): raw readings, hourly
+aggregates, or daily aggregates (#62 retention tables), for one
+location or all, over an inclusive date range defaulting to the
+last 30 days. The endpoint, `GET /api/export`, sits behind the
+admin gate — Local Area Network (LAN) plus password session, 404
+from outside — and streams the file row by row, so a year of raw
+readings (~525k rows) never loads into memory.
+
+Columns: raw exports `ts,node_id,location,temp_c,humidity,batt_v,
+fw_version`; hourly and daily export the location, average/min/max
+(or high/low) temperature, average humidity, and sample count. The
+location slug rides in every row so an all-locations export stays
+self-describing in a spreadsheet, NULL values export as empty
+fields, and timestamps stay UTC ISO as stored — no local-time
+conversion, so rows are unambiguous across daylight-saving
+boundaries. Raw export is capped at 366 days (the form pops up a
+warning; the server returns 400 as backstop); hourly and daily are
+small forever and uncapped.
+
+Verified live: downloads at all three resolutions, location
+filtering, popup on an over-cap raw range, 404 through the tunnel.
+207 tests pass.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
