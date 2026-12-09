@@ -301,13 +301,38 @@ class Database:
         row = self.conn.execute("SELECT version FROM schema_version").fetchone()
         return row[0] if row else 0
 
-    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None):
+    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None, ts=None):
+        # ts: explicit timestamp for backfilled readings (issue #82);
+        # None stamps arrival time, as before.
         self.conn.execute(
             """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (node_id, _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id),
+            (node_id, ts or _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id),
         )
         self.conn.commit()
+
+    def reading_exists(self, node_id, ts, device_id=None, window_s=2):
+        """True if a reading is already stored at (about) this
+        timestamp (issue #82 dedup). A drain interrupted after the
+        broker received a reading retries it later; the recomputed
+        timestamp lands within a second or two of the original, not
+        exactly on it, hence the window. Real readings are 5 min
+        apart, so the window cannot false-positive. Keyed by device
+        when known, else node_id."""
+        center = datetime.fromisoformat(ts)
+        low = (center - timedelta(seconds=window_s)).isoformat(timespec="seconds")
+        high = (center + timedelta(seconds=window_s)).isoformat(timespec="seconds")
+        if device_id is not None:
+            row = self.conn.execute(
+                "SELECT 1 FROM readings WHERE device_id = ? AND ts BETWEEN ? AND ? LIMIT 1",
+                (device_id, low, high),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT 1 FROM readings WHERE node_id = ? AND ts BETWEEN ? AND ? LIMIT 1",
+                (node_id, low, high),
+            ).fetchone()
+        return row is not None
 
     def insert_event(self, type, detail):
         self.conn.execute(

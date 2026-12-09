@@ -607,7 +607,6 @@ def test_get_history_raw_capped_at_72h(tmp_path):
     db.close()
 
 
-
 def _bucket_start(dt):
     return dt.replace(minute=(dt.minute // 15) * 15, second=0, microsecond=0)
 
@@ -650,4 +649,24 @@ def test_average_series_empty(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     assert db.get_average_series(24) == []
     db.close()
+
+
+def test_insert_reading_with_explicit_ts(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.insert_reading("indoor1", 21.5, 40.0, None, "1.1.13",
+                      ts="2026-12-05T03:00:00+00:00")
+    row = db.conn.execute("SELECT ts, temp_c FROM readings").fetchone()
+    assert row == ("2026-12-05T03:00:00+00:00", 21.5)
+
+
+def test_reading_exists_window(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.insert_reading("indoor1", 21.5, 40.0, None, "1.1.13",
+                      ts="2026-12-05T03:00:00+00:00")
+    # Exact and within the +-2 s window count as duplicates;
+    # a real next reading 5 min later does not.
+    assert db.reading_exists("indoor1", "2026-12-05T03:00:00+00:00")
+    assert db.reading_exists("indoor1", "2026-12-05T03:00:02+00:00")
+    assert not db.reading_exists("indoor1", "2026-12-05T03:05:00+00:00")
+    assert not db.reading_exists("outdoor1", "2026-12-05T03:00:00+00:00")
 
