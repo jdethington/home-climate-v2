@@ -94,8 +94,8 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
     assert data["recommendation"] == "OPEN"
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
-        assert set(sensor) == {"display_name", "type", "temp_c",
-                               "humidity", "ts"}
+        assert set(sensor) == {"slug", "display_name", "type",
+                       "temp_c", "humidity", "ts"}
     assert b"device_mac" not in resp.data
     assert b"fw_version" not in resp.data
 
@@ -330,4 +330,43 @@ def test_export_gating(monkeypatch, tmp_path):
     assert resp.status_code == 404
     resp = client.get("/api/export", environ_base=LAN)
     assert resp.status_code == 401
+
+# --- Public view redesign (issue #60, Phase 1) ---
+
+def test_view_page_links_static_assets(client):
+    resp = client.get("/", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b"/static/style.css" in resp.data
+    assert b"/static/view.js" in resp.data
+    assert b'id="chartToggle"' in resp.data
+    assert b'id="cards-indoor"' in resp.data
+    assert b'id="cards-outdoor"' in resp.data
+    assert b'id="cardsSwitch"' in resp.data
+
+
+def test_static_assets_serve_via_tunnel(client):
+    for path in ("/static/style.css", "/static/view.js"):
+        resp = client.get(path, environ_base=TUNNEL,
+                          headers=TUNNEL_HEADERS)
+        assert resp.status_code == 200, path
+
+
+def test_api_view_history(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/api/view", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS)
+    slugs = [s["slug"] for s in resp.get_json()["sensors"]]
+    assert "desk" in slugs
+    resp = client.get("/api/view/history?location=desk&hours=24",
+                      environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert resp.status_code == 200
+    rows = resp.get_json()
+    assert rows and rows[0]["temp_c"] == 21.0
+    assert set(rows[0]) == {"ts", "temp_c", "humidity"}
+    for query in ("location=attic", "location=desk&hours=999",
+                  "location=desk&hours=abc"):
+        resp = client.get(f"/api/view/history?{query}",
+                          environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 400, query
 

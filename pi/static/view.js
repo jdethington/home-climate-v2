@@ -1,0 +1,379 @@
+// Public view page logic (issue #60, Phase 1).
+// Data: /api/view (verdict, reasons, sensors) and
+// /api/averages (indoor vs outdoor series). No admin data.
+
+let unit = localStorage.getItem("homeclimate-unit") || "F";
+let chartMode = "temp";
+let showCards = localStorage.getItem("homeclimate-cards") !== "off";
+let lastView = null;
+let lastAverages = {};
+const charts = {};
+
+const STALE_MS = 15 * 60 * 1000;
+
+const unitLabel = () => (unit === "F" ? "°F" : "°C");
+const convertTemp = (c) =>
+  c === null ? null : unit === "F" ? (c * 9) / 5 + 32 : c;
+const toDisplay = (c) => (c === null ? "—" : convertTemp(c).toFixed(1));
+const fmtTime = (ts) =>
+  new Date(ts).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+function fmtAge(ts) {
+  if (!ts) return "never";
+  const sec = (Date.now() - new Date(ts).getTime()) / 1000;
+  if (sec < 90) return "just now";
+  const m = Math.round(sec / 60);
+  if (m < 60) return m + (m === 1 ? " min ago" : " mins ago");
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + (h === 1 ? " hr ago" : " hrs ago");
+  return "> 1 day ago";
+}
+
+const isStale = (s) =>
+  !s.ts || Date.now() - new Date(s.ts).getTime() > STALE_MS;
+
+// Reasons arrive in Celsius. In °F mode, convert the numbers —
+// absolute temperatures (13.4C -> 56.1F) and differences (10.8C
+// cooler -> 19.4F cooler) use different math, so tell them apart
+// by what follows/precedes the number. (Same logic as admin.)
+function convertReason(reason) {
+  if (unit === "C") return reason;
+  return reason.replace(/(-?\d+(?:\.\d+)?)C/g, (match, num, offset, str) => {
+    const value = parseFloat(num);
+    const after = str.slice(offset + match.length);
+    const before = str.slice(0, offset);
+    const isDiff =
+      /^( cooler| warmer)/.test(after) || /(margin|hold|open) $/.test(before);
+    const f = isDiff ? (value * 9) / 5 : (value * 9) / 5 + 32;
+    return f.toFixed(1) + "F";
+  });
+}
+
+function applyUnitUI() {
+  document.getElementById("unitSwitch").checked = unit === "F";
+  document.getElementById("labelC").classList.toggle("active", unit === "C");
+  document.getElementById("labelF").classList.toggle("active", unit === "F");
+}
+
+function averageOf(sensors, key) {
+  const values = sensors.map((s) => s[key]).filter((v) => v !== null);
+  if (!values.length) return null;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function renderAverages(sensors) {
+  const indoor = sensors.filter((s) => s.type === "indoor");
+  const outdoor = sensors.filter((s) => s.type === "outdoor");
+  const reporting = (list) =>
+    list.filter((s) => s.temp_c !== null && !isStale(s)).length;
+  const fmtHumidity = (v) => (v === null ? "—" : v.toFixed(0) + " %");
+  document.getElementById("averages").innerHTML = `
+        <h2>Averages</h2>
+        <table class="avg-table">
+            <tr><th></th><th>Indoor</th><th>Outdoor</th></tr>
+            <tr><td>Temperature</td>
+                <td>${toDisplay(averageOf(indoor, "temp_c"))} ${unitLabel()}</td>
+                <td>${toDisplay(averageOf(outdoor, "temp_c"))} ${unitLabel()}</td></tr>
+            <tr><td>Humidity</td>
+                <td>${fmtHumidity(averageOf(indoor, "humidity"))}</td>
+                <td>${fmtHumidity(averageOf(outdoor, "humidity"))}</td></tr>
+            <tr><td>Nodes reporting</td>
+                <td>${reporting(indoor)} in</td>
+                <td>${reporting(outdoor)} out</td></tr>
+        </table>`;
+}
+
+function sensorCard(s) {
+  const card = document.createElement("div");
+  card.className = "card" + (isStale(s) ? " stale" : "");
+  card.innerHTML = `
+        <h2></h2>
+        <div class="big-temp">${
+          s.temp_c === null
+            ? "No reading"
+            : toDisplay(s.temp_c) + " " + unitLabel()
+        }</div>
+        <div class="row"><span class="label">Humidity</span>
+            <span class="val">${
+              s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"
+            }</span></div>
+        <div class="row"><span class="label">Last seen</span>
+            <span class="val">${fmtAge(s.ts)}</span></div>`;
+  card.querySelector("h2").textContent = s.display_name;
+  card.addEventListener("click", () => openSensorModal(s));
+  return card;
+}
+
+function renderCards(sensors) {
+  for (const type of ["indoor", "outdoor"]) {
+    const el = document.getElementById("cards-" + type);
+    el.innerHTML = "";
+    sensors
+      .filter((s) => s.type === type)
+      // Fresh first, stale last; name order within each group.
+      .sort(
+        (a, b) =>
+          isStale(a) - isStale(b) ||
+          a.display_name.localeCompare(b.display_name),
+      )
+      .forEach((s) => el.appendChild(sensorCard(s)));
+  }
+}
+
+function renderView(data) {
+  const rec = document.getElementById("rec");
+  rec.className = "rec " + (data.recommendation === "OPEN" ? "open" : "closed");
+  document.getElementById("recommendation").textContent = data.recommendation;
+  const reasonsEl = document.getElementById("reasons");
+  reasonsEl.innerHTML = "";
+  (data.reasons || []).forEach((r) => {
+    const li = document.createElement("li");
+    li.textContent = convertReason(r);
+    reasonsEl.appendChild(li);
+  });
+  renderAverages(data.sensors || []);
+  renderCards(data.sensors || []);
+}
+
+async function loadView() {
+  const data = await (await fetch("/api/view")).json();
+  lastView = data;
+  renderView(data);
+}
+
+Chart.defaults.color = "#94a3b8";
+Chart.defaults.borderColor = "#334155";
+
+function renderChart(canvasId, rows) {
+  if (charts[canvasId]) charts[canvasId].destroy();
+  const temp = chartMode === "temp";
+  const indoor = rows.map((r) =>
+    temp ? convertTemp(r.indoor_temp_c) : r.indoor_humidity,
+  );
+  const outdoor = rows.map((r) =>
+    temp ? convertTemp(r.outdoor_temp_c) : r.outdoor_humidity,
+  );
+  charts[canvasId] = new Chart(document.getElementById(canvasId), {
+    type: "line",
+    data: {
+      labels: rows.map((r) => fmtTime(r.ts)),
+      datasets: [
+        {
+          label: "Indoor",
+          data: indoor,
+          borderColor: "#38bdf8",
+          backgroundColor: "rgba(56,189,248,0.12)",
+          fill: true,
+          tension: 0.35,
+          pointRadius: 0,
+          borderWidth: 2,
+          spanGaps: true,
+        },
+        {
+          label: "Outdoor",
+          data: outdoor,
+          borderColor: "#f59e0b",
+          backgroundColor: "rgba(245,158,11,0.10)",
+          fill: true,
+          tension: 0.35,
+          pointRadius: 0,
+          borderWidth: 2,
+          spanGaps: true,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        x: { ticks: { maxTicksLimit: 6 } },
+        y: { title: { display: true, text: temp ? unitLabel() : "% RH" } },
+      },
+    },
+  });
+}
+
+async function loadCharts() {
+  for (const hours of [8, 24]) {
+    const rows = await (await fetch(`/api/averages?hours=${hours}`)).json();
+    lastAverages[hours] = rows;
+    renderChart(`chart-${hours}h`, rows);
+  }
+}
+
+function rerenderCharts() {
+  for (const hours of [8, 24]) {
+    if (lastAverages[hours])
+      renderChart(`chart-${hours}h`, lastAverages[hours]);
+  }
+}
+
+document.getElementById("unitSwitch").addEventListener("change", (e) => {
+  unit = e.target.checked ? "F" : "C";
+  localStorage.setItem("homeclimate-unit", unit);
+  applyUnitUI();
+  if (lastView) renderView(lastView);
+  rerenderCharts();
+  renderModalChart();
+});
+
+document.getElementById("chartToggle").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  chartMode = btn.dataset.mode;
+  document
+    .querySelectorAll("#chartToggle button")
+    .forEach((b) => b.classList.toggle("active", b === btn));
+  rerenderCharts();
+  renderModalChart();
+});
+
+// --- Chart modal (issue #60) ---
+// Card tap: that sensor's last 24 hours. Graph card tap (mobile
+// only): the averages chart, bigger. Both open a full-width
+// modal; on mobile the user rotates to landscape and the chart
+// grows with the screen. No forced fullscreen/orientation lock.
+let modalSensor = null;
+let modalHours = null;
+let modalRows = null;
+let modalChart = null;
+
+const isMobile = () => window.matchMedia("(max-width: 640px)").matches;
+
+function modalDatasets(temp) {
+  if (modalSensor) {
+    const indoor = modalSensor.type === "indoor";
+    return [
+      {
+        label: modalSensor.display_name + (temp ? " " + unitLabel() : " % RH"),
+        data: modalRows.map((r) => (temp ? convertTemp(r.temp_c) : r.humidity)),
+        borderColor: indoor ? "#38bdf8" : "#f59e0b",
+        backgroundColor: indoor
+          ? "rgba(56,189,248,0.12)"
+          : "rgba(245,158,11,0.10)",
+        fill: true,
+        tension: 0.35,
+        pointRadius: 0,
+        borderWidth: 2,
+        spanGaps: true,
+      },
+    ];
+  }
+  return [
+    {
+      label: "Indoor",
+      data: modalRows.map((r) =>
+        temp ? convertTemp(r.indoor_temp_c) : r.indoor_humidity,
+      ),
+      borderColor: "#38bdf8",
+      backgroundColor: "rgba(56,189,248,0.12)",
+      fill: true,
+      tension: 0.35,
+      pointRadius: 0,
+      borderWidth: 2,
+      spanGaps: true,
+    },
+    {
+      label: "Outdoor",
+      data: modalRows.map((r) =>
+        temp ? convertTemp(r.outdoor_temp_c) : r.outdoor_humidity,
+      ),
+      borderColor: "#f59e0b",
+      backgroundColor: "rgba(245,158,11,0.10)",
+      fill: true,
+      tension: 0.35,
+      pointRadius: 0,
+      borderWidth: 2,
+      spanGaps: true,
+    },
+  ];
+}
+
+function renderModalChart() {
+  if (!modalRows) return;
+  if (modalChart) modalChart.destroy();
+  const temp = chartMode === "temp";
+  modalChart = new Chart(document.getElementById("modalChart"), {
+    type: "line",
+    data: {
+      labels: modalRows.map((r) => fmtTime(r.ts)),
+      datasets: modalDatasets(temp),
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: { title: { display: true, text: temp ? unitLabel() : "% RH" } },
+      },
+    },
+  });
+}
+
+async function openSensorModal(sensor) {
+  modalSensor = sensor;
+  modalHours = null;
+  document.getElementById("modalTitle").textContent =
+    sensor.display_name + " — last 24 hours";
+  document.getElementById("sensorModal").hidden = false;
+  modalRows = await (
+    await fetch(`/api/view/history?location=${sensor.slug}&hours=24`)
+  ).json();
+  renderModalChart();
+}
+
+function openAveragesModal(hours) {
+  modalSensor = null;
+  modalHours = hours;
+  modalRows = lastAverages[hours] || [];
+  document.getElementById("modalTitle").textContent =
+    `Average indoor vs outdoor — last ${hours} hours`;
+  document.getElementById("sensorModal").hidden = false;
+  renderModalChart();
+}
+
+function closeSensorModal() {
+  document.getElementById("sensorModal").hidden = true;
+  modalSensor = null;
+  modalHours = null;
+  modalRows = null;
+}
+
+document
+  .getElementById("modalClose")
+  .addEventListener("click", closeSensorModal);
+document.getElementById("sensorModal").addEventListener("click", (e) => {
+  if (e.target.id === "sensorModal") closeSensorModal();
+});
+
+// Graph cards: tap for the bigger chart, mobile only.
+for (const hours of [8, 24]) {
+  document
+    .getElementById(`chart-${hours}h`)
+    .closest(".chart-card")
+    .addEventListener("click", () => {
+      if (isMobile()) openAveragesModal(hours);
+    });
+}
+
+function applyCardsUI() {
+  document.getElementById("cardsSwitch").checked = showCards;
+  document.getElementById("labelCards").classList.toggle("active", showCards);
+  document.getElementById("nodeColumns").hidden = !showCards;
+}
+
+document.getElementById("cardsSwitch").addEventListener("change", (e) => {
+  showCards = e.target.checked;
+  localStorage.setItem("homeclimate-cards", showCards ? "on" : "off");
+  applyCardsUI();
+});
+
+applyUnitUI();
+applyCardsUI();
+loadView().catch(console.error);
+loadCharts().catch(console.error);
+setInterval(() => loadView().catch(console.error), 60 * 1000);
+setInterval(() => loadCharts().catch(console.error), 5 * 60 * 1000);

@@ -286,6 +286,7 @@ def api_view():
         verdict, reasons = db.get_latest_recommendation()
         sensors = [
             {
+                "slug": s["slug"],
                 "display_name": s["display_name"],
                 "type": s["type"],
                 "temp_c": s["temp_c"],
@@ -296,6 +297,36 @@ def api_view():
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
                         "sensors": sensors})
+    finally:
+        db.close()
+
+
+@app.route("/api/view/history")
+def api_view_history():
+    """24h history for one location, for the view page card modal
+    (issue #60). Public like /api/view: timestamps, temperature,
+    humidity only. Location is a slug from /api/view."""
+    slug = request.args.get("location", "")
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "hours must be an integer"}), 400
+    if not 1 <= hours <= 72:
+        return jsonify({"ok": False,
+                        "error": "hours must be 1-72"}), 400
+    db = Database(DB_PATH)
+    try:
+        location = db.get_location_by_slug(slug)
+        if location is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 400
+        rows = db.get_history(location["id"], hours)
+        return jsonify([
+            {"ts": r["ts"], "temp_c": r["temp_c"],
+             "humidity": r["humidity"]}
+            for r in rows
+        ])
     finally:
         db.close()
 
