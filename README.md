@@ -562,6 +562,33 @@ Verified live: downloads at all three resolutions, location
 filtering, popup on an over-cap raw range, 404 through the tunnel.
 207 tests pass.
 
+## Dashboard overhaul (#60)
+
+Phased redesign, public view first. Phase 1 (Dec 2026) rebuilt the
+public view page mobile-first on the v1 dark slate theme:
+Cascading Style Sheets (CSS) and JavaScript live in
+`pi/static/style.css` and `pi/static/view.js` (the stylesheet is
+shared, admin pages adopt it in their phase), leaving
+`pi/templates/view.html` as clean markup. Verdict banner with
+reasons, Averages card spanning the full row, labeled
+Indoor/Outdoor card columns (side by side on larger screens,
+cards two-across per column above 900px, stale cards dimmed and
+last), full-row 8h/24h charts with a Temperature/Humidity toggle,
+a node-cards show/hide toggle, Fahrenheit by default, and an
+Scalable Vector Graphics (SVG) favicon. Tapping a sensor card
+opens its last-24-hours chart in a full-width modal; tapping a
+graph on mobile opens that chart bigger in the same modal so
+rotating to landscape grows it. No forced fullscreen.
+
+The modal reads a new public endpoint, `GET /api/view/history`
+(location slug, 1–72 hours, timestamps/temperature/humidity
+only), and `/api/view` sensors now carry their slug. Everything
+else about the public surface is unchanged from #58.
+
+Verified live on phone and desktop through the tunnel and LAN.
+210 tests pass. Admin redesign and the settings page are the
+next phases.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
