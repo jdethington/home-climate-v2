@@ -70,11 +70,29 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function freshOtaStatus(nodeId, statuses) {
+function freshStatus(nodeId, statuses) {
   const st = (statuses || []).find((x) => x.node_id === nodeId);
-  if (!st || st.status !== "ota_ready" || !st.ip) return null;
+  if (!st) return null;
   if (Date.now() - new Date(st.ts).getTime() > OTA_FRESH_MS) return null;
   return st;
+}
+
+function freshOtaStatus(nodeId, statuses) {
+  const st = freshStatus(nodeId, statuses);
+  return st && st.status === "ota_ready" && st.ip ? st : null;
+}
+
+// Published version this device can install, or null. Nodes only move
+// forward; the gateway can install any different version, including a
+// downgrade to a known-good binary (issue #57).
+function updateTarget(s, data) {
+  const latest =
+    s.node_id === "indoor0"
+      ? data.latest_gateway_fw_version
+      : data.latest_fw_version;
+  if (!latest) return null;
+  const cmp = compareVersions(s.fw_version, latest);
+  return (s.node_id === "indoor0" ? cmp !== 0 : cmp < 0) ? latest : null;
 }
 
 function applyUnitUI() {
@@ -107,13 +125,7 @@ function metaLine(s, data) {
   parts.push("FW " + s.fw_version);
   if (s.batt_v !== null) parts.push(s.batt_v.toFixed(2) + " V");
   const latestFw = data.latest_fw_version;
-  if (
-    latestFw &&
-    s.node_id !== "indoor0" &&
-    compareVersions(s.fw_version, latestFw) < 0
-  ) {
-    parts.push("update available");
-  }
+  if (updateTarget(s, data)) parts.push("update available");
   if ((data.suspects || {})[s.node_id]) parts.push("suspect");
   const stuck = (data.stuck_sensors || {})[s.node_id];
   if (stuck) parts.push("stuck " + stuck);
@@ -165,12 +177,7 @@ function renderHealth(data) {
   const suspectCount = Object.keys(data.suspects || {}).length;
   const stuckCount = Object.keys(data.stuck_sensors || {}).length;
   const latestFw = data.latest_fw_version;
-  const updates = sensors.filter(
-    (s) =>
-      latestFw &&
-      s.node_id !== "indoor0" &&
-      compareVersions(s.fw_version, latestFw) < 0,
-  ).length;
+  const updates = sensors.filter((s) => updateTarget(s, data)).length;
   const gateway = sensors.find((s) => s.node_id === "indoor0");
   const stats = [
     {
@@ -364,22 +371,36 @@ function scheduleStatus() {
 function fillModalInfo(s) {
   modalSensor = s;
   const data = lastStatus || {};
-  const latestFw = data.latest_fw_version;
   const isGateway = s.node_id === "indoor0";
+  const latestFw = isGateway
+    ? data.latest_gateway_fw_version
+    : data.latest_fw_version;
+  const target = updateTarget(s, data);
   const ota = freshOtaStatus(s.node_id, data.node_status);
+  const gatewayStatus = isGateway
+    ? freshStatus(s.node_id, data.node_status)
+    : null;
   const pending = pendingUpdates.has(s.node_id);
-  const updateAvailable =
-    latestFw && !isGateway && compareVersions(s.fw_version, latestFw) < 0;
+  const updateButton = `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
   let fwHtml;
-  if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
+
+  if (gatewayStatus && gatewayStatus.status === "ota_waiting")
+    fwHtml = `${s.fw_version} — waiting for buffered readings…`;
+  else if (gatewayStatus && gatewayStatus.status === "ota_started")
+    fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
+  else if (gatewayStatus && gatewayStatus.status === "ota_failed" && target)
+    fwHtml = `${s.fw_version} — update failed ` + updateButton;
+  else if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
   else if (pending)
-    fwHtml = `${s.fw_version} — waiting for node… (up to 5 min)`;
-  else if (updateAvailable) {
-    fwHtml =
-      `${s.fw_version} → ${latestFw} available ` +
-      `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
+    fwHtml = isGateway
+      ? `${s.fw_version} — update requested…`
+      : `${s.fw_version} — waiting for node… (up to 5 min)`;
+  else if (target) {
+    fwHtml = `${s.fw_version} → ${target} available ` + updateButton;
   } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
+
   const dew = dewPointC(s.temp_c, s.humidity);
+
   document.getElementById("modalInfo").innerHTML = `
         <div class="row"><span class="label">MAC</span>
             <span class="val">${s.device_mac || "—"}</span></div>
@@ -393,10 +414,13 @@ function fillModalInfo(s) {
             <span class="val">${fwHtml}</span></div>
         <div class="row"><span class="label">Last seen</span>
             <span class="val">${fmtAge(s.ts)}</span></div>`;
+
   const updateBtn = document.getElementById("modalUpdate");
+
   if (updateBtn) {
     updateBtn.addEventListener("click", () => startUpdate(s, updateBtn));
   }
+
   document.getElementById("modalRemove").hidden = isGateway;
 }
 
@@ -482,12 +506,19 @@ function closeNodeModal() {
 
 async function startUpdate(s, btn) {
   btn.disabled = true;
+
   try {
-    const res = await fetch(`/api/update/${s.node_id}`, { method: "POST" });
+    const isGateway = s.node_id === "indoor0";
+    const res = await fetch(
+      isGateway ? "/api/gateway/update" : `/api/update/${s.node_id}`,
+      { method: "POST" },
+    );
     const data = await res.json();
+
     if (!data.ok) throw new Error(data.error || "publish failed");
+
     pendingUpdates.add(s.node_id);
-    waitForOta(s.node_id, lastStatus.latest_fw_version);
+    waitForOta(s.node_id, data.version);
     await loadStatus();
   } catch (err) {
     alert(`Update failed: ${err.message}`);
@@ -497,29 +528,41 @@ async function startUpdate(s, btn) {
 
 function waitForOta(nodeId, targetVersion) {
   if (otaPollers[nodeId]) clearInterval(otaPollers[nodeId]);
+
   let tries = 0;
+
   otaPollers[nodeId] = setInterval(async () => {
     tries++;
+
     try {
       await loadStatus();
     } catch (e) {
       console.error(e);
     }
+
     const s =
       lastStatus &&
       (lastStatus.sensors || []).find((x) => x.node_id === nodeId);
-    const done = s && compareVersions(s.fw_version, targetVersion) >= 0;
-    if (done || tries >= 12) {
+    const status = lastStatus && freshStatus(nodeId, lastStatus.node_status);
+    const failed = status && status.status === "ota_failed";
+    const done =
+      s &&
+      (nodeId === "indoor0"
+        ? compareVersions(s.fw_version, targetVersion) === 0
+        : compareVersions(s.fw_version, targetVersion) >= 0);
+
+    if (done || failed || tries >= 36) {
       clearInterval(otaPollers[nodeId]);
       delete otaPollers[nodeId];
       pendingUpdates.delete(nodeId);
+
       try {
         await loadStatus();
       } catch (e) {
         console.error(e);
       }
     }
-  }, 30 * 1000);
+  }, 10 * 1000);
 }
 
 async function removeDevice(mac, label, btn) {
