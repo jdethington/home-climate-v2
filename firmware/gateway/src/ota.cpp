@@ -6,13 +6,14 @@
 #include "payload.h" // GW_FW_VERSION
 #include "buffer.h"  // bufferCount() - never reboot over waiting readings
 #include "mqtt.h"    // mqttPublish(), mqttLoop()
+#include "espnow.h"  // pendingCommandCount() - never reboot over node commands
 
 static WebServer server(80);
 
 // Pi-triggered update state (issue #57). RAM only: a reboot or power
 // loss forgets a pending request, and the user presses Update again.
 static bool updatePending = false;
-static bool updateInstalled = false; // downloaded; restart once buffer is empty
+static bool updateInstalled = false; // downloaded; restart once readings/commands clear
 static char pendingUrl[96];
 static char pendingVersion[16];
 
@@ -45,10 +46,10 @@ void queueGatewayUpdate(const char *url, const char *version)
     snprintf(pendingVersion, sizeof(pendingVersion), "%s",
              version == nullptr ? "" : version);
     updatePending = true;
-    if (bufferCount() > 0)
+    if (bufferCount() > 0 || pendingCommandCount() > 0)
     {
-        Serial.printf("GWOTA: %d readings buffered, update pending\n",
-                      bufferCount());
+        Serial.printf("GWOTA: %d readings buffered, %d node commands pending; update pending\n",
+                      bufferCount(), pendingCommandCount());
         publishStatus("ota_waiting");
     }
 }
@@ -69,7 +70,7 @@ static void runGatewayUpdate()
     if (ret == HTTP_UPDATE_OK)
     {
         updateInstalled = true;
-        Serial.println("GWOTA: installed, restart when the buffer is empty");
+        Serial.println("GWOTA: installed, restart when readings and commands clear");
     }
     else
     {
@@ -96,17 +97,18 @@ void otaSetup()
 void otaLoop()
 {
     server.handleClient();
-    ElegantOTA.loop();
-
-    // main.cpp calls bufferLoop() first, so an empty count here means
-    // every waiting reading has reached the Pi.
-    if (updateInstalled && bufferCount() == 0)
+    // main.cpp calls bufferLoop() first, so empty counts here mean
+    // every waiting reading has reached the Pi and every node command
+    // has been acknowledged or expired.
+    if (updateInstalled && bufferCount() == 0 &&
+        pendingCommandCount() == 0)
     {
-        Serial.println("GWOTA: buffer empty, restarting into new firmware");
+        Serial.println("GWOTA: readings and commands clear, restarting into new firmware");
         Serial.flush();
         ESP.restart();
     }
+
     if (updatePending && bufferCount() == 0 &&
-        WiFi.status() == WL_CONNECTED)
+        pendingCommandCount() == 0 && WiFi.status() == WL_CONNECTED)
         runGatewayUpdate();
 }

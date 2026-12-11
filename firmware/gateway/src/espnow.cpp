@@ -23,6 +23,16 @@ struct NodeEntry
 static NodeEntry nodes[MAX_NODES];
 static volatile unsigned long rxLedOnMs = 0;
 
+struct PendingCmd
+{
+    char node_id[16];
+    char payload[128];
+    unsigned long created_ms;
+    bool used;
+};
+
+static PendingCmd pending[MAX_NODES];
+
 static NodeEntry *findNode(const char *nodeId)
 {
     for (int i = 0; i < MAX_NODES; i++)
@@ -75,16 +85,6 @@ static void learnMac(const char *nodeId, const uint8_t *mac)
     memcpy(e->mac, mac, 6);
     e->used = true;
 }
-
-struct PendingCmd
-{
-    char node_id[16];
-    char payload[128];
-    unsigned long created_ms;
-    bool used;
-};
-
-static PendingCmd pending[MAX_NODES];
 
 void queueCommand(const String &nodeId, const uint8_t *data, unsigned int length)
 {
@@ -140,6 +140,15 @@ static void sendPending(const char *nodeId)
             return;
         }
     }
+}
+
+int pendingCommandCount()
+{
+    int count = 0;
+    for (int i = 0; i < MAX_NODES; i++)
+        if (pending[i].used)
+            count++;
+    return count;
 }
 
 static void clearPending(const char *nodeId)
