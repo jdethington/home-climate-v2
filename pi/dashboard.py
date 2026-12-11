@@ -6,7 +6,7 @@ cycle by the logging service (CLOSED with no reasons before the first
 reading). No ordering worry — the dashboard's own Database() call runs the migration,
 so the table exists whichever service starts first.
 History graphs come from the readings table. 
-Version-checked OTA (issue #19): the dashboard compares each node's fw_version against the
+Version-checked Over-The-Air (OTA) updates (issue #19): the dashboard compares each node's fw_version against the
 published manifest and shows an "Update to <version>" button when one is
 available; one click publishes {"ota": true, "url": ...} to
 homeclimate/cmd/<node-id> via paho's publish.single — no persistent MQTT
@@ -43,13 +43,15 @@ except ConfigError as e:
     print(f"Config error: {e}", flush=True)
     raise SystemExit(1)
 
-def load_manifest():
-    """Read the published firmware manifest (pi/firmware/version.json).
+def load_manifest(filename="version.json"):
+    """Read a published firmware manifest from pi/firmware.
 
-    Returns the manifest dict (version, file, md5) or None if no
-    firmware has been published yet.
+    Nodes use version.json; the gateway has its own
+    gateway-version.json so the two binaries can never be mixed up
+    (issue #57). Returns the manifest dict (version, file, md5), or
+    None if that firmware has not been published yet.
     """
-    path = os.path.join(FIRMWARE_DIR, "version.json")
+    path = os.path.join(FIRMWARE_DIR, filename)
     try:
         with open(path) as f:
             return json.load(f)
@@ -423,6 +425,8 @@ def api_status():
         node_status = db.get_node_status()
         manifest = load_manifest()
         latest_fw = manifest["version"] if manifest else None
+        gateway_manifest = load_manifest("gateway-version.json")
+        latest_gateway_fw = (gateway_manifest["version"] if gateway_manifest else None)
         new_devices = db.get_unnamed_devices()
         health_cfg = config.get("health", {})
         health_state = load_state(health_cfg.get("state_file", "health_state.json"))
@@ -443,7 +447,7 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()
@@ -544,6 +548,9 @@ def update_node(node_id):
     to the node's command topic. The gateway queues it and forwards it on
     the node's next reading (within 5 min); the node downloads the firmware
     from the URL itself. 503 if no firmware has been published yet."""
+    if node_id == "indoor0":
+        return jsonify({"ok": False,
+                        "error": "gateway uses /api/gateway/update"}), 400
     manifest = load_manifest()
     if manifest is None:
         return jsonify({"ok": False, "error": "no firmware published"}), 503
@@ -559,6 +566,36 @@ def update_node(node_id):
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
 
+
+@app.route("/api/gateway/update", methods=["POST"])
+@require_admin(api=True)
+def update_gateway():
+    """Trigger a gateway OTA update (issue #57).
+
+    The gateway firmware has its own manifest and binary, separate
+    from the nodes. Publish the request to the gateway command topic;
+    the gateway starts it immediately when its reading buffer is
+    empty, or keeps it pending until the buffer drains.
+    """
+    manifest = load_manifest("gateway-version.json")
+    if manifest is None:
+        return jsonify({"ok": False,
+                        "error": "no gateway firmware published"}), 503
+    if manifest.get("file") != "gateway.bin":
+        return jsonify({"ok": False,
+                        "error": "gateway manifest must name gateway.bin"}), 503
+    base_url = config.get("firmware", {}).get("base_url", "").rstrip("/")
+    payload = json.dumps({"ota": True, "url": f"{base_url}/gateway.bin",
+                          "version": manifest["version"]})
+    try:
+        mqtt_publish.single(
+            "homeclimate/gateway/cmd", payload,
+            hostname=MQTT_HOST, port=MQTT_PORT,
+        )
+        return jsonify({"ok": True, "version": manifest["version"]})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 502
+    
 
 @app.route("/api/remove/<mac>", methods=["POST"])
 @require_admin(api=True)
