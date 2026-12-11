@@ -609,7 +609,31 @@ is transparent, and `/favicon.ico` serves the same SVG.
 
 Verified live on the LAN Dec 10, 2026; 213 tests pass. The
 Firmware-line update button could not be checked live because
-all nodes are up to date. Settings backend (Phase 3) is next.
+all nodes are up to date.
+
+Phase 3 (Dec 2026) wired the settings backend. Temperature
+offset moved from `config.yaml` calibration into the database,
+seeded so the gateway's board-heat correction survived, and is
+read for every reading. The node modal now edits name, Location
+(Indoor, Outdoor, Other, or None), zone, temperature offset,
+and display number, and can Forget a device while keeping its
+logged readings. Name stays the place name; changing Location
+keeps the name and history. Other and None sensors feed no
+indoor/outdoor average or recommendation.
+
+System settings have their own admin page. Recommendation
+margins, suspect-sensor thresholds, notifications enabled, and
+quiet hours live in a database settings table seeded from
+`config.yaml`. Changes apply live when the next reading arrives;
+a failed settings read keeps the last good values. The page has
+the shared Celsius/Fahrenheit toggle, explanation bubbles on
+setting names, popup validation, and a Reset button on each card
+that inserts the project's original values without saving until
+Save settings is pressed.
+
+Verified locally and live Dec 11, 2026; 217 tests pass.
+Firmware settings (reading interval, Wi-Fi credentials, LED
+brightness/color, and gateway MAC) remain later work.
 
 ## MQTT topics
 

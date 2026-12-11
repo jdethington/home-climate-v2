@@ -418,3 +418,66 @@ def test_login_page_themed(monkeypatch, tmp_path):
     assert b"<footer>" in resp.data
     assert b'class="card login-card"' in resp.data
 
+
+def test_device_settings_and_forget(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    from database import Database
+    db = Database(dashboard.DB_PATH)
+    mac = "04:B2:47:82:E4:EC"
+    db.get_or_create_device(mac, "indoor1")
+    db.assign_device(mac, 2)  # desk
+    db.insert_reading("indoor1", 21.5, 45.0, None, "1.1.13",
+                      device_id=mac, location_id=2,
+                      ts="2099-01-01T00:00:00+00:00")
+    other_mac = "04:B2:47:96:CF:CC"
+    db.get_or_create_device(other_mac, "outdoor1")
+    db.close()
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/device/settings", environ_base=LAN, json={
+        "mac": mac, "slug": "desk", "location_type": "outdoor", "zone_role": "zone2",
+        "temp_offset_c": -1.5, "display_number": 3})
+    assert resp.status_code == 200
+    sensors = client.get("/api/status", environ_base=LAN).get_json()["sensors"]
+    updated = [x for x in sensors if x["slug"] == "desk"][0]
+    assert updated["temp_offset_c"] == -1.5
+    assert updated["zone_role"] == "zone2"
+    assert updated["type"] == "outdoor"
+    assert updated["display_number"] == 3
+    resp = client.post("/api/device/settings", environ_base=LAN, json={
+        "mac": other_mac, "slug": "back_porch", "location_type": "outdoor", "zone_role": None,
+        "temp_offset_c": 0.0, "display_number": 3})
+    assert resp.status_code == 409
+    resp = client.post(f"/api/forget/{mac}", environ_base=LAN)
+    assert resp.status_code == 200
+    resp = client.post(f"/api/forget/{mac}", environ_base=LAN)
+    assert resp.status_code == 404
+
+
+
+
+def test_system_settings_page_and_api(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    assert client.get("/settings", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS).status_code == 404
+    login(client)
+    assert client.get("/settings", environ_base=LAN).status_code == 200
+    data = client.get("/api/settings", environ_base=LAN).get_json()
+    settings = data["settings"]
+    assert data["defaults"]["recommendation.open_margin_c"] == 2.0
+    settings["recommendation.open_margin_c"] = 2.5
+    settings["ntfy.quiet_start"] = 21
+    resp = client.post("/api/settings", json=settings, environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.get_json()["settings"]["recommendation.open_margin_c"] == 2.5
+
+    settings["recommendation.hold_margin_c"] = 3.0
+    assert client.post("/api/settings", json=settings,
+                       environ_base=LAN).status_code == 400
+    settings["recommendation.hold_margin_c"] = 1.0
+    settings["ntfy.quiet_start"] = 24
+    assert client.post("/api/settings", json=settings,
+                       environ_base=LAN).status_code == 400
+
+    

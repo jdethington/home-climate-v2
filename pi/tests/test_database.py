@@ -72,7 +72,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 9
+    assert db.version == 11
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -98,7 +98,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 9
+    assert db.version == 11
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -142,7 +142,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 9
+    assert db.version == 11
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -357,7 +357,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 9
+    assert db.version == 11
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -398,12 +398,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 9
+    assert db.version == 11
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 9
+    assert db.version == 11
     db.close()
 
 
@@ -730,4 +730,34 @@ def test_get_locations(tmp_path):
     slugs = [loc["slug"] for loc in db.get_locations()]
     assert slugs == ["back_porch", "backdoor", "backyard", "desk",
                      "pantry"]
+
+# --- Temperature offset in the database (issue #60 Phase 3) ---
+
+def test_temp_offset_seed_and_set(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    gw = "04:B2:47:97:E4:34"
+    assert db.get_temp_offset(gw) == 0.0  # unseeded NULL reads 0
+    db.seed_temp_offsets({gw: -4.6})
+    assert db.get_temp_offset(gw) == -4.6
+    assert db.set_temp_offset(gw, 0.0) is True
+    db.seed_temp_offsets({gw: -4.6})  # user-set 0.0 survives
+    assert db.get_temp_offset(gw) == 0.0
+    assert db.set_temp_offset("AA:BB:CC:DD:EE:FF", 1.0) is False
+    assert db.get_temp_offset(None) == 0.0
+    db.close()
+
+
+def test_settings_seed_get_set(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.seed_settings({"recommendation": {"open_margin_c": 3.5},
+                      "ntfy": {"quiet_start": 21}})
+    s = db.get_settings()
+    assert s["recommendation.open_margin_c"] == 3.5
+    assert s["ntfy.quiet_start"] == 21
+    assert s["ntfy.quiet_end"] == 7
+    assert db.set_settings({"recommendation.open_margin_c": 2.5,
+                            "bogus.key": 1}) == ["recommendation.open_margin_c"]
+    db.seed_settings({"recommendation": {"open_margin_c": 9.9}})
+    assert db.get_settings()["recommendation.open_margin_c"] == 2.5
+    db.close()
 

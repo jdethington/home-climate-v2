@@ -23,6 +23,7 @@
           <span id="labelF">°F</span>
         </label>
         <button class="pill" id="exportBtn">Export data</button>
+        <a class="pill" href="/settings">Settings</a>
         <a class="pill" href="/">View page</a>
         <a class="pill" href="/logout">Log out</a>
       </div>
@@ -69,6 +70,12 @@
       <div class="node-cards" id="cards-outdoor" hidden></div>
     </section>
 
+    <section id="otherSection" hidden>
+      <h2>Other nodes</h2>
+      <div class="node-list" id="rows-other"></div>
+      <div class="node-cards" id="cards-other" hidden></div>
+    </section>
+
     <section id="newSection" hidden>
       <h2>New / unassigned devices</h2>
       <div class="node-list" id="newDevices"></div>
@@ -92,21 +99,21 @@
       <form class="settings-form" id="settingsForm">
         <label>Name <input id="fieldName"></label>
         <label>Location
-          <select id="fieldLocation" disabled>
-            {% for loc in locations %}
-            <option value="{{ loc.slug }}">{{ loc.display_name }} ({{ loc.type }})</option>
-            {% endfor %}
-          </select>
-        </label>
+          <select id="fieldLocation">
+            <option value="indoor">Indoor</option>
+            <option value="outdoor">Outdoor</option>
+            <option value="other">Other</option>
+            <option value="none">None</option>
+          </select> </label>
         <label>Zone
-          <select id="fieldZone" disabled>
+          <select id="fieldZone">
             <option value="zone1">Zone 1 (north)</option>
             <option value="zone2">Zone 2 (south)</option>
             <option value="">None</option>
           </select>
         </label>
-        <label>Temperature offset <input id="fieldOffset" disabled inputmode="decimal"></label>
-        <label>Display number (LED) <input id="fieldDisplayNumber" disabled inputmode="numeric"></label>
+        <label>Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
+        <label>Display number (LED) <input id="fieldDisplayNumber" inputmode="numeric"></label>
         <label>Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric" value="5"></label>
       </form>
       <div id="modalInfo"></div>
@@ -114,11 +121,10 @@
         <button class="btn-accent" id="modalSave">Save changes</button>
         <span class="spacer"></span>
         <button class="btn-danger" id="modalRemove">Remove</button>
-        <button class="btn-danger" id="modalForget" disabled>Forget</button>
+        <button class="btn-danger" id="modalForget">Forget</button>
       </div>
-      <p class="phase-note">Location, zone, offset, display number,
-        reading interval, and Forget arrive in Phase 3 with their
-        backend. Name, firmware update, and Remove work now.</p>
+      <p class="phase-note">Reading interval and other firmware
+        settings come later, with the firmware downlink.</p>
     </div>
   </div>
 
@@ -172,7 +178,7 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='admin.js', v=1) }}"></script>
+  <script src="{{ url_for('static', filename='admin.js', v=3) }}"></script>
 </body>
 
 </html>

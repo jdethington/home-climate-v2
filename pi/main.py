@@ -62,6 +62,32 @@ def reading_timestamp(payload):
     ts = datetime.now(timezone.utc) - timedelta(seconds=age)
     return ts.isoformat(timespec="seconds"), age
 
+def refresh_settings(userdata):
+    """Apply database settings live (issue #60 Phase 3).
+
+    Called as readings arrive, so a settings-page change affects
+    the next recommendation. A failed read keeps last good values.
+    """
+    try:
+        s = userdata["db"].get_settings()
+    except Exception as e:
+        print(f"Settings read failed, keeping last good values: {e}", flush=True)
+        return
+    r = userdata["recommender"]
+    r.open_margin = s["recommendation.open_margin_c"]
+    r.hold_margin = s["recommendation.hold_margin_c"]
+    r.dewpoint_margin = s["recommendation.dewpoint_margin_c"]
+    d = userdata["detector"]
+    d.indoor_threshold_c = s["data_quality.suspect_indoor_c"]
+    d.outdoor_threshold_c = s["data_quality.suspect_outdoor_c"]
+    d.nws_threshold_c = s["data_quality.suspect_nws_c"]
+    d.stuck_hours = s["data_quality.suspect_stuck_hours"]
+    d.stuck_tolerance_c = s["data_quality.suspect_stuck_c"]
+    ntfy = userdata.setdefault("ntfy", {})
+    ntfy["enabled"] = s["ntfy.enabled"]
+    ntfy["quiet_start"] = s["ntfy.quiet_start"]
+    ntfy["quiet_end"] = s["ntfy.quiet_end"]
+
 def on_connect(client, userdata, flags, reason_code, properties=None):
     print(f"Connected to broker: {reason_code}")
     for topic in userdata["topics"]:
@@ -111,8 +137,11 @@ def on_message(client, userdata, msg):
         if loc is not None:
             location_type = loc["type"]
             
+    # Offset lives in the database now (issue #60 Phase 3), read
+    # per reading so a settings-modal change applies live.
+    offset = userdata["db"].get_temp_offset(device_id)
     temp_c = apply_calibration(
-        userdata.get("calibration", {}), device_id, payload.get("temp_c"), node_id=node_id
+        {device_id: offset}, device_id, payload.get("temp_c"), node_id=node_id
     )
     humidity = payload.get("humidity")
 
@@ -156,6 +185,7 @@ def on_message(client, userdata, msg):
         ts=ts,
     )
     userdata["db"].clear_node_status(node_id)
+    refresh_settings(userdata)
     userdata["recommender"].update(
         node_id, temp_c, humidity, location_type=location_type
     )    
@@ -303,6 +333,8 @@ def main():
         raise SystemExit(1)
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
+    db.seed_temp_offsets(config.get("calibration", {}))
+    db.seed_settings(config)
     recommender = Recommender(config)
     detector = SuspectDetector(config)
     reading_filter = ReadingFilter(config)
@@ -314,7 +346,7 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None, "calibration": config.get("calibration", {})})
+    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None})
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.

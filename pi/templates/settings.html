@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Home Climate Settings</title>
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=8) }}">
+</head>
+
+<body>
+    <header>
+        <h1>🏠 Home Climate</h1>
+        <p class="sub">System settings</p>
+        <nav>
+            <label class="pill unit-toggle">
+                <span id="labelC">°C</span>
+                <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
+                <span id="labelF">°F</span>
+            </label>
+            <a class="pill" href="/admin">Admin</a>
+            <a class="pill" href="/">View page</a>
+            <a class="pill" href="/logout">Log out</a>
+        </nav>
+    </header>
+
+    <main>
+        <p class="settings-note">Changes apply live when the next sensor reading arrives.</p>
+        <form id="systemSettings">
+            <section class="card settings-card">
+                <div class="settings-card-head">
+                    <h2>Recommendation</h2>
+                    <button class="btn-ghost reset-card" type="button">Reset</button>
+                </div>
+                <div class="settings-grid">
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Open margin: How much cooler outdoors must be than indoors before the recommendation changes to OPEN.">Open
+                            margin</span> (<span class="unit"></span>)
+                        <input data-key="recommendation.open_margin_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Hold margin: Once OPEN, outdoors must stay at least this much cooler or the recommendation changes to CLOSED.">Hold
+                            margin</span> (<span class="unit"></span>)
+                        <input data-key="recommendation.hold_margin_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Dew point margin: Outdoor dew point must be at least this much below indoor dew point to allow OPEN.">Dew
+                            point margin</span> (<span class="unit"></span>)
+                        <input data-key="recommendation.dewpoint_margin_c" data-temp inputmode="decimal"></label>
+                </div>
+            </section>
+
+            <section class="card settings-card">
+                <div class="settings-card-head">
+                    <h2>Suspect sensors</h2>
+                    <button class="btn-ghost reset-card" type="button">Reset</button>
+                </div>
+                <div class="settings-grid">
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Indoor difference: With three or more indoor sensors, flag one that differs from the average of the others by more than this.">
+                            Indoor difference</span> (<span class="unit"></span>)
+                        <input data-key="data_quality.suspect_indoor_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Outdoor difference: Flag the two outdoor sensors when they disagree by more than this.">Outdoor
+                            difference</span> (<span class="unit"></span>)
+                        <input data-key="data_quality.suspect_outdoor_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="National Weather Service difference: When outdoor sensors disagree, this decides whether the National Weather Service temperature clearly supports one sensor.">National
+                            Weather Service difference</span> (<span class="unit"></span>)
+                        <input data-key="data_quality.suspect_nws_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Stuck after (hours): How long a sensor temperature must barely move before it is flagged suspect.">Stuck
+                            after (hours)</span>
+                        <input data-key="data_quality.suspect_stuck_hours" data-int inputmode="numeric"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Stuck movement: Movement larger than this resets the stuck-sensor timer.">Stuck
+                            movement</span> (<span class="unit"></span>)
+                        <input data-key="data_quality.suspect_stuck_c" data-temp inputmode="decimal"></label>
+                </div>
+            </section>
+
+            <section class="card settings-card">
+                <div class="settings-card-head">
+                    <h2>Notifications</h2>
+                    <button class="btn-ghost reset-card" type="button">Reset</button>
+                </div>
+                <div class="settings-grid">
+                    <label class="check-label">
+                        <input type="checkbox" data-key="ntfy.enabled"><span class="setting-name" tabindex="0"
+                            data-help="Notifications enabled: Turn phone notifications on or off.">Notifications
+                            enabled</span> </label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Quiet hours start (0–23): Hour when non-urgent notifications stop, using a 24-hour clock.">Quiet
+                            hours start
+                            (0–23)</span>
+                        <input data-key="ntfy.quiet_start" data-int inputmode="numeric"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Quiet hours end (0–23): Hour when non-urgent notifications may resume, using a 24-hour clock.">Quiet
+                            hours end
+                            (0–23)</span>
+                        <input data-key="ntfy.quiet_end" data-int inputmode="numeric"></label>
+                </div>
+            </section>
+
+            <div class="settings-actions">
+                <button class="btn-accent" type="submit">Save settings</button>
+                <span id="saveStatus" role="status"></span>
+            </div>
+        </form>
+    </main>
+
+    <footer>Home Climate v2</footer>
+    <script src="{{ url_for('static', filename='settings.js', v=4) }}"></script>
+</body>
+
+</html>

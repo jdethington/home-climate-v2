@@ -58,6 +58,21 @@ NODE_MAC = {
 
 GATEWAY_MAC = "04:B2:47:97:E4:34"
 
+# Editable system settings (issue #60 Phase 3): dotted key ->
+# default. Seeded from config.yaml, stored as JSON, applied live.
+SETTING_DEFAULTS = {
+    "recommendation.open_margin_c": 2.0,
+    "recommendation.hold_margin_c": 1.0,
+    "recommendation.dewpoint_margin_c": 1.0,
+    "data_quality.suspect_indoor_c": 4.0,
+    "data_quality.suspect_outdoor_c": 8.0,
+    "data_quality.suspect_nws_c": 10.0,
+    "data_quality.suspect_stuck_hours": 12,
+    "data_quality.suspect_stuck_c": 0.2,
+    "ntfy.enabled": True,
+    "ntfy.quiet_start": 22,
+    "ntfy.quiet_end": 7,
+}
 
 def _migrate_7(conn):
     """Issue #63: locations + devices tables, readings gain device_id
@@ -148,6 +163,16 @@ def _migrate_8(conn):
             "UPDATE devices SET display_number = ? WHERE mac = ? AND display_number IS NULL",
             (i, mac),
         )
+
+def _migrate_10(conn):
+    # Issue #60 Phase 3: per-device temperature offset moves from
+    # config.yaml into the database so the settings modal can edit
+    # it. NULL means "not seeded yet" — main.py seeds NULLs from
+    # the old config calibration on startup, so a user-set 0.0 is
+    # never overwritten.
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()]
+    if "temp_offset_c" not in cols:
+        conn.execute("ALTER TABLE devices ADD COLUMN temp_offset_c REAL")
 
 # Migrations run in order on every startup; each one only runs if the
 # stored version is below its number, so re-running is safe.
@@ -261,6 +286,15 @@ MIGRATIONS = {
             humidity_avg REAL,
             sample_count INTEGER NOT NULL,
             PRIMARY KEY (location_id, date)
+        )""",
+    ],
+
+    10: _migrate_10,
+
+    11: [
+        """CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )""",
     ],
 }
@@ -668,6 +702,113 @@ class Database:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
 
+    def seed_temp_offsets(self, calibration):
+        """Seed NULL temp offsets from the old config calibration
+        (issue #60 Phase 3). Devices not in the config get 0.0.
+        A user-set value (including 0.0) is never touched."""
+        calibration = calibration or {}
+        rows = self.conn.execute(
+            "SELECT mac FROM devices WHERE temp_offset_c IS NULL").fetchall()
+        for (mac,) in rows:
+            self.conn.execute(
+                "UPDATE devices SET temp_offset_c = ? WHERE mac = ?",
+                (float(calibration.get(mac, 0.0)), mac))
+        self.conn.commit()
+
+    def get_temp_offset(self, mac):
+        """The device's temp offset in °C, 0.0 if unknown/unseeded."""
+        if not mac:
+            return 0.0
+        row = self.conn.execute(
+            "SELECT temp_offset_c FROM devices WHERE mac = ?",
+            (mac,)).fetchone()
+        if row is None or row[0] is None:
+            return 0.0
+        return float(row[0])
+
+    def set_temp_offset(self, mac, offset_c):
+        """Set a device's temp offset. True if the device exists."""
+        cur = self.conn.execute(
+            "UPDATE devices SET temp_offset_c = ? WHERE mac = ?",
+            (float(offset_c), mac))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_location_type(self, slug, location_type):
+        """Set indoor/outdoor/other/none for a named location."""
+        cur = self.conn.execute(
+            "UPDATE locations SET type = ? WHERE slug = ?",
+            (location_type, slug))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_zone(self, slug, zone_role):
+        """Set a location's zone (issue #60 Phase 3)."""
+        cur = self.conn.execute(
+            "UPDATE locations SET zone_role = ? WHERE slug = ?",
+            (zone_role or None, slug))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_display_number(self, mac, number):
+        """Set a device's display number with a uniqueness check
+        (issue #60 Phase 3). Returns (ok, error)."""
+        if number is not None:
+            row = self.conn.execute(
+                "SELECT mac FROM devices WHERE display_number = ? AND mac != ?",
+                (number, mac)).fetchone()
+            if row is not None:
+                return False, f"display number {number} is already in use"
+        cur = self.conn.execute(
+            "UPDATE devices SET display_number = ? WHERE mac = ?",
+            (number, mac))
+        self.conn.commit()
+        return (cur.rowcount > 0, None if cur.rowcount else "unknown device")
+
+    def forget_device(self, mac):
+        """Delete a device identity entirely (issue #60 Phase 3).
+        Readings stay logged; if it reports again it is a brand-new
+        unassigned device."""
+        cur = self.conn.execute("DELETE FROM devices WHERE mac = ?", (mac,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def seed_settings(self, config):
+        """Seed missing settings from config.yaml (issue #60 Phase 3)."""
+        config = config or {}
+        for key, default in SETTING_DEFAULTS.items():
+            section, name = key.split(".", 1)
+            value = (config.get(section) or {}).get(name, default)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, json.dumps(value)))
+        self.conn.commit()
+
+    def get_settings(self):
+        """All editable settings, defaults filling any gaps."""
+        out = dict(SETTING_DEFAULTS)
+        for key, value in self.conn.execute("SELECT key, value FROM settings"):
+            if key in out:
+                try:
+                    out[key] = json.loads(value)
+                except ValueError:
+                    pass
+        return out
+
+    def set_settings(self, values):
+        """Save known settings only. Returns the keys saved."""
+        saved = []
+        for key, value in (values or {}).items():
+            if key not in SETTING_DEFAULTS:
+                continue
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value)))
+            saved.append(key)
+        self.conn.commit()
+        return saved
+
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
         Returns True if the slug exists."""
@@ -700,7 +841,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number
+                    d.display_name, d.display_number,d.temp_offset_c
             FROM readings r
             INNER JOIN (
                 SELECT location_id, MAX(ts) AS max_ts
@@ -720,6 +861,7 @@ class Database:
                 "node_id": r[5], "device_mac": r[6], "ts": r[7],
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
                 "fw_version": r[11], "device_name": r[12], "display_number": r[13],
+                "temp_offset_c": r[14] if r[14] is not None else 0.0,
             }
             for r in rows
         ]

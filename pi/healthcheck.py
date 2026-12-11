@@ -403,8 +403,16 @@ def run_check(config, threshold=None, dry_run=False, acknowledge=False, nan_stre
         threshold = health_cfg.get("silence_minutes", 30)
     db = Database(config.get("database", {}).get("path", "homeclimate.db"))
     topic = os.environ.get("NTFY_TOPIC", "")
-    ntfy_cfg = config.get("ntfy", {})
-
+    ntfy_cfg = config.setdefault("ntfy", {})
+    # Quiet hours / enabled live in the database (issue #60 Phase 3);
+    # this runs every 5 minutes, so each run sees current settings.
+    try:
+        s = db.get_settings()
+        ntfy_cfg["enabled"] = s["ntfy.enabled"]
+        ntfy_cfg["quiet_start"] = s["ntfy.quiet_start"]
+        ntfy_cfg["quiet_end"] = s["ntfy.quiet_end"]
+    except Exception as e:
+        print(f"Settings read failed, using config: {e}", flush=True)
     status = check_health(db, threshold, now=now)
     print_status(status, threshold)
     kind, title, message = decide_alert(state, status, now)

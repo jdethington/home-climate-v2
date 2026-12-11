@@ -87,7 +87,7 @@ function applyNodeView() {
   document
     .querySelectorAll("#nodeViewToggle button")
     .forEach((b) => b.classList.toggle("active", b.dataset.view === nodeView));
-  for (const type of ["indoor", "outdoor"]) {
+  for (const type of ["indoor", "outdoor", "other"]) {
     document.getElementById("rows-" + type).hidden = nodeView !== "rows";
     document.getElementById("cards-" + type).hidden = nodeView !== "cards";
   }
@@ -312,13 +312,17 @@ function renderStatus(data) {
   });
   renderAlerts(data);
   renderHealth(data);
-  for (const type of ["indoor", "outdoor"]) {
+  for (const type of ["indoor", "outdoor", "other"]) {
     const rowsEl = document.getElementById("rows-" + type);
     const cardsEl = document.getElementById("cards-" + type);
     rowsEl.innerHTML = "";
     cardsEl.innerHTML = "";
     (data.sensors || [])
-      .filter((s) => s.type === type)
+      .filter((s) =>
+        type === "other"
+          ? !["indoor", "outdoor"].includes(s.type)
+          : s.type === type,
+      )
       .sort(
         (a, b) =>
           isStale(a) - isStale(b) ||
@@ -329,6 +333,9 @@ function renderStatus(data) {
         cardsEl.appendChild(nodeCard(s, data));
       });
   }
+  document.getElementById("otherSection").hidden = !(data.sensors || []).some(
+    (s) => !["indoor", "outdoor"].includes(s.type),
+  );
   renderNewDevices(data);
   if (modalSensor) {
     const fresh = (data.sensors || []).find((s) => s.slug === modalSensor.slug);
@@ -398,9 +405,14 @@ async function openNodeModal(s) {
   document.getElementById("modalTitle").textContent =
     s.display_name + " settings";
   document.getElementById("fieldName").value = s.display_name;
-  document.getElementById("fieldLocation").value = s.slug;
+  document.getElementById("fieldLocation").value = s.type;
   document.getElementById("fieldZone").value = s.zone_role || "";
-  document.getElementById("fieldOffset").value = "0.0";
+  // Offset is stored in °C; show it in the current unit
+  // (a difference, so °F is x1.8 with no +32).
+  const offsetC = s.temp_offset_c || 0;
+  document.getElementById("fieldOffset").value = (
+    unit === "F" ? (offsetC * 9) / 5 : offsetC
+  ).toFixed(1);
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
   fillModalInfo(s);
@@ -588,23 +600,65 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
     alert("Name is required.");
     return;
   }
-  if (name === modalSensor.display_name) {
-    closeNodeModal();
+  const offsetShown = parseFloat(document.getElementById("fieldOffset").value);
+  if (Number.isNaN(offsetShown)) {
+    alert("Temperature offset must be a number.");
     return;
   }
+  const numberRaw = document.getElementById("fieldDisplayNumber").value.trim();
   e.target.disabled = true;
   try {
-    const res = await fetch("/api/location/name", {
+    if (name !== modalSensor.display_name) {
+      const res = await fetch("/api/location/name", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: modalSensor.slug, display_name: name }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || "rename failed");
+    }
+    const res = await fetch("/api/device/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug: modalSensor.slug, display_name: name }),
+      body: JSON.stringify({
+        mac: modalSensor.device_mac,
+        slug: modalSensor.slug,
+        location_type: document.getElementById("fieldLocation").value,
+        zone_role: document.getElementById("fieldZone").value || null,
+        temp_offset_c: unit === "F" ? (offsetShown * 5) / 9 : offsetShown,
+        display_number: numberRaw === "" ? null : parseInt(numberRaw, 10),
+      }),
     });
     const data = await res.json();
-    if (!data.ok) throw new Error(data.error || "rename failed");
+    if (!data.ok) throw new Error(data.error || "settings failed");
     closeNodeModal();
     await loadStatus();
   } catch (err) {
     alert(`Save failed: ${err.message}`);
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
+document.getElementById("modalForget").addEventListener("click", async (e) => {
+  if (!modalSensor) return;
+  if (
+    !confirm(
+      `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`,
+    )
+  )
+    return;
+  e.target.disabled = true;
+  try {
+    const res = await fetch(`/api/forget/${modalSensor.device_mac}`, {
+      method: "POST",
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "forget failed");
+    closeNodeModal();
+    await loadStatus();
+  } catch (err) {
+    alert(`Forget failed: ${err.message}`);
   } finally {
     e.target.disabled = false;
   }
