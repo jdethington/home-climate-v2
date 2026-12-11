@@ -370,3 +370,51 @@ def test_api_view_history(monkeypatch, tmp_path):
                           environ_base=TUNNEL, headers=TUNNEL_HEADERS)
         assert resp.status_code == 400, query
 
+# --- Admin console (issue #60, Phase 2) ---
+
+def test_admin_page_links_assets(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.get("/admin", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b"/static/style.css" in resp.data
+    assert b"/static/admin.js" in resp.data
+    assert b'id="nodeModal"' in resp.data
+    assert b'id="exportModal"' in resp.data
+    assert b"<header>" in resp.data
+    assert b"<main>" in resp.data
+    assert b"<footer>" in resp.data
+
+
+def test_rename_location(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/location/name", environ_base=LAN,
+                       json={"slug": "desk", "display_name": "Office"})
+    assert resp.status_code == 200
+    resp = client.get("/api/view", environ_base=LAN)
+    names = [s["display_name"] for s in resp.get_json()["sensors"]]
+    assert "Office" in names
+    resp = client.post("/api/location/name", environ_base=LAN,
+                       json={"slug": "attic", "display_name": "X"})
+    assert resp.status_code == 404
+    resp = client.post("/api/location/name", environ_base=TUNNEL,
+                       headers=TUNNEL_HEADERS,
+                       json={"slug": "desk", "display_name": "X"})
+    assert resp.status_code == 404
+
+
+def test_login_page_themed(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/login", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b"/static/style.css" in resp.data
+    assert b"/static/favicon.svg" in resp.data
+    assert b"<header>" in resp.data
+    assert b"<main>" in resp.data
+    assert b"<footer>" in resp.data
+    assert b'class="card login-card"' in resp.data
+

@@ -1,7 +1,8 @@
 # Dashboard overhaul (#60) — design
 
-**Status: phased. Phase 1 (public view) implemented Dec 10, 2026.
-Admin redesign and settings page to be designed with Jacob.**
+**Status: phased. Phase 1 (public view) and Phase 2 (admin
+console + login) implemented Dec 10, 2026. Settings backend
+(Phase 3) to be designed with Jacob.**
 
 Modules delivered as snippets at Jacob's "ready"; he types the
 code. Docs + Pull Request (PR) after live tests pass, referencing
@@ -52,6 +53,32 @@ sensors carry their slug. Same trimmed-public-surface rule as
 #58: no Media Access Control (MAC) addresses, firmware, or
 health state.
 
+**D6. Admin is a console, not a view page (Jacob, Dec 10, 2026).**
+Health and settings only: no graph cards, no averages, no
+Update Now (a page refresh does the same). Semantic
+`header`/`main`/`footer` on all pages; `view.html` adopts it
+next time it is touched. Recommendation is one line above
+System health, reasons in a click-opened modal. Health summary
+stat cards, compact node rows (status dot, meta line, temp,
+last seen) with a persisted Rows/Cards toggle, new/unassigned
+devices as rows with an Assign modal, Export data as a header
+button opening the download modal, mobile nav behind a ☰ at
+the top-right of the header.
+
+**D7. Node settings modal.** Row click or ⚙ opens it. Everything
+renders now, wired as backend lands: name (new admin-only
+`POST /api/location/name`), firmware update on the Firmware
+line, Remove, 24h graph behind a button (modal capped at 90vh
+and scrolls), and info rows work in Phase 2. Location, zone,
+temperature offset, display number, reading interval, and
+Forget are disabled with a Phase 3 note. Gateway update button
+arrives with #57.
+
+**D8. Login + favicon.** Login adopts the shared stylesheet and
+semantic structure, with a Show/Hide password toggle
+(`login.js`). Favicon is transparent; `/favicon.ico` serves the
+same SVG so the browser's default request does not 404.
+
 ## Phase 1 verification
 
 - 210 tests pass, including static asset serving via tunnel,
@@ -61,12 +88,24 @@ health state.
   Network (LAN) — layout breakpoints, toggles, modal, landscape
   rotation, favicon, Admin pill gating unchanged.
 
+## Phase 2 verification
+
+- 213 tests pass, including admin asset/semantic markup,
+  location rename (including tunnel 404), and the themed login
+  page.
+- Live Dec 10, 2026 on the LAN: health stats, rows/cards
+  toggle, hamburger mobile-only, settings modal fits and
+  scrolls, graph on tap, export modal, reasons modal, login
+  theme and Show/Hide password. Firmware-line update button
+  untested live — all nodes up to date; first real test is the
+  next firmware publish.
+
 ## Later phases (to design with Jacob)
 
-- Admin pages redesign on the shared stylesheet: status cards,
-  alerts/health, new-device pairing, unassigned devices, export
-  form, login page.
-- Settings page: Pi thresholds/quiet hours, LED brightness and
-  color, node/gateway Wi-Fi credentials, assign-device UI (the
-  #63 gap), calibration offsets. Gateway Media Access Control
-  (MAC) change is high-risk; recovery is button pairing.
+- Phase 3 settings backend: temperature offset (calibration
+  moves from `config.yaml` into the database), location/zone
+  change, display number, reading interval, Forget, Pi
+  thresholds/quiet hours, LED brightness and color,
+  node/gateway Wi-Fi credentials, assign-device UI (the #63
+  gap). Gateway MAC change is high-risk; recovery is button
+  pairing.
