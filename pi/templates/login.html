@@ -5,51 +5,38 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Home Climate — Admin login</title>
-    <style>
-        body {
-            font-family: system-ui, sans-serif;
-            max-width: 400px;
-            margin: 4rem auto;
-            padding: 1rem;
-        }
-
-        .error {
-            color: #b00;
-        }
-
-        label {
-            display: block;
-            margin-bottom: 0.25rem;
-        }
-
-        input {
-            font-size: 1rem;
-            padding: 0.5rem;
-            width: 100%;
-            box-sizing: border-box;
-            margin-bottom: 1rem;
-        }
-
-        button {
-            font-size: 1rem;
-            padding: 0.5rem 1rem;
-        }
-    </style>
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=3) }}">
 </head>
 
 <body>
-    <h1>Home Climate admin</h1>
-    {% if disabled %}
-    <p class="error">Admin login is disabled: the dashboard password
-        is not configured on the Pi yet.</p>
-    {% else %}
-    {% if error %}<p class="error">{{ error }}</p>{% endif %}
-    <form method="post" action="/login">
-        <label for="password">Password</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" autofocus required>
-        <button type="submit">Log in</button>
-    </form>
-    {% endif %}
+    <header>
+        <h1>🏠 Home Climate</h1>
+        <p class="sub">Admin login</p>
+    </header>
+
+    <main>
+        <div class="card login-card">
+            {% if disabled %}
+            <p class="error">Admin login is disabled: the dashboard
+                password is not configured on the Pi yet.</p>
+            {% else %}
+            {% if error %}<p class="error">{{ error }}</p>{% endif %}
+            <form method="post" action="/login">
+                <label for="password">Password
+                    <span class="password-field">
+                        <input type="password" id="password" name="password" autocomplete="current-password" autofocus
+                            required>
+                        <button type="button" id="togglePassword" aria-label="Show password">Show</button>
+                    </span>
+                </label> <button class="btn-accent" type="submit">Log in</button>
+            </form>
+            {% endif %}
+        </div>
+    </main>
+
+    <footer>Home Climate v2</footer>
+    <script src="{{ url_for('static', filename='login.js', v=1) }}"></script>
 </body>
 
 </html>

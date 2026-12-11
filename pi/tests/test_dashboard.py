@@ -405,3 +405,16 @@ def test_rename_location(monkeypatch, tmp_path):
                        json={"slug": "desk", "display_name": "X"})
     assert resp.status_code == 404
 
+
+def test_login_page_themed(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    resp = client.get("/login", environ_base=LAN)
+    assert resp.status_code == 200
+    assert b"/static/style.css" in resp.data
+    assert b"/static/favicon.svg" in resp.data
+    assert b"<header>" in resp.data
+    assert b"<main>" in resp.data
+    assert b"<footer>" in resp.data
+    assert b'class="card login-card"' in resp.data
+

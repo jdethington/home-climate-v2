@@ -732,3 +732,54 @@ select:disabled {
     display: none;
   }
 }
+
+/* Login page (issue #60, Phase 2) */
+.login-card {
+  max-width: 380px;
+  margin: 2rem auto 0;
+}
+.login-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.login-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.error {
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid var(--closed);
+  color: var(--closed);
+  border-radius: 8px;
+  padding: 0.6rem 0.85rem;
+  margin-bottom: 1rem;
+  font-size: 0.95rem;
+}
+
+.password-field {
+  position: relative;
+  display: flex;
+}
+.password-field input {
+  flex: 1;
+  padding-right: 4.5rem;
+}
+.password-field button {
+  position: absolute;
+  right: 0.35rem;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 0.85rem;
+  padding: 0.25rem 0.5rem;
+  cursor: pointer;
+}
+.password-field button:hover {
+  color: var(--text);
+}
