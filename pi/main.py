@@ -111,8 +111,11 @@ def on_message(client, userdata, msg):
         if loc is not None:
             location_type = loc["type"]
             
+    # Offset lives in the database now (issue #60 Phase 3), read
+    # per reading so a settings-modal change applies live.
+    offset = userdata["db"].get_temp_offset(device_id)
     temp_c = apply_calibration(
-        userdata.get("calibration", {}), device_id, payload.get("temp_c"), node_id=node_id
+        {device_id: offset}, device_id, payload.get("temp_c"), node_id=node_id
     )
     humidity = payload.get("humidity")
 
@@ -303,6 +306,7 @@ def main():
         raise SystemExit(1)
     mqtt_config = config["mqtt"]
     db = Database(config["database"]["path"])
+    db.seed_temp_offsets(config.get("calibration", {}))
     recommender = Recommender(config)
     detector = SuspectDetector(config)
     reading_filter = ReadingFilter(config)
@@ -314,7 +318,7 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None, "calibration": config.get("calibration", {})})
+    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None})
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.

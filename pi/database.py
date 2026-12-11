@@ -149,6 +149,16 @@ def _migrate_8(conn):
             (i, mac),
         )
 
+def _migrate_10(conn):
+    # Issue #60 Phase 3: per-device temperature offset moves from
+    # config.yaml into the database so the settings modal can edit
+    # it. NULL means "not seeded yet" — main.py seeds NULLs from
+    # the old config calibration on startup, so a user-set 0.0 is
+    # never overwritten.
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()]
+    if "temp_offset_c" not in cols:
+        conn.execute("ALTER TABLE devices ADD COLUMN temp_offset_c REAL")
+
 # Migrations run in order on every startup; each one only runs if the
 # stored version is below its number, so re-running is safe.
 MIGRATIONS = {
@@ -263,6 +273,8 @@ MIGRATIONS = {
             PRIMARY KEY (location_id, date)
         )""",
     ],
+
+    10: _migrate_10,
 }
 
 def _now_iso():
@@ -667,6 +679,39 @@ class Database:
         if row is None:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
+
+    def seed_temp_offsets(self, calibration):
+        """Seed NULL temp offsets from the old config calibration
+        (issue #60 Phase 3). Devices not in the config get 0.0.
+        A user-set value (including 0.0) is never touched."""
+        calibration = calibration or {}
+        rows = self.conn.execute(
+            "SELECT mac FROM devices WHERE temp_offset_c IS NULL").fetchall()
+        for (mac,) in rows:
+            self.conn.execute(
+                "UPDATE devices SET temp_offset_c = ? WHERE mac = ?",
+                (float(calibration.get(mac, 0.0)), mac))
+        self.conn.commit()
+
+    def get_temp_offset(self, mac):
+        """The device's temp offset in °C, 0.0 if unknown/unseeded."""
+        if not mac:
+            return 0.0
+        row = self.conn.execute(
+            "SELECT temp_offset_c FROM devices WHERE mac = ?",
+            (mac,)).fetchone()
+        if row is None or row[0] is None:
+            return 0.0
+        return float(row[0])
+
+    def set_temp_offset(self, mac, offset_c):
+        """Set a device's temp offset. True if the device exists."""
+        cur = self.conn.execute(
+            "UPDATE devices SET temp_offset_c = ? WHERE mac = ?",
+            (float(offset_c), mac))
+        self.conn.commit()
+        return cur.rowcount > 0
+
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
