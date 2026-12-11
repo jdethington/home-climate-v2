@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include "espnow.h" // espnowSend() - forward cmd messages to nodes
 #include "leds.h"
+#include "ota.h" // queueGatewayUpdate() - Pi-triggered update (#57)
 
 #define BROKER_IP "192.168.0.104"
 #define BROKER_PORT 1883
@@ -35,22 +36,32 @@ static void onMqttMessage(char *topic, byte *payload, unsigned int length)
 
     if (t == GW_CMD_TOPIC)
     {
-        char buf[128];
+        char buf[192];
         unsigned int n = length < sizeof(buf) - 1 ? length : sizeof(buf) - 1;
         memcpy(buf, payload, n);
         buf[n] = '\0';
         JsonDocument doc;
+
         if (deserializeJson(doc, buf))
         {
             Serial.println("GWCMD: bad JSON, ignored");
             return;
         }
-        const char *forgetId = doc["forget"];
-        if (forgetId == nullptr || forgetId[0] == '\0')
+
+        if (doc["ota"] | false)
         {
-            Serial.println("GWCMD: no \"forget\" key, ignored");
+            queueGatewayUpdate(doc["url"], doc["version"]);
             return;
         }
+
+        const char *forgetId = doc["forget"];
+
+        if (forgetId == nullptr || forgetId[0] == '\0')
+        {
+            Serial.println("GWCMD: no known key, ignored");
+            return;
+        }
+
         ledsForgetNode(forgetId);
         return;
     }
