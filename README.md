@@ -586,8 +586,30 @@ only), and `/api/view` sensors now carry their slug. Everything
 else about the public surface is unchanged from #58.
 
 Verified live on phone and desktop through the tunnel and LAN.
-210 tests pass. Admin redesign and the settings page are the
-next phases.
+210 tests pass.
+
+Phase 2 (Dec 2026) rebuilt the admin page as a health/settings
+console, not a second view page: no graph cards, no Update Now
+button (a page refresh does the same), and the semantic
+`header`/`main`/`footer` structure. Alerts and system-silent
+banners stay on top, the recommendation is one line (click the
+verdict for the reasons modal), then a system-health summary
+(nodes reporting, suspect, stuck/silent, firmware updates,
+gateway firmware). Nodes are compact rows grouped
+Indoor/Outdoor with a status dot, switchable to cards; clicking
+a row opens a settings modal with a 24h graph behind a button,
+name change, firmware update on the Firmware line, and Remove.
+Location, zone, temperature offset, display number, reading
+interval, and Forget render disabled with a Phase 3 note.
+New/unassigned devices are rows with an Assign button. Export
+data is a header button opening a download modal; mobile nav
+collapses behind a ☰ at the top-right. The login page adopted
+the shared theme, with a Show/Hide password toggle. The favicon
+is transparent, and `/favicon.ico` serves the same SVG.
+
+Verified live on the LAN Dec 10, 2026; 213 tests pass. The
+Firmware-line update button could not be checked live because
+all nodes are up to date. Settings backend (Phase 3) is next.
 
 ## MQTT topics
 
