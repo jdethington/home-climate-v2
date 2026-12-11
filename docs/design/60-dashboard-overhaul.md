@@ -1,8 +1,9 @@
 # Dashboard overhaul (#60) — design
 
 **Status: phased. Phase 1 (public view) and Phase 2 (admin
-console + login) implemented Dec 10, 2026. Settings backend
-(Phase 3) to be designed with Jacob.**
+console + login) implemented Dec 10, 2026. Phase 3 (Pi settings
+backend and system settings page) implemented Dec 11, 2026.
+Firmware-downlink settings remain later work.**
 
 Modules delivered as snippets at Jacob's "ready"; he types the
 code. Docs + Pull Request (PR) after live tests pass, referencing
@@ -79,6 +80,39 @@ semantic structure, with a Show/Hide password toggle
 (`login.js`). Favicon is transparent; `/favicon.ico` serves the
 same SVG so the browser's default request does not 404.
 
+**D9. Phase 3 is Pi-only.** Reading interval, node/gateway Wi-Fi
+credentials, LED brightness/color, and gateway MAC need a
+firmware downlink and carry sleeping-node, lockout, or recovery
+risks. They are later work, likely alongside #57; the reading
+interval field stays disabled with a later-firmware note.
+
+**D10. Node settings.** Temperature offset lives in
+`devices.temp_offset_c`. NULL means unseeded; startup seeds it
+from the old `config.yaml` calibration or 0.0, so the gateway's
+-4.6°C correction survives and a later user-set 0.0 is never
+overwritten. The offset is read for every reading. Display
+numbers are editable with a uniqueness check. Forget deletes the
+device identity while readings stay logged.
+
+**D11. Location is a type (Jacob, Dec 10, 2026).** Name is the
+place name, such as Desk. Location is Indoor, Outdoor, Other, or
+None, stored as `locations.type`. Moving a sensor between groups
+keeps its name and history. Other and None appear in the admin
+Other nodes section and feed no average or recommendation; the
+recommender drops prior group membership when the type changes.
+
+**D12. Live system settings.** A database `settings` table holds
+recommendation margins, suspect-sensor thresholds, notifications
+enabled, and quiet hours, seeded from `config.yaml` without
+overwriting saved values. `main.py` re-reads settings as readings
+arrive and keeps last good values if a read fails (Jacob: "live
+so it never feels broken"). The health checker reads notification
+settings on each run. The settings page validates ranges and
+hold margin no larger than open margin, displays temperature
+differences in the shared Celsius/Fahrenheit choice, explains
+settings in hover/focus bubbles, and can reset each card to the
+project's original values before saving.
+
 ## Phase 1 verification
 
 - 210 tests pass, including static asset serving via tunnel,
@@ -100,12 +134,20 @@ same SVG so the browser's default request does not 404.
   untested live — all nodes up to date; first real test is the
   next firmware publish.
 
-## Later phases (to design with Jacob)
+## Phase 3 verification
 
-- Phase 3 settings backend: temperature offset (calibration
-  moves from `config.yaml` into the database), location/zone
-  change, display number, reading interval, Forget, Pi
-  thresholds/quiet hours, LED brightness and color,
-  node/gateway Wi-Fi credentials, assign-device UI (the #63
-  gap). Gateway MAC change is high-risk; recovery is button
-  pairing.
+- 217 tests pass, including offset seeding, node settings and
+  Forget, settings seeding without overwriting saved values, and
+  system-settings access, defaults, and validation.
+- Local and live Dec 11, 2026: gateway reading remained
+  corrected, node modal values loaded, quiet-hour changes
+  persisted and were restored, invalid hold margin produced a
+  popup, unit toggle and Celsius formatting worked, help bubbles
+  appeared, and card Reset inserted only that card's original
+  values without saving.
+
+## Later work
+
+- Firmware-downlink settings: reading interval, node/gateway
+  Wi-Fi credentials, LED brightness and color, and gateway MAC.
+  Gateway MAC change is high-risk; recovery is button pairing.
