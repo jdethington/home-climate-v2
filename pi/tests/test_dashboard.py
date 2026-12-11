@@ -463,7 +463,9 @@ def test_system_settings_page_and_api(monkeypatch, tmp_path):
                       headers=TUNNEL_HEADERS).status_code == 404
     login(client)
     assert client.get("/settings", environ_base=LAN).status_code == 200
-    settings = client.get("/api/settings", environ_base=LAN).get_json()["settings"]
+    data = client.get("/api/settings", environ_base=LAN).get_json()
+    settings = data["settings"]
+    assert data["defaults"]["recommendation.open_margin_c"] == 2.0
     settings["recommendation.open_margin_c"] = 2.5
     settings["ntfy.quiet_start"] = 21
     resp = client.post("/api/settings", json=settings, environ_base=LAN)

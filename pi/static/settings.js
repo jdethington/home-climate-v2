@@ -3,28 +3,54 @@
 // System settings page (issue #60 Phase 3). Temperature settings
 // are differences stored in Celsius: Fahrenheit is Celsius * 1.8,
 // with no +32.
-const unit = localStorage.getItem("homeclimate-unit") || "F";
-document.querySelectorAll(".unit").forEach((el) => {
-  el.textContent = "°" + unit;
-});
+let defaults = {};
+let unit = localStorage.getItem("homeclimate-unit") || "F";
+
+function applyUnit() {
+  document.querySelectorAll(".unit").forEach((el) => {
+    el.textContent = "°" + unit;
+  });
+  document.getElementById("unitSwitch").checked = unit === "F";
+  document.getElementById("labelC").classList.toggle("active", unit === "C");
+  document.getElementById("labelF").classList.toggle("active", unit === "F");
+}
+
+function formatTemp(value) {
+  return value.toFixed(2).replace(/\.?0+$/, "");
+}
 
 function fields() {
   return [...document.querySelectorAll("[data-key]")];
 }
 
-async function loadSettings() {
-  const data = await (await fetch("/api/settings")).json();
-  for (const field of fields()) {
-    const value = data.settings[field.dataset.key];
-    if (field.type === "checkbox") {
-      field.checked = Boolean(value);
-    } else if (field.hasAttribute("data-temp") && unit === "F") {
-      field.value = (value * 1.8).toFixed(2).replace(/\.?0+$/, "");
-    } else {
-      field.value = value;
-    }
+function showValue(field, value) {
+  if (field.type === "checkbox") {
+    field.checked = Boolean(value);
+  } else if (field.hasAttribute("data-temp")) {
+    field.value = formatTemp(unit === "F" ? value * 1.8 : value);
+  } else {
+    field.value = value;
   }
 }
+
+async function loadSettings() {
+  const data = await (await fetch("/api/settings")).json();
+  defaults = data.defaults || {};
+  for (const field of fields()) {
+    showValue(field, data.settings[field.dataset.key]);
+  }
+}
+
+document.querySelectorAll(".reset-card").forEach((button) => {
+  button.addEventListener("click", () => {
+    const card = button.closest(".settings-card");
+    card.querySelectorAll("[data-key]").forEach((field) => {
+      showValue(field, defaults[field.dataset.key]);
+    });
+    document.getElementById("saveStatus").textContent =
+      "Original values inserted — Save settings to apply.";
+  });
+});
 
 document
   .getElementById("systemSettings")
@@ -68,4 +94,20 @@ document
     }
   });
 
+document.getElementById("unitSwitch").addEventListener("change", (e) => {
+  const newUnit = e.target.checked ? "F" : "C";
+  if (newUnit === unit) return;
+  for (const field of fields()) {
+    if (!field.hasAttribute("data-temp") || field.value.trim() === "") continue;
+    const value = Number(field.value);
+    if (!Number.isNaN(value)) {
+      field.value = formatTemp(newUnit === "F" ? value * 1.8 : (value * 5) / 9);
+    }
+  }
+  unit = newUnit;
+  localStorage.setItem("homeclimate-unit", unit);
+  applyUnit();
+});
+
+applyUnit();
 loadSettings();

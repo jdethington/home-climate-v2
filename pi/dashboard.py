@@ -270,8 +270,8 @@ def system_settings():
     try:
         db.seed_settings(config)
         if request.method == "GET":
-            return jsonify({"ok": True, "settings": db.get_settings()})
-
+            return jsonify({"ok": True, "settings": db.get_settings(),
+                            "defaults": SETTING_DEFAULTS})
         data = request.get_json(silent=True) or {}
         if set(data) != set(SETTING_DEFAULTS):
             return jsonify({"ok": False,
