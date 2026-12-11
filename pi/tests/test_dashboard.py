@@ -454,3 +454,28 @@ def test_device_settings_and_forget(monkeypatch, tmp_path):
     assert resp.status_code == 404
 
 
+
+
+def test_system_settings_page_and_api(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    assert client.get("/settings", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS).status_code == 404
+    login(client)
+    assert client.get("/settings", environ_base=LAN).status_code == 200
+    settings = client.get("/api/settings", environ_base=LAN).get_json()["settings"]
+    settings["recommendation.open_margin_c"] = 2.5
+    settings["ntfy.quiet_start"] = 21
+    resp = client.post("/api/settings", json=settings, environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.get_json()["settings"]["recommendation.open_margin_c"] == 2.5
+
+    settings["recommendation.hold_margin_c"] = 3.0
+    assert client.post("/api/settings", json=settings,
+                       environ_base=LAN).status_code == 400
+    settings["recommendation.hold_margin_c"] = 1.0
+    settings["ntfy.quiet_start"] = 24
+    assert client.post("/api/settings", json=settings,
+                       environ_base=LAN).status_code == 400
+
+    

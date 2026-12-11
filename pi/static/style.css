@@ -783,3 +783,46 @@ select:disabled {
 .password-field button:hover {
   color: var(--text);
 }
+
+/* System settings (issue #60, Phase 3) */
+.settings-note {
+  color: var(--muted);
+  margin-bottom: 1rem;
+}
+.settings-card {
+  margin-bottom: 1rem;
+}
+.settings-card h2 {
+  margin-bottom: 1rem;
+}
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 1rem;
+}
+.settings-grid label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.settings-grid label input:not([type="checkbox"]) {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  box-sizing: border-box;
+}
+.settings-grid .check-label {
+  display: flex;
+  align-items: center;
+  color: var(--text);
+  font-size: 0.95rem;
+}
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+#saveStatus {
+  color: var(--open);
+}

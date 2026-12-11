@@ -28,7 +28,7 @@ from functools import wraps
 
 from flask import Flask, Response, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
 from werkzeug.security import check_password_hash
-from database import Database, EXPORT_COLUMNS
+from database import Database, EXPORT_COLUMNS, SETTING_DEFAULTS
 from paho.mqtt import publish as mqtt_publish
 
 
@@ -235,6 +235,70 @@ def admin():
         "index.html", locations=locations,
         export_from=(today - timedelta(days=30)).isoformat(),
         export_to=today.isoformat())
+
+# Editable setting ranges (issue #60 Phase 3). Temperatures are
+# Celsius differences, as stored.
+SETTING_RANGES = {
+    "recommendation.open_margin_c": (0, 10),
+    "recommendation.hold_margin_c": (0, 10),
+    "recommendation.dewpoint_margin_c": (0, 10),
+    "data_quality.suspect_indoor_c": (0.1, 30),
+    "data_quality.suspect_outdoor_c": (0.1, 30),
+    "data_quality.suspect_nws_c": (0.1, 30),
+    "data_quality.suspect_stuck_hours": (1, 168),
+    "data_quality.suspect_stuck_c": (0, 5),
+    "ntfy.quiet_start": (0, 23),
+    "ntfy.quiet_end": (0, 23),
+}
+SETTING_INTEGERS = {
+    "data_quality.suspect_stuck_hours",
+    "ntfy.quiet_start",
+    "ntfy.quiet_end",
+}
+
+
+@app.route("/settings")
+@require_admin()
+def settings_page():
+    return render_template("settings.html")
+
+@app.route("/api/settings", methods=["GET", "POST"])
+@require_admin(api=True)
+def system_settings():
+    """Read or save editable system settings (issue #60 Phase 3)."""
+    db = Database(DB_PATH)
+    try:
+        db.seed_settings(config)
+        if request.method == "GET":
+            return jsonify({"ok": True, "settings": db.get_settings()})
+
+        data = request.get_json(silent=True) or {}
+        if set(data) != set(SETTING_DEFAULTS):
+            return jsonify({"ok": False,
+                            "error": "all settings are required"}), 400
+        if not isinstance(data["ntfy.enabled"], bool):
+            return jsonify({"ok": False,
+                            "error": "notifications enabled must be true or false"}), 400
+        for key, (low, high) in SETTING_RANGES.items():
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return jsonify({"ok": False,
+                                "error": f"{key} must be a number"}), 400
+            if key in SETTING_INTEGERS and not float(value).is_integer():
+                return jsonify({"ok": False,
+                                "error": f"{key} must be a whole number"}), 400
+            if not low <= value <= high:
+                return jsonify({"ok": False,
+                                "error": f"{key} must be between {low} and {high}"}), 400
+            if key in SETTING_INTEGERS:
+                data[key] = int(value)
+        if data["recommendation.hold_margin_c"] > data["recommendation.open_margin_c"]:
+            return jsonify({"ok": False,
+                            "error": "hold margin cannot be larger than open margin"}), 400
+        db.set_settings(data)
+        return jsonify({"ok": True, "settings": db.get_settings()})
+    finally:
+        db.close()
 
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
