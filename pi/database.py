@@ -297,6 +297,20 @@ MIGRATIONS = {
             value TEXT NOT NULL
         )""",
     ],
+
+    12: [
+        # Node updates requested while the gateway itself is updating
+        # (issue #57). The gateway cannot receive commands then, so
+        # the Pi holds one request per node until indoor0 reports the
+        # target gateway firmware.
+        """CREATE TABLE IF NOT EXISTS pending_node_updates (
+            node_id TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            node_version TEXT NOT NULL,
+            gateway_version TEXT NOT NULL,
+            requested_at TEXT NOT NULL
+        )""",
+    ],
 }
 
 def _now_iso():
@@ -437,6 +451,32 @@ class Database:
             {"node_id": r[0], "status": r[1], "ip": r[2], "ts": r[3]}
             for r in rows
         ]
+
+    def queue_node_update(self, node_id, url, node_version, gateway_version):
+        self.conn.execute(
+            """INSERT OR REPLACE INTO pending_node_updates
+            (node_id, url, node_version, gateway_version, requested_at)
+            VALUES (?, ?, ?, ?, ?)""",
+            (node_id, url, node_version, gateway_version, _now_iso()),
+        )
+        self.conn.commit()
+
+    def get_pending_node_updates(self):
+        rows = self.conn.execute(
+            """SELECT node_id, url, node_version, gateway_version,
+                    requested_at
+            FROM pending_node_updates ORDER BY node_id"""
+        ).fetchall()
+        return [
+            {"node_id": r[0], "url": r[1], "node_version": r[2],
+            "gateway_version": r[3], "requested_at": r[4]}
+            for r in rows
+        ]
+
+    def clear_pending_node_update(self, node_id):
+        self.conn.execute(
+            "DELETE FROM pending_node_updates WHERE node_id = ?", (node_id,))
+        self.conn.commit()
 
     def get_last_seen(self):
         """Latest reading timestamp per node: {node_id: ts}."""

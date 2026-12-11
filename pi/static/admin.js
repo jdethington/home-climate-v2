@@ -381,6 +381,9 @@ function fillModalInfo(s) {
     ? freshStatus(s.node_id, data.node_status)
     : null;
   const pending = pendingUpdates.has(s.node_id);
+  const queued = (data.pending_node_updates || []).some(
+    (x) => x.node_id === s.node_id,
+  );
   const updateButton = `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
   let fwHtml;
 
@@ -390,6 +393,8 @@ function fillModalInfo(s) {
     fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
   else if (gatewayStatus && gatewayStatus.status === "ota_failed" && target)
     fwHtml = `${s.fw_version} — update failed ` + updateButton;
+  else if (queued)
+    fwHtml = `${s.fw_version} — Gateway update in progress. Node will update on completion.`;
   else if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
   else if (pending)
     fwHtml = isGateway

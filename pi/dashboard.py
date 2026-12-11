@@ -423,6 +423,7 @@ def api_status():
         verdict, reasons = db.get_latest_recommendation()
         alerts = db.get_nws_alerts()
         node_status = db.get_node_status()
+        pending_node_updates = db.get_pending_node_updates()
         manifest = load_manifest()
         latest_fw = manifest["version"] if manifest else None
         gateway_manifest = load_manifest("gateway-version.json")
@@ -447,7 +448,7 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()
@@ -556,6 +557,30 @@ def update_node(node_id):
         return jsonify({"ok": False, "error": "no firmware published"}), 503
     base_url = config.get("firmware", {}).get("base_url", "").rstrip("/")
     url = f"{base_url}/{manifest['file']}"
+    # The gateway cannot receive node commands while downloading its
+    # own firmware. Hold the request on the Pi; main.py sends it when
+    # indoor0 reports the target gateway version (issue #57).
+    db = Database(DB_PATH)
+    try:
+        gateway_status = next(
+            (x for x in db.get_node_status()
+            if x["node_id"] == "indoor0"), None)
+        if gateway_status and gateway_status["status"] == "ota_started":
+            gateway_manifest = load_manifest("gateway-version.json")
+            if gateway_manifest is None:
+                return jsonify({"ok": False,
+                                "error": "no gateway firmware published"}), 503
+            db.queue_node_update(
+                node_id, url, manifest["version"],
+                gateway_manifest["version"])
+            return jsonify({
+                "ok": True, "queued": True, "node_id": node_id,
+                "version": manifest["version"],
+                "message": "Gateway update in progress. "
+                        "Node will update on completion.",
+            })
+    finally:
+        db.close()
     payload = json.dumps({"ota": True, "url": url})
     try:
         mqtt_publish.single(

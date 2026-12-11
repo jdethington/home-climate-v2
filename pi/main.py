@@ -88,6 +88,28 @@ def refresh_settings(userdata):
     ntfy["quiet_start"] = s["ntfy.quiet_start"]
     ntfy["quiet_end"] = s["ntfy.quiet_end"]
 
+def release_pending_node_updates(client, db, gateway_version):
+    """Send node updates held during a gateway update (issue #57).
+
+    Only the target gateway version releases them. A failed gateway
+    update therefore leaves the requests queued for a successful
+    retry, instead of updating nodes that may need the new gateway.
+    """
+    for update in db.get_pending_node_updates():
+        if update["gateway_version"] != gateway_version:
+            continue
+        result = client.publish(
+            f"homeclimate/cmd/{update['node_id']}",
+            json.dumps({"ota": True, "url": update["url"]}),
+        )
+        if result.rc == 0:
+            db.clear_pending_node_update(update["node_id"])
+            print(f"Released queued node update for {update['node_id']}",
+                  flush=True)
+        else:
+            print(f"Queued node update for {update['node_id']} "
+                  f"could not be published ({result.rc})", flush=True)
+            
 def on_connect(client, userdata, flags, reason_code, properties=None):
     print(f"Connected to broker: {reason_code}")
     for topic in userdata["topics"]:
@@ -165,6 +187,13 @@ def on_message(client, userdata, msg):
         )
         print(f"Backfill {node_id} stored at {ts} (age {int(age_s)}s)", flush=True)
         return
+
+    # A live indoor0 report proves the gateway is back, even if its
+    # temperature is rejected below. Release held node updates only
+    # when it reports their target gateway firmware (#57).
+    if node_id == "indoor0":
+        release_pending_node_updates(
+            client, userdata["db"], payload.get("fw_version"))
 
     accepted, reason = userdata["filter"].check(
         node_id, temp_c, humidity,

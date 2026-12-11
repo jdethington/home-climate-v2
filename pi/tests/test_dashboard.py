@@ -515,3 +515,34 @@ def test_gateway_update_uses_its_own_manifest(monkeypatch, tmp_path):
     assert client.post("/api/gateway/update", environ_base=TUNNEL,
                        headers=TUNNEL_HEADERS).status_code == 404
 
+
+def test_node_update_queues_during_gateway_update(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    firmware = tmp_path / "firmware"
+    firmware.mkdir()
+    monkeypatch.setattr(dashboard, "FIRMWARE_DIR", str(firmware))
+    published = []
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda topic, payload, **kwargs: published.append(topic))
+    (firmware / "version.json").write_text(json.dumps(
+        {"version": "1.2.0", "file": "node.bin", "md5": "abc"}))
+    (firmware / "gateway-version.json").write_text(json.dumps(
+        {"version": "1.2.0", "file": "gateway.bin", "md5": "def"}))
+    from database import Database
+    db = Database(dashboard.DB_PATH)
+    db.set_node_status("indoor0", "ota_started", "192.168.0.204")
+    db.close()
+
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/update/indoor1", environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.get_json()["queued"] is True
+    assert resp.get_json()["message"] == (
+        "Gateway update in progress. Node will update on completion.")
+    assert published == []
+    status = client.get("/api/status", environ_base=LAN).get_json()
+    assert status["pending_node_updates"][0]["node_id"] == "indoor1"
+    assert status["pending_node_updates"][0]["gateway_version"] == "1.2.0"
+
