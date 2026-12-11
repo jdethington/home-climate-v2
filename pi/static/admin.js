@@ -1,0 +1,692 @@
+// Admin console logic (issue #60, Phase 2).
+// Health/settings surface: status polling, node rows/cards,
+// settings modal, assign modal, export modal. No graph cards.
+
+let unit = localStorage.getItem("homeclimate-unit") || "F";
+let nodeView = localStorage.getItem("homeclimate-nodeview") || "rows";
+let lastStatus = null;
+let modalSensor = null;
+let modalChart = null;
+let assignMac = null;
+const pendingUpdates = new Set();
+const otaPollers = {};
+const OTA_FRESH_MS = 10 * 60 * 1000;
+const STALE_MS = 15 * 60 * 1000;
+const STATUS_INTERVAL_MS = 5.1 * 60 * 1000;
+let statusTimer = null;
+
+const unitLabel = () => (unit === "F" ? "°F" : "°C");
+const convertTemp = (c) =>
+  c === null ? null : unit === "F" ? (c * 9) / 5 + 32 : c;
+const toDisplay = (c) => (c === null ? "—" : convertTemp(c).toFixed(1));
+const fmtTime = (ts) =>
+  new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const isStale = (s) =>
+  !s.ts || Date.now() - new Date(s.ts).getTime() > STALE_MS;
+
+function fmtAge(ts) {
+  if (!ts) return "never";
+  const sec = (Date.now() - new Date(ts).getTime()) / 1000;
+  if (sec < 90) return "just now";
+  const m = Math.round(sec / 60);
+  if (m < 60) return m + (m === 1 ? " min ago" : " mins ago");
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + (h === 1 ? " hr ago" : " hrs ago");
+  return "> 1 day ago";
+}
+
+function dewPointC(tc, rh) {
+  if (tc === null || rh === null || rh <= 0) return null;
+  const a = 17.271,
+    b = 237.7;
+  const gamma = (a * tc) / (b + tc) + Math.log(rh / 100);
+  return (b * gamma) / (a - gamma);
+}
+
+// Reasons arrive in Celsius; convert absolutes and differences
+// differently in °F mode (same logic as the view page).
+function convertReason(reason) {
+  if (unit === "C") return reason;
+  return reason.replace(/(-?\d+(?:\.\d+)?)C/g, (match, num, offset, str) => {
+    const value = parseFloat(num);
+    const after = str.slice(offset + match.length);
+    const before = str.slice(0, offset);
+    const isDiff =
+      /^( cooler| warmer)/.test(after) || /(margin|hold|open) $/.test(before);
+    const f = isDiff ? (value * 9) / 5 : (value * 9) / 5 + 32;
+    return f.toFixed(1) + "F";
+  });
+}
+
+function compareVersions(a, b) {
+  const pa = (a || "").split(".").map(Number);
+  const pb = (b || "").split(".").map(Number);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+function freshOtaStatus(nodeId, statuses) {
+  const st = (statuses || []).find((x) => x.node_id === nodeId);
+  if (!st || st.status !== "ota_ready" || !st.ip) return null;
+  if (Date.now() - new Date(st.ts).getTime() > OTA_FRESH_MS) return null;
+  return st;
+}
+
+function applyUnitUI() {
+  document.getElementById("unitSwitch").checked = unit === "F";
+  document.getElementById("labelC").classList.toggle("active", unit === "C");
+  document.getElementById("labelF").classList.toggle("active", unit === "F");
+}
+
+function applyNodeView() {
+  document
+    .querySelectorAll("#nodeViewToggle button")
+    .forEach((b) => b.classList.toggle("active", b.dataset.view === nodeView));
+  for (const type of ["indoor", "outdoor"]) {
+    document.getElementById("rows-" + type).hidden = nodeView !== "rows";
+    document.getElementById("cards-" + type).hidden = nodeView !== "cards";
+  }
+}
+
+function sensorState(s, data) {
+  if ((data.stuck_sensors || {})[s.node_id]) return "bad";
+  if (isStale(s)) return "bad";
+  if ((data.suspects || {})[s.node_id]) return "warn";
+  return "ok";
+}
+
+function metaLine(s, data) {
+  const parts = [s.node_id];
+  if (s.node_id === "indoor0") parts.push("gateway");
+  if (s.display_number != null) parts.push("LED " + s.display_number);
+  parts.push("FW " + s.fw_version);
+  if (s.batt_v !== null) parts.push(s.batt_v.toFixed(2) + " V");
+  const latestFw = data.latest_fw_version;
+  if (
+    latestFw &&
+    s.node_id !== "indoor0" &&
+    compareVersions(s.fw_version, latestFw) < 0
+  ) {
+    parts.push("update available");
+  }
+  if ((data.suspects || {})[s.node_id]) parts.push("suspect");
+  const stuck = (data.stuck_sensors || {})[s.node_id];
+  if (stuck) parts.push("stuck " + stuck);
+  return parts.join(" · ");
+}
+
+function nodeRow(s, data) {
+  const row = document.createElement("div");
+  row.className = "node-row";
+  row.innerHTML = `
+        <span class="dot ${sensorState(s, data)}"></span>
+        <div class="node-main">
+            <div class="node-name"></div>
+            <div class="node-meta"></div>
+        </div>
+        <div class="node-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
+        <div class="node-seen">${fmtAge(s.ts)}</div>
+        <button class="btn-ghost">⚙ Settings</button>`;
+  row.querySelector(".node-name").textContent = s.display_name;
+  row.querySelector(".node-meta").textContent = metaLine(s, data);
+  row.addEventListener("click", () => openNodeModal(s));
+  return row;
+}
+
+function nodeCard(s, data) {
+  const card = document.createElement("div");
+  card.className = "card" + (isStale(s) ? " stale" : "");
+  const suspect = (data.suspects || {})[s.node_id];
+  const stuck = (data.stuck_sensors || {})[s.node_id];
+  card.innerHTML = `
+        <h2></h2>
+        <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
+        ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
+        ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
+        <div class="row"><span class="label">Humidity</span>
+            <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
+        <div class="row"><span class="label">Firmware</span>
+            <span class="val">${s.fw_version}</span></div>
+        <div class="row"><span class="label">Last seen</span>
+            <span class="val">${fmtAge(s.ts)}</span></div>`;
+  card.querySelector("h2").textContent = s.display_name;
+  card.addEventListener("click", () => openNodeModal(s));
+  return card;
+}
+
+function renderHealth(data) {
+  const sensors = data.sensors || [];
+  const reporting = sensors.filter((s) => !isStale(s)).length;
+  const suspectCount = Object.keys(data.suspects || {}).length;
+  const stuckCount = Object.keys(data.stuck_sensors || {}).length;
+  const latestFw = data.latest_fw_version;
+  const updates = sensors.filter(
+    (s) =>
+      latestFw &&
+      s.node_id !== "indoor0" &&
+      compareVersions(s.fw_version, latestFw) < 0,
+  ).length;
+  const gateway = sensors.find((s) => s.node_id === "indoor0");
+  const stats = [
+    {
+      num: `${reporting} / ${sensors.length}`,
+      lbl: "Nodes reporting",
+      cls: reporting === sensors.length ? "good" : "bad",
+    },
+    {
+      num: suspectCount,
+      lbl: "Suspect sensors",
+      cls: suspectCount ? "warn" : "good",
+    },
+    {
+      num: stuckCount,
+      lbl: "Stuck / silent",
+      cls: stuckCount ? "bad" : "good",
+    },
+    { num: updates, lbl: "Firmware updates", cls: updates ? "warn" : "good" },
+    {
+      num: gateway ? gateway.fw_version : "—",
+      lbl: "Gateway firmware",
+      cls: "",
+    },
+  ];
+  document.getElementById("healthStats").innerHTML = stats
+    .map(
+      (st) => `
+        <div class="stat ${st.cls}">
+            <div class="num">${st.num}</div>
+            <div class="lbl">${st.lbl}</div>
+        </div>`,
+    )
+    .join("");
+}
+
+function renderAlerts(data) {
+  const alertsEl = document.getElementById("alerts");
+  alertsEl.innerHTML = "";
+  (data.alerts || []).forEach((a) => {
+    const div = document.createElement("div");
+    div.className = "alert-banner";
+    const text = a.headline ? `${a.event} — ${a.headline}` : a.event;
+    const until = a.expires ? ` (until ${fmtTime(a.expires)})` : "";
+    div.textContent = text + until;
+    alertsEl.appendChild(div);
+  });
+
+  const healthEl = document.getElementById("health");
+  healthEl.innerHTML = "";
+  const health = data.health || {};
+  if (health.silent) {
+    const div = document.createElement("div");
+    div.className = "alert-banner";
+    const nodes = (health.silent_nodes || []).join(", ");
+    const ackHtml =
+      health.acked_at && health.next_alert_at
+        ? `<span>Acknowledged — next re-alert ${new Date(health.next_alert_at).toLocaleString()}</span>`
+        : `<button class="btn-ghost" id="ack-health">Acknowledge</button>`;
+    div.innerHTML = `<span><strong>System silent:</strong> ${nodes} not reporting.</span> ${ackHtml}`;
+    healthEl.appendChild(div);
+  }
+}
+
+function renderNewDevices(data) {
+  const section = document.getElementById("newSection");
+  const list = document.getElementById("newDevices");
+  list.innerHTML = "";
+  const items = [];
+  (data.new_devices || []).forEach((d) =>
+    items.push({
+      mac: d.mac,
+      name: "unknown node",
+      meta: "new device",
+      seen: "just now",
+      assignable: true,
+    }),
+  );
+  (data.unassigned_devices || []).forEach((d) =>
+    items.push({
+      mac: d.mac,
+      name: d.display_name || "Unassigned",
+      meta:
+        d.temp_c === null
+          ? "no readings yet"
+          : `${toDisplay(d.temp_c)} ${unitLabel()} · ${d.humidity === null ? "—" : d.humidity.toFixed(0) + " %"}`,
+      seen: fmtAge(d.ts),
+      assignable: false,
+    }),
+  );
+  section.hidden = items.length === 0;
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "node-row";
+    const suffix = item.mac ? item.mac.slice(-5) : "";
+    row.innerHTML = `
+            <span class="dot warn"></span>
+            <div class="node-main">
+                <div class="node-name"></div>
+                <div class="node-meta">MAC …${suffix} · ${item.meta}</div>
+            </div>
+            <div class="node-seen">${item.seen}</div>
+            ${
+              item.assignable
+                ? `<button class="btn-accent">Assign</button>`
+                : `<button class="btn-danger">Remove</button>`
+            }`;
+    row.querySelector(".node-name").textContent = item.name;
+    const btn = row.querySelector("button");
+    btn.addEventListener("click", () => {
+      if (item.assignable) openAssignModal(item.mac);
+      else removeDevice(item.mac, item.name, btn);
+    });
+    list.appendChild(row);
+  });
+}
+
+function renderStatus(data) {
+  lastStatus = data;
+  const verdict = data.recommendation;
+  const reasons = (data.reasons || []).map(convertReason);
+  const line = document.getElementById("verdictLine");
+  line.innerHTML =
+    `Recommendation: <button id="verdictBtn">` +
+    `<strong class="${verdict === "OPEN" ? "open" : "closed"}">${verdict}</strong></button>`;
+  document.getElementById("verdictBtn").addEventListener("click", () => {
+    const list = document.getElementById("reasonsList");
+    list.innerHTML = "";
+    reasons.forEach((r) => {
+      const li = document.createElement("li");
+      li.textContent = r;
+      list.appendChild(li);
+    });
+    if (reasons.length === 0) {
+      const li = document.createElement("li");
+      li.textContent = "No reasons recorded.";
+      list.appendChild(li);
+    }
+    document.getElementById("reasonsModal").hidden = false;
+  });
+  renderAlerts(data);
+  renderHealth(data);
+  for (const type of ["indoor", "outdoor"]) {
+    const rowsEl = document.getElementById("rows-" + type);
+    const cardsEl = document.getElementById("cards-" + type);
+    rowsEl.innerHTML = "";
+    cardsEl.innerHTML = "";
+    (data.sensors || [])
+      .filter((s) => s.type === type)
+      .sort(
+        (a, b) =>
+          isStale(a) - isStale(b) ||
+          a.display_name.localeCompare(b.display_name),
+      )
+      .forEach((s) => {
+        rowsEl.appendChild(nodeRow(s, data));
+        cardsEl.appendChild(nodeCard(s, data));
+      });
+  }
+  renderNewDevices(data);
+  if (modalSensor) {
+    const fresh = (data.sensors || []).find((s) => s.slug === modalSensor.slug);
+    if (fresh) fillModalInfo(fresh);
+  }
+}
+
+async function loadStatus() {
+  const data = await (await fetch("/api/status")).json();
+  renderStatus(data);
+}
+
+function scheduleStatus() {
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(async () => {
+    try {
+      await loadStatus();
+    } catch (e) {
+      console.error(e);
+    }
+    scheduleStatus();
+  }, STATUS_INTERVAL_MS);
+}
+
+// --- Node settings modal ---
+function fillModalInfo(s) {
+  modalSensor = s;
+  const data = lastStatus || {};
+  const latestFw = data.latest_fw_version;
+  const isGateway = s.node_id === "indoor0";
+  const ota = freshOtaStatus(s.node_id, data.node_status);
+  const pending = pendingUpdates.has(s.node_id);
+  const updateAvailable =
+    latestFw && !isGateway && compareVersions(s.fw_version, latestFw) < 0;
+  let fwHtml;
+  if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
+  else if (pending)
+    fwHtml = `${s.fw_version} — waiting for node… (up to 5 min)`;
+  else if (updateAvailable) {
+    fwHtml =
+      `${s.fw_version} → ${latestFw} available ` +
+      `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
+  } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
+  const dew = dewPointC(s.temp_c, s.humidity);
+  document.getElementById("modalInfo").innerHTML = `
+        <div class="row"><span class="label">MAC</span>
+            <span class="val">${s.device_mac || "—"}</span></div>
+        <div class="row"><span class="label">Node</span>
+            <span class="val">${s.device_name || s.node_id}</span></div>
+        <div class="row"><span class="label">Dew point</span>
+            <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
+        <div class="row"><span class="label">Battery</span>
+            <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
+        <div class="row"><span class="label">Firmware</span>
+            <span class="val">${fwHtml}</span></div>
+        <div class="row"><span class="label">Last seen</span>
+            <span class="val">${fmtAge(s.ts)}</span></div>`;
+  const updateBtn = document.getElementById("modalUpdate");
+  if (updateBtn) {
+    updateBtn.addEventListener("click", () => startUpdate(s, updateBtn));
+  }
+  document.getElementById("modalRemove").hidden = isGateway;
+}
+
+async function openNodeModal(s) {
+  modalSensor = s;
+  document.getElementById("modalTitle").textContent =
+    s.display_name + " settings";
+  document.getElementById("fieldName").value = s.display_name;
+  document.getElementById("fieldLocation").value = s.slug;
+  document.getElementById("fieldZone").value = s.zone_role || "";
+  document.getElementById("fieldOffset").value = "0.0";
+  document.getElementById("fieldDisplayNumber").value =
+    s.display_number != null ? s.display_number : "";
+  fillModalInfo(s);
+  document.getElementById("nodeModal").hidden = false;
+  document.getElementById("modalGraph").hidden = true;
+  const graphBtn = document.getElementById("modalGraphBtn");
+  graphBtn.textContent = "Show 24h graph";
+  if (modalChart) {
+    modalChart.destroy();
+    modalChart = null;
+  }
+}
+
+async function loadModalChart(s) {
+  const rows = await (
+    await fetch(`/api/history?node_id=${s.node_id}&hours=24`)
+  ).json();
+  if (modalChart) modalChart.destroy();
+  Chart.defaults.color = "#94a3b8";
+  Chart.defaults.borderColor = "#334155";
+  modalChart = new Chart(document.getElementById("modalChart"), {
+    type: "line",
+    data: {
+      labels: rows.map((r) => fmtTime(r.ts)),
+      datasets: [
+        {
+          label: s.display_name + " " + unitLabel(),
+          data: rows.map((r) => convertTemp(r.temp_c)),
+          borderColor: s.type === "indoor" ? "#38bdf8" : "#f59e0b",
+          backgroundColor:
+            s.type === "indoor"
+              ? "rgba(56,189,248,0.12)"
+              : "rgba(245,158,11,0.10)",
+          fill: true,
+          tension: 0.35,
+          pointRadius: 0,
+          borderWidth: 2,
+          spanGaps: true,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: { title: { display: true, text: unitLabel() } },
+      },
+    },
+  });
+}
+
+document
+  .getElementById("modalGraphBtn")
+  .addEventListener("click", async (e) => {
+    const graphEl = document.getElementById("modalGraph");
+    const hidden = graphEl.hidden;
+    graphEl.hidden = !hidden;
+    e.target.textContent = hidden ? "Hide 24h graph" : "Show 24h graph";
+    if (hidden && modalSensor && !modalChart) await loadModalChart(modalSensor);
+  });
+
+function closeNodeModal() {
+  document.getElementById("nodeModal").hidden = true;
+  modalSensor = null;
+}
+
+async function startUpdate(s, btn) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/update/${s.node_id}`, { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "publish failed");
+    pendingUpdates.add(s.node_id);
+    waitForOta(s.node_id, lastStatus.latest_fw_version);
+    await loadStatus();
+  } catch (err) {
+    alert(`Update failed: ${err.message}`);
+    btn.disabled = false;
+  }
+}
+
+function waitForOta(nodeId, targetVersion) {
+  if (otaPollers[nodeId]) clearInterval(otaPollers[nodeId]);
+  let tries = 0;
+  otaPollers[nodeId] = setInterval(async () => {
+    tries++;
+    try {
+      await loadStatus();
+    } catch (e) {
+      console.error(e);
+    }
+    const s =
+      lastStatus &&
+      (lastStatus.sensors || []).find((x) => x.node_id === nodeId);
+    const done = s && compareVersions(s.fw_version, targetVersion) >= 0;
+    if (done || tries >= 12) {
+      clearInterval(otaPollers[nodeId]);
+      delete otaPollers[nodeId];
+      pendingUpdates.delete(nodeId);
+      try {
+        await loadStatus();
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  }, 30 * 1000);
+}
+
+async function removeDevice(mac, label, btn) {
+  if (
+    !confirm(
+      `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`,
+    )
+  )
+    return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`/api/remove/${mac}`, { method: "POST" });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "remove failed");
+    closeNodeModal();
+    await loadStatus();
+  } catch (err) {
+    alert(`Remove failed: ${err.message}`);
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- Assign modal ---
+function openAssignModal(mac) {
+  assignMac = mac;
+  document.getElementById("assignMac").textContent = "MAC " + mac;
+  document.getElementById("assignModal").hidden = false;
+}
+
+function closeAssignModal() {
+  document.getElementById("assignModal").hidden = true;
+  assignMac = null;
+}
+
+// --- Wiring ---
+document.getElementById("hamburger").addEventListener("click", () => {
+  document.getElementById("mainNav").classList.toggle("open");
+});
+
+document.getElementById("unitSwitch").addEventListener("change", (e) => {
+  unit = e.target.checked ? "F" : "C";
+  localStorage.setItem("homeclimate-unit", unit);
+  applyUnitUI();
+  if (lastStatus) renderStatus(lastStatus);
+});
+
+document.getElementById("nodeViewToggle").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  nodeView = btn.dataset.view;
+  localStorage.setItem("homeclimate-nodeview", nodeView);
+  applyNodeView();
+});
+
+document.getElementById("health").addEventListener("click", async (e) => {
+  if (e.target.id !== "ack-health") return;
+  await fetch("/api/acknowledge", { method: "POST" });
+  await loadStatus();
+});
+
+document.getElementById("modalClose").addEventListener("click", closeNodeModal);
+document.getElementById("reasonsClose").addEventListener("click", () => {
+  document.getElementById("reasonsModal").hidden = true;
+});
+
+document.getElementById("reasonsModal").addEventListener("click", (e) => {
+  if (e.target.id === "reasonsModal") e.target.hidden = true;
+});
+
+document.getElementById("nodeModal").addEventListener("click", (e) => {
+  if (e.target.id === "nodeModal") closeNodeModal();
+});
+
+document.getElementById("modalSave").addEventListener("click", async (e) => {
+  if (!modalSensor) return;
+  const name = document.getElementById("fieldName").value.trim();
+  if (!name) {
+    alert("Name is required.");
+    return;
+  }
+  if (name === modalSensor.display_name) {
+    closeNodeModal();
+    return;
+  }
+  e.target.disabled = true;
+  try {
+    const res = await fetch("/api/location/name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: modalSensor.slug, display_name: name }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "rename failed");
+    closeNodeModal();
+    await loadStatus();
+  } catch (err) {
+    alert(`Save failed: ${err.message}`);
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
+document.getElementById("modalRemove").addEventListener("click", (e) => {
+  if (modalSensor) {
+    removeDevice(modalSensor.device_mac, modalSensor.display_name, e.target);
+  }
+});
+
+document
+  .getElementById("assignClose")
+  .addEventListener("click", closeAssignModal);
+document.getElementById("assignModal").addEventListener("click", (e) => {
+  if (e.target.id === "assignModal") closeAssignModal();
+});
+
+document.getElementById("assignForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const prefix = document.getElementById("assignPrefix").value;
+  const number = document.getElementById("assignNumber").value.trim();
+  const name = document.getElementById("assignName").value.trim();
+  if (!/^\d+$/.test(number)) {
+    alert("Node number must be digits only.");
+    return;
+  }
+  if (!name) {
+    alert("Node name / room is required.");
+    return;
+  }
+  try {
+    const res = await fetch("/api/name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mac: assignMac,
+        node_id: prefix + number,
+        node_name: name,
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "naming failed");
+    closeAssignModal();
+    await loadStatus();
+  } catch (err) {
+    alert(`Naming failed: ${err.message}`);
+  }
+});
+
+document.getElementById("exportBtn").addEventListener("click", () => {
+  document.getElementById("exportModal").hidden = false;
+});
+document.getElementById("exportClose").addEventListener("click", () => {
+  document.getElementById("exportModal").hidden = true;
+});
+document.getElementById("exportModal").addEventListener("click", (e) => {
+  if (e.target.id === "exportModal") e.target.hidden = true;
+});
+
+// Client-side mirror of the server export validation (#61).
+document.getElementById("export-form").addEventListener("submit", (event) => {
+  const form = event.target;
+  const from = form.elements.from.valueAsDate;
+  const to = form.elements.to.valueAsDate;
+  if (from && to && from > to) {
+    alert("From date must not be after To date.");
+    event.preventDefault();
+    return;
+  }
+  if (form.elements.resolution.value === "raw" && from && to) {
+    const days = (to - from) / 86400000 + 1;
+    if (days > 366) {
+      alert(
+        "Raw export is capped at 366 days. " +
+          "Use hourly or daily for longer ranges.",
+      );
+      event.preventDefault();
+    }
+  }
+});
+
+applyUnitUI();
+applyNodeView();
+loadStatus().then(scheduleStatus).catch(console.error);

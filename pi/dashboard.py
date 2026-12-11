@@ -584,6 +584,34 @@ def name_device():
         db.close()
 
 
+@app.route("/api/location/name", methods=["POST"])
+@require_admin(api=True)
+def rename_location():
+    """Rename a location's display name from the node settings
+    modal (issue #60, Phase 2). Body: {"slug": ..., "display_name": ...}."""
+    data = request.get_json(silent=True) or {}
+    slug = (data.get("slug") or "").strip()
+    display_name = (data.get("display_name") or "").strip()
+    if not slug or not display_name:
+        return jsonify({"ok": False,
+                        "error": "slug and display_name are required"}), 400
+    db = Database(DB_PATH)
+    try:
+        if not db.rename_location(slug, display_name):
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 404
+        return jsonify({"ok": True})
+    finally:
+        db.close()
+
+
+@app.route("/favicon.ico")
+def favicon():
+    """Browsers ask for /favicon.ico by default; serve the SVG
+    house so the request does not 404 (issue #60)."""
+    return app.send_static_file("favicon.svg")
+
+
 @app.route("/firmware/<path:filename>")
 @lan_only
 def firmware_file(filename):

@@ -2,498 +2,177 @@
 <html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Home Climate</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-    <style>
-        body {
-            font-family: system-ui, sans-serif;
-            max-width: 900px;
-            margin: 0 auto;
-            padding: 1rem;
-        }
-
-        .rec-open {
-            color: green;
-        }
-
-        .rec-closed {
-            color: #b00;
-        }
-
-        .cards {
-            display: flex;
-            gap: 1rem;
-            flex-wrap: wrap;
-        }
-
-        .card {
-            border: 1px solid #ccc;
-            border-radius: 8px;
-            padding: 1rem;
-            min-width: 200px;
-        }
-
-        .alert-banner {
-            background: #fff3cd;
-            border: 1px solid #e6c200;
-            border-radius: 8px;
-            padding: 0.75rem 1rem;
-            margin: 0.5rem 0;
-        }
-
-        #health .alert-banner {
-            border-color: #c00;
-            background: #fff0f0;
-        }
-
-        .suspect {
-            color: #b00;
-        }
-
-        canvas {
-            max-height: 260px;
-        }
-
-        #new-devices label {
-            display: block;
-            margin: 0.5rem 0 0.25rem;
-        }
-
-        #new-devices input,
-        #new-devices select {
-            width: 100%;
-            padding: 0.4rem;
-            font-size: 1rem;
-            box-sizing: border-box;
-        }
-
-        #new-devices button {
-            margin-top: 0.75rem;
-            padding: 0.5rem 1rem;
-            font-size: 1rem;
-        }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Home Climate Admin</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=2) }}">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 
 <body>
-    <h1>Home Climate</h1>
-    <p><a href="/logout">Log out</a></p>
-    <p>Recommendation: <strong id="recommendation">…</strong>
-        <button id="unit-toggle">°C / °F</button>
-        <button id="update-now">Update Now</button>
-    </p>
+  <header>
+    <h1>🏠 Home Climate</h1>
+    <p class="sub">Admin</p>
+    <nav id="mainNav">
+      <button class="pill hamburger" id="hamburger" aria-label="Menu">☰</button>
+      <div class="nav-items">
+        <label class="pill unit-toggle">
+          <span id="labelC">°C</span>
+          <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
+          <span id="labelF">°F</span>
+        </label>
+        <button class="pill" id="exportBtn">Export data</button>
+        <a class="pill" href="/">View page</a>
+        <a class="pill" href="/logout">Log out</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
     <div id="alerts"></div>
     <div id="health"></div>
-    <div id="new-devices"></div>
-    <ul id="reasons"></ul>
-    <div class="cards" id="cards"></div>
-    <div id="unassigned"></div>
-    <div id="charts"></div>
-    <h2>Export data</h2>
-    <form id="export-form" method="get" action="/api/export">
+
+    <p class="verdict-line" id="verdictLine">Recommendation: …</p>
+
+    <div class="modal-backdrop" id="reasonsModal" hidden>
+      <div class="modal card">
+        <div class="modal-head">
+          <h2>Recommendation reasons</h2>
+          <button id="reasonsClose" aria-label="Close">✕</button>
+        </div>
+        <ul class="reasons-list" id="reasonsList"></ul>
+      </div>
+    </div>
+
+    <section>
+      <h2>System health</h2>
+      <div class="stats" id="healthStats"></div>
+    </section>
+
+    <div class="view-toggle">
+      <div class="segmented" id="nodeViewToggle">
+        <button data-view="rows" class="active">Rows</button>
+        <button data-view="cards">Cards</button>
+      </div>
+    </div>
+
+    <section>
+      <h2>Indoor nodes</h2>
+      <div class="node-list" id="rows-indoor"></div>
+      <div class="node-cards" id="cards-indoor" hidden></div>
+    </section>
+
+    <section>
+      <h2>Outdoor nodes</h2>
+      <div class="node-list" id="rows-outdoor"></div>
+      <div class="node-cards" id="cards-outdoor" hidden></div>
+    </section>
+
+    <section id="newSection" hidden>
+      <h2>New / unassigned devices</h2>
+      <div class="node-list" id="newDevices"></div>
+    </section>
+  </main>
+
+  <footer>Auto-refreshes every 5 minutes · Home Climate v2</footer>
+
+  <div class="modal-backdrop" id="nodeModal" hidden>
+    <div class="modal card">
+      <div class="modal-head">
+        <h2 id="modalTitle">Node settings</h2>
+        <button id="modalClose" aria-label="Close">✕</button>
+      </div>
+      <div>
+        <button class="btn-ghost" id="modalGraphBtn">Show 24h graph</button>
+      </div>
+      <div id="modalGraph" hidden>
+        <canvas id="modalChart"></canvas>
+      </div>
+      <form class="settings-form" id="settingsForm">
+        <label>Name <input id="fieldName"></label>
+        <label>Location
+          <select id="fieldLocation" disabled>
+            {% for loc in locations %}
+            <option value="{{ loc.slug }}">{{ loc.display_name }} ({{ loc.type }})</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Zone
+          <select id="fieldZone" disabled>
+            <option value="zone1">Zone 1 (north)</option>
+            <option value="zone2">Zone 2 (south)</option>
+            <option value="">None</option>
+          </select>
+        </label>
+        <label>Temperature offset <input id="fieldOffset" disabled inputmode="decimal"></label>
+        <label>Display number (LED) <input id="fieldDisplayNumber" disabled inputmode="numeric"></label>
+        <label>Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric" value="5"></label>
+      </form>
+      <div id="modalInfo"></div>
+      <div class="modal-actions">
+        <button class="btn-accent" id="modalSave">Save changes</button>
+        <span class="spacer"></span>
+        <button class="btn-danger" id="modalRemove">Remove</button>
+        <button class="btn-danger" id="modalForget" disabled>Forget</button>
+      </div>
+      <p class="phase-note">Location, zone, offset, display number,
+        reading interval, and Forget arrive in Phase 3 with their
+        backend. Name, firmware update, and Remove work now.</p>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="assignModal" hidden>
+    <div class="modal card">
+      <div class="modal-head">
+        <h2>Assign device</h2>
+        <button id="assignClose" aria-label="Close">✕</button>
+      </div>
+      <p class="phase-note" id="assignMac"></p>
+      <form class="name-form" id="assignForm">
+        <label>Node type
+          <select id="assignPrefix">
+            <option value="indoor">indoor</option>
+            <option value="outdoor">outdoor</option>
+          </select>
+        </label>
+        <label>Node number <input id="assignNumber" inputmode="numeric" placeholder="3"></label>
+        <label>Node name / room <input id="assignName" placeholder="Garage"></label>
+        <div><button class="btn-accent" type="submit">Save name</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="exportModal" hidden>
+    <div class="modal card">
+      <div class="modal-head">
+        <h2>Export data</h2>
+        <button id="exportClose" aria-label="Close">✕</button>
+      </div>
+      <form class="export-form" id="export-form" method="get" action="/api/export">
         <label>Resolution
-            <select name="resolution">
-                <option value="raw">Raw readings</option>
-                <option value="hourly">Hourly</option>
-                <option value="daily">Daily</option>
-            </select>
+          <select name="resolution">
+            <option value="raw">Raw readings</option>
+            <option value="hourly">Hourly</option>
+            <option value="daily">Daily</option>
+          </select>
         </label>
         <label>Location
-            <select name="location">
-                <option value="all">All locations</option>
-                {% for loc in locations %}
-                <option value="{{ loc.slug }}">{{ loc.display_name }}</option>
-                {% endfor %}
-            </select>
+          <select name="location">
+            <option value="all">All locations</option>
+            {% for loc in locations %}
+            <option value="{{ loc.slug }}">{{ loc.display_name }}</option>
+            {% endfor %}
+          </select>
         </label>
         <label>From <input type="date" name="from" value="{{ export_from }}"></label>
         <label>To <input type="date" name="to" value="{{ export_to }}"></label>
-        <button type="submit">Download CSV</button>
-    </form>
-    <script>
-        let unit = localStorage.getItem("homeclimate-unit") || "C";
-        let sensors = [];
-        const charts = {};
-        let lastStatus = null;
-        let lastNewDevicesKey = ""; // put this with the other top-level lets
-        // Nodes with an OTA update in flight (clicked Update, waiting for ota_ready).
-        const pendingUpdates = new Set();
-        const otaPollers = {};
-        const OTA_FRESH_MS = 10 * 60 * 1000; // the node's OTA window
+        <button class="btn-accent" type="submit">Download CSV</button>
+      </form>
+    </div>
+  </div>
 
-        function freshOtaStatus(nodeId, statuses) {
-            const st = (statuses || []).find((x) => x.node_id === nodeId);
-            if (!st || st.status !== "ota_ready" || !st.ip) return null;
-            if (Date.now() - new Date(st.ts).getTime() > OTA_FRESH_MS) return null;
-            return st;
-        }
-
-        // Compare two dotted versions numerically, segment by segment.
-        // Returns 1 if a > b, -1 if a < b, 0 if equal. "1.1.10" > "1.1.9".
-        function compareVersions(a, b) {
-            const pa = (a || "").split(".").map(Number);
-            const pb = (b || "").split(".").map(Number);
-            const n = Math.max(pa.length, pb.length);
-            for (let i = 0; i < n; i++) {
-                const x = pa[i] || 0;
-                const y = pb[i] || 0;
-                if (x !== y) return x > y ? 1 : -1;
-            }
-            return 0;
-        }
-
-        const toDisplay = (c) => c === null ? "—" : (unit === "F" ? (c * 9 / 5 + 32) : c).toFixed(1);
-        // Reasons arrive in Celsius. In °F mode, convert the numbers —
-        // absolute temperatures (13.4C -> 56.1F) and differences (10.8C
-        // cooler -> 19.4F cooler) use different math, so tell them apart
-        // by what follows/precedes the number.
-        function convertReason(reason) {
-            if (unit === "C") return reason;
-            return reason.replace(/(-?\d+(?:\.\d+)?)C/g, (match, num, offset, str) => {
-                const value = parseFloat(num);
-                const after = str.slice(offset + match.length);
-                const before = str.slice(0, offset);
-                const isDiff = /^( cooler| warmer)/.test(after)
-                    || /(margin|hold|open) $/.test(before);
-                const f = isDiff ? value * 9 / 5 : value * 9 / 5 + 32;
-                return f.toFixed(1) + "F";
-            });
-        }
-
-        const unitLabel = () => unit === "F" ? "°F" : "°C";
-        const fmtTime = (ts) => new Date(ts).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-
-        async function loadStatus() {
-            const data = await (await fetch("/api/status")).json();
-            lastStatus = data;
-            const rec = document.getElementById("recommendation");
-            rec.textContent = data.recommendation;
-            rec.className = data.recommendation === "OPEN" ? "rec-open" : "rec-closed";
-            const reasonsEl = document.getElementById("reasons");
-            reasonsEl.innerHTML = "";
-            (data.reasons || []).forEach((r) => {
-                const li = document.createElement("li");
-                li.textContent = convertReason(r);
-                reasonsEl.appendChild(li);
-            });
-            const alertsEl = document.getElementById("alerts");
-            alertsEl.innerHTML = "";
-            (data.alerts || []).forEach((a) => {
-                const div = document.createElement("div");
-                div.className = "alert-banner";
-                const text = a.headline ? `${a.event} — ${a.headline}` : a.event;
-                const until = a.expires ? ` (until ${fmtTime(a.expires)})` : "";
-                div.textContent = text + until;
-                alertsEl.appendChild(div);
-            });
-
-            const healthEl = document.getElementById("health");
-            healthEl.innerHTML = "";
-            const health = data.health || {};
-            if (health.silent) {
-                const div = document.createElement("div");
-                div.className = "alert-banner";
-                const nodes = (health.silent_nodes || []).join(", ");
-                let ackHtml;
-                if (health.acked_at && health.next_alert_at) {
-                    ackHtml = `Acknowledged — next re-alert ${new Date(health.next_alert_at).toLocaleString()}`;
-                } else {
-                    ackHtml = `<button id="ack-health">Acknowledge</button>`;
-                }
-                div.innerHTML = `<strong>System silent:</strong> ${nodes} not reporting. ${ackHtml}`;
-                healthEl.appendChild(div);
-            }
-
-            const newKey = JSON.stringify((data.new_devices || []).map((d) => d.mac));
-            if (newKey !== lastNewDevicesKey) {
-                lastNewDevicesKey = newKey;
-                const ndEl = document.getElementById("new-devices");
-                ndEl.innerHTML = "";
-                (data.new_devices || []).forEach((d) => {
-                    const div = document.createElement("div");
-                    div.className = "card";
-                    const suffix = d.mac ? d.mac.slice(-5) : "";
-                    div.innerHTML = `
-                        <h2>unknown node</h2>
-                        <p>New device found — name it?</p>
-                        <p>MAC …${suffix}</p>
-                        <label>Node type <select data-field="prefix">
-                            <option value="indoor">indoor</option>
-                            <option value="outdoor">outdoor</option>
-                        </select></label>
-                        <label>Node number <input data-field="number" inputmode="numeric" placeholder="1"></label>
-                        <label>Node name / room <input data-field="name" placeholder="Back porch"></label>
-                        <button data-name="${d.mac}">Save name</button>`;
-                    ndEl.appendChild(div);
-                });
-            }
-
-            const nodeStatus = data.node_status || [];
-            const latestFw = data.latest_fw_version;
-            sensors = data.sensors;
-            const cards = document.getElementById("cards");
-            cards.innerHTML = "";
-            sensors.forEach((s) => {
-                const ota = freshOtaStatus(s.node_id, nodeStatus);
-                const pending = pendingUpdates.has(s.node_id);
-                const isGateway = s.node_id === "indoor0";
-                const suspectReason = (data.suspects || {})[s.node_id];
-                const suspectHtml = suspectReason ? `<p class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspectReason)}</p>` : "";
-                const stuckFor = (data.stuck_sensors || {})[s.node_id];
-                const stuckHtml = stuckFor ? `<p class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuckFor}</p>` : "";
-                const updateAvailable = latestFw && !isGateway && compareVersions(s.fw_version, latestFw) < 0;
-                let otaHtml;
-                if (ota) {
-                    otaHtml = `<p>Updating to ${latestFw}…</p>`;
-                } else if (pending) {
-                    otaHtml = `<p>Waiting for node… (up to 5 min)</p>`;
-                } else if (updateAvailable) {
-                    otaHtml = `<button data-update="${s.node_id}">Update to ${latestFw}</button>`;
-                } else if (isGateway) {
-                    otaHtml = `<p>Gateway</p>`;
-                } else {
-                    otaHtml = `<p>Up to date</p>`;
-                }
-                const div = document.createElement("div");
-                div.className = "card";
-                const deviceSuffix = s.device_mac ? s.device_mac.slice(-5) : "";
-                const ledNum = s.display_number != null ? ` · LED ${s.display_number}` : ""; div.innerHTML = `
-                    <h2>${s.display_name}</h2>
-                    <p>${s.device_name || s.node_id} · …${deviceSuffix}${ledNum}</p>
-                    ${suspectHtml}
-                    ${stuckHtml}
-                    <p>${toDisplay(s.temp_c)}${unitLabel()} &nbsp; ${s.humidity === null ? "—" : s.humidity + "% RH"}</p>
-                    <p>Battery: ${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"} &nbsp; FW ${s.fw_version}</p>
-                    <p>Last seen: ${new Date(s.ts).toLocaleString()}</p>
-                    ${otaHtml}
-                    ${isGateway ? "" : `<button data-remove="${s.device_mac}" data-label="${s.display_name}">Remove</button>`}
-                `;
-                cards.appendChild(div);
-            });
-
-            const unEl = document.getElementById("unassigned");
-            unEl.innerHTML = "";
-            const unassigned = data.unassigned_devices || [];
-            if (unassigned.length > 0) {
-                const h = document.createElement("h2");
-                h.textContent = "Unassigned devices";
-                unEl.appendChild(h);
-                unassigned.forEach((d) => {
-                    const suffix = d.mac ? d.mac.slice(-5) : "";
-                    const div = document.createElement("div");
-                    div.className = "card";
-                    div.innerHTML = `
-                        <h3>${d.display_name || "unknown node"} · …${suffix}</h3>
-                        <p>${d.temp_c === null ? "No readings yet" : toDisplay(d.temp_c) + unitLabel() + " &nbsp; " + (d.humidity === null ? "—" : d.humidity + "% RH")}</p>
-                        <p>Last seen: ${d.ts ? new Date(d.ts).toLocaleString() : "—"}</p>
-                        <button data-remove="${d.mac}" data-label="${d.display_name || d.mac}">Remove</button>
-                    `;
-                    unEl.appendChild(div);
-                });
-            }
-        }
-
-        async function loadCharts() {
-            Object.values(charts).forEach((c) => c.destroy());
-            for (const k in charts) delete charts[k];
-            document.getElementById("charts").innerHTML = "";
-            for (const s of sensors) {
-                const rows = await (await fetch(`/api/history?node_id=${s.node_id}&hours=24`)).json();
-                const el = document.createElement("canvas");
-                document.getElementById("charts").appendChild(el);
-                charts[s.node_id] = new Chart(el, {
-                    type: "line",
-                    data: {
-                        labels: rows.map((r) => fmtTime(r.ts)),
-                        datasets: [
-                            { label: "Temp " + unitLabel(), data: rows.map((r) => r.temp_c === null ? null : (unit === "F" ? r.temp_c * 9 / 5 + 32 : r.temp_c)), borderColor: "red", yAxisID: "y" },
-                            { label: "Humidity %", data: rows.map((r) => r.humidity), borderColor: "blue", yAxisID: "y1" },
-                        ],
-                    },
-                    options: { responsive: true, scales: { y: { position: "left" }, y1: { position: "right", min: 0, max: 100 } } },
-                });
-            }
-        }
-
-        // Intervals run from the last update (manual or automatic), not from page load.
-        // 5.1 min sits just past the nodes' 5-min send cycle, so each poll catches
-        // the newest reading instead of landing in lockstep with it.
-        const STATUS_INTERVAL_MS = 5.1 * 60 * 1000;
-        const CHARTS_INTERVAL_MS = 15 * 60 * 1000;
-        let statusTimer = null;
-        let chartsTimer = null;
-
-        function scheduleStatus() {
-            clearTimeout(statusTimer);
-            statusTimer = setTimeout(async () => {
-                try {
-                    await loadStatus();
-                } catch (e) {
-                    console.error(e);
-                }
-                scheduleStatus();
-            }, STATUS_INTERVAL_MS);
-        }
-
-        function scheduleCharts() {
-            clearTimeout(chartsTimer);
-            chartsTimer = setTimeout(async () => {
-                try {
-                    await loadCharts();
-                } catch (e) {
-                    console.error(e);
-                }
-                scheduleCharts();
-            }, CHARTS_INTERVAL_MS);
-        }
-
-        async function updateNow() {
-            const btn = document.getElementById("update-now");
-            btn.disabled = true;
-            try {
-                await loadStatus();
-                await loadCharts();
-            } finally {
-                btn.disabled = false;
-            }
-            scheduleStatus();   // restart both clocks from this update
-            scheduleCharts();
-        }
-
-        function waitForOta(nodeId, targetVersion) {
-            if (otaPollers[nodeId]) clearInterval(otaPollers[nodeId]);
-            let tries = 0;
-            otaPollers[nodeId] = setInterval(async () => {
-                tries++;
-                try { await loadStatus(); } catch (e) { console.error(e); }
-                const s = lastStatus && (lastStatus.sensors || []).find((x) => x.node_id === nodeId);
-                const done = s && compareVersions(s.fw_version, targetVersion) >= 0;
-                if (done || tries >= 12) {  // 12 x 30s = 6 min
-                    clearInterval(otaPollers[nodeId]);
-                    delete otaPollers[nodeId];
-                    pendingUpdates.delete(nodeId);
-                    try { await loadStatus(); } catch (e) { console.error(e); }
-                }
-            }, 30 * 1000);
-        }
-
-        document.getElementById("cards").addEventListener("click", async (e) => {
-            const btn = e.target.closest("[data-update]");
-            if (!btn) return;
-            const nodeId = btn.dataset.update;
-            btn.disabled = true;
-            try {
-                const res = await fetch(`/api/update/${nodeId}`, { method: "POST" });
-                const data = await res.json();
-                if (!data.ok) throw new Error(data.error || "publish failed");
-                pendingUpdates.add(nodeId);
-                waitForOta(nodeId, lastStatus.latest_fw_version);
-                await loadStatus();  // re-render to show "Waiting…"
-            } catch (err) {
-                alert(`Update failed: ${err.message} `);
-                btn.disabled = false;
-            }
-        });
-
-        async function removeDevice(btn) {
-            const mac = btn.dataset.remove;
-            const label = btn.dataset.label || mac;
-            if (!confirm(`Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`)) return;
-            btn.disabled = true;
-            try {
-                const res = await fetch(`/api/remove/${mac}`, { method: "POST" });
-                const data = await res.json();
-                if (!data.ok) throw new Error(data.error || "remove failed");
-                await loadStatus();  // re-render without the removed card
-            } catch (err) {
-                alert(`Remove failed: ${err.message}`);
-                btn.disabled = false;
-            }
-        }
-
-        document.getElementById("cards").addEventListener("click", async (e) => {
-            const btn = e.target.closest("[data-remove]");
-            if (!btn) return;
-            await removeDevice(btn);
-        });
-
-        document.getElementById("unassigned").addEventListener("click", async (e) => {
-            const btn = e.target.closest("[data-remove]");
-            if (!btn) return;
-            await removeDevice(btn);
-        });
-
-        document.getElementById("new-devices").addEventListener("click", async (e) => {
-            const btn = e.target.closest("[data-name]");
-            if (!btn) return;
-            const card = btn.closest(".card");
-            const prefix = card.querySelector('[data-field="prefix"]').value;
-            const number = card.querySelector('[data-field="number"]').value.trim();
-            const name = card.querySelector('[data-field="name"]').value.trim();
-            if (!/^\d+$/.test(number)) { alert("Node number must be digits only."); return; }
-            if (!name) { alert("Node name / room is required."); return; }
-            btn.disabled = true;
-            try {
-                const res = await fetch("/api/name", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ mac: btn.dataset.name, node_id: prefix + number, node_name: name }),
-                });
-                const data = await res.json();
-                if (!data.ok) throw new Error(data.error || "naming failed");
-                lastNewDevicesKey = ""; // force the section to re-render
-                await loadStatus();
-            } catch (err) {
-                alert(`Naming failed: ${err.message}`);
-                btn.disabled = false;
-            }
-        });
-
-        document.getElementById("health").addEventListener("click", async (e) => {
-            if (e.target.id !== "ack-health") return;
-            await fetch("/api/acknowledge", { method: "POST" });
-            await loadStatus();
-        });
-
-        document.getElementById("update-now").addEventListener("click", updateNow);
-
-        document.getElementById("unit-toggle").addEventListener("click", () => {
-            unit = unit === "C" ? "F" : "C";
-            localStorage.setItem("homeclimate-unit", unit);
-            updateNow();   // re-renders in the new unit, and restarts both clocks
-        });
-
-        // First load, then start both clocks.
-        loadStatus().then(() => loadCharts()).then(() => {
-            scheduleStatus();
-            scheduleCharts();
-        });
-
-        // Client-side mirror of the server validation (#61): pop up
-        // instead of landing on a JSON error page. The server still
-        // enforces both rules for direct URL hits.
-        document.getElementById("export-form")
-            .addEventListener("submit", (event) => {
-                const form = event.target;
-                const from = form.elements.from.valueAsDate;
-                const to = form.elements.to.valueAsDate;
-                if (from && to && from > to) {
-                    alert("From date must not be after To date.");
-                    event.preventDefault();
-                    return;
-                }
-                if (form.elements.resolution.value === "raw" && from && to) {
-                    const days = (to - from) / 86400000 + 1;
-                    if (days > 366) {
-                        alert("Raw export is capped at 366 days. " +
-                            "Use hourly or daily for longer ranges.");
-                        event.preventDefault();
-                    }
-                }
-            });
-    </script>
+  <script src="{{ url_for('static', filename='admin.js', v=1) }}"></script>
 </body>
 
 </html>
