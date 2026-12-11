@@ -712,6 +712,44 @@ class Database:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def set_location_type(self, slug, location_type):
+        """Set indoor/outdoor/other/none for a named location."""
+        cur = self.conn.execute(
+            "UPDATE locations SET type = ? WHERE slug = ?",
+            (location_type, slug))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_zone(self, slug, zone_role):
+        """Set a location's zone (issue #60 Phase 3)."""
+        cur = self.conn.execute(
+            "UPDATE locations SET zone_role = ? WHERE slug = ?",
+            (zone_role or None, slug))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def set_display_number(self, mac, number):
+        """Set a device's display number with a uniqueness check
+        (issue #60 Phase 3). Returns (ok, error)."""
+        if number is not None:
+            row = self.conn.execute(
+                "SELECT mac FROM devices WHERE display_number = ? AND mac != ?",
+                (number, mac)).fetchone()
+            if row is not None:
+                return False, f"display number {number} is already in use"
+        cur = self.conn.execute(
+            "UPDATE devices SET display_number = ? WHERE mac = ?",
+            (number, mac))
+        self.conn.commit()
+        return (cur.rowcount > 0, None if cur.rowcount else "unknown device")
+
+    def forget_device(self, mac):
+        """Delete a device identity entirely (issue #60 Phase 3).
+        Readings stay logged; if it reports again it is a brand-new
+        unassigned device."""
+        cur = self.conn.execute("DELETE FROM devices WHERE mac = ?", (mac,))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
@@ -745,7 +783,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number
+                    d.display_name, d.display_number,d.temp_offset_c
             FROM readings r
             INNER JOIN (
                 SELECT location_id, MAX(ts) AS max_ts
@@ -765,6 +803,7 @@ class Database:
                 "node_id": r[5], "device_mac": r[6], "ts": r[7],
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
                 "fw_version": r[11], "device_name": r[12], "display_number": r[13],
+                "temp_offset_c": r[14] if r[14] is not None else 0.0,
             }
             for r in rows
         ]

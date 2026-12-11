@@ -335,6 +335,12 @@ class Recommender:
     def update(self, node_id, temp_c, humidity, ts=None, location_type=None):
         group = self._group(node_id, location_type)
         if group is None:
+            if location_type is not None:
+                # Other/none feeds no average, including a group it
+                # belonged to before the setting changed.
+                self.indoor.pop(node_id, None)
+                self.outdoor.pop(node_id, None)
+                self._node_type[node_id] = location_type
             return
         if location_type in ("indoor", "outdoor"):
             old_type = self._node_type.get(node_id)

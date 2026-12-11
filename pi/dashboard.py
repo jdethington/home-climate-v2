@@ -605,6 +605,70 @@ def rename_location():
         db.close()
 
 
+@app.route("/api/device/settings", methods=["POST"])
+@require_admin(api=True)
+def device_settings():
+    """Save node settings from the modal (issue #60 Phase 3).
+    Body: {mac, slug, zone_role, temp_offset_c, display_number}.
+    Location/zone/offset/display number; name has its own route."""
+    data = request.get_json(silent=True) or {}
+    mac = (data.get("mac") or "").strip()
+    slug = (data.get("slug") or "").strip()
+    if not mac or not slug:
+        return jsonify({"ok": False, "error": "mac and slug are required"}), 400
+    location_type = data.get("location_type")
+    if location_type not in ("indoor", "outdoor", "other", "none"):
+        return jsonify({"ok": False, "error": "bad location"}), 400
+    zone = data.get("zone_role") or None
+    if zone not in (None, "zone1", "zone2"):
+        return jsonify({"ok": False, "error": "bad zone"}), 400
+    try:
+        offset = float(data.get("temp_offset_c", 0.0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad temp offset"}), 400
+    if not -20.0 <= offset <= 20.0:
+        return jsonify({"ok": False, "error": "temp offset out of range"}), 400
+    number = data.get("display_number")
+    if number is not None:
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "bad display number"}), 400
+        if not 1 <= number <= 8:
+            return jsonify({"ok": False,
+                            "error": "display number must be 1-8"}), 400
+    db = Database(DB_PATH)
+    try:
+        loc = db.get_location_by_slug(slug)
+        if loc is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 404
+        if db.get_device(mac) is None:
+            return jsonify({"ok": False, "error": "unknown device"}), 404
+        ok, err = db.set_display_number(mac, number)
+        if not ok:
+            return jsonify({"ok": False, "error": err}), 409
+        db.set_location_type(slug, location_type)
+        db.set_zone(slug, zone)
+        db.set_temp_offset(mac, offset)
+        return jsonify({"ok": True})
+    finally:
+        db.close()
+
+
+@app.route("/api/forget/<mac>", methods=["POST"])
+@require_admin(api=True)
+def forget_device(mac):
+    """Forget a device identity (issue #60 Phase 3)."""
+    db = Database(DB_PATH)
+    try:
+        if not db.forget_device(mac):
+            return jsonify({"ok": False, "error": "unknown device"}), 404
+        return jsonify({"ok": True})
+    finally:
+        db.close()
+
+
 @app.route("/favicon.ico")
 def favicon():
     """Browsers ask for /favicon.ico by default; serve the SVG
