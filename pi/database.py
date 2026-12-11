@@ -58,6 +58,21 @@ NODE_MAC = {
 
 GATEWAY_MAC = "04:B2:47:97:E4:34"
 
+# Editable system settings (issue #60 Phase 3): dotted key ->
+# default. Seeded from config.yaml, stored as JSON, applied live.
+SETTING_DEFAULTS = {
+    "recommendation.open_margin_c": 2.0,
+    "recommendation.hold_margin_c": 1.0,
+    "recommendation.dewpoint_margin_c": 1.0,
+    "data_quality.suspect_indoor_c": 4.0,
+    "data_quality.suspect_outdoor_c": 8.0,
+    "data_quality.suspect_nws_c": 10.0,
+    "data_quality.suspect_stuck_hours": 12,
+    "data_quality.suspect_stuck_c": 0.2,
+    "ntfy.enabled": True,
+    "ntfy.quiet_start": 22,
+    "ntfy.quiet_end": 7,
+}
 
 def _migrate_7(conn):
     """Issue #63: locations + devices tables, readings gain device_id
@@ -275,6 +290,13 @@ MIGRATIONS = {
     ],
 
     10: _migrate_10,
+
+    11: [
+        """CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""",
+    ],
 }
 
 def _now_iso():
@@ -750,6 +772,42 @@ class Database:
         cur = self.conn.execute("DELETE FROM devices WHERE mac = ?", (mac,))
         self.conn.commit()
         return cur.rowcount > 0
+
+    def seed_settings(self, config):
+        """Seed missing settings from config.yaml (issue #60 Phase 3)."""
+        config = config or {}
+        for key, default in SETTING_DEFAULTS.items():
+            section, name = key.split(".", 1)
+            value = (config.get(section) or {}).get(name, default)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, json.dumps(value)))
+        self.conn.commit()
+
+    def get_settings(self):
+        """All editable settings, defaults filling any gaps."""
+        out = dict(SETTING_DEFAULTS)
+        for key, value in self.conn.execute("SELECT key, value FROM settings"):
+            if key in out:
+                try:
+                    out[key] = json.loads(value)
+                except ValueError:
+                    pass
+        return out
+
+    def set_settings(self, values):
+        """Save known settings only. Returns the keys saved."""
+        saved = []
+        for key, value in (values or {}).items():
+            if key not in SETTING_DEFAULTS:
+                continue
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value)))
+            saved.append(key)
+        self.conn.commit()
+        return saved
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
