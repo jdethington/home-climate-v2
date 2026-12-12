@@ -64,12 +64,12 @@ tells the gateway to forget it via `homeclimate/gateway/cmd`. A removed
 device that reports again comes back active and unassigned, on both sides.
 
 The gateway's own sensor reports as node `indoor0` (location "backdoor")
-every 5 min via MQTT, like a node — `fw_version` is `"gateway"` and
-`batt_v` is null (mains-powered). It counts toward the indoor zone
-average (the recommender groups by location type, not by node name).
-The dashboard shows "Gateway" in place of a firmware update button for
-it; the gateway itself updates over ElegantOTA at
-`http://<gateway-ip>/update`.
+every 5 min via MQTT, like a node — `fw_version` is the gateway
+firmware version and `batt_v` is null (mains-powered). It counts
+toward the indoor zone average (the recommender groups by location
+type, not by node name). The Pi can trigger its firmware update from
+the admin dashboard (see Remote gateway updates (#57)); ElegantOTA at
+`http://<gateway-ip>/update` remains a recovery path.
 
 ## Health monitoring (#54)
 
@@ -635,14 +635,50 @@ Verified locally and live Dec 11, 2026; 217 tests pass.
 Firmware settings (reading interval, Wi-Fi credentials, LED
 brightness/color, and gateway MAC) remain later work.
 
+## Remote gateway updates (#57)
+
+The gateway downloads `pi/firmware/gateway.bin` from the Pi when the
+LAN-only admin dashboard asks it to. Gateway and node firmware have
+separate binaries and manifests, updates are manual only, and the
+gateway accepts firmware URLs only from the Pi. It reports waiting,
+started, or failed status; success is proven when its next reading
+reports the target version. A different gateway version may be
+installed in either direction, so publishing a previous binary is a
+recovery path. ElegantOTA and USB remain available if the gateway
+cannot communicate.
+
+A gateway update neither starts nor restarts while buffered readings
+or pending node commands exist. It waits in RAM until readings drain
+and commands are acknowledged or expire after 15 minutes. Node
+updates requested while the gateway is downloading are stored
+persistently on the Pi and sent when the gateway reports the target
+version; a failed gateway update leaves them queued.
+
+The admin page also gained richer node cards and problem-only System
+Health modals with explanation bubbles. Firmware updates appears only
+when an update is available. Its modal has individual buttons and,
+when sensor nodes are actionable, Update All. Nodes receive commands
+first; when the gateway is included, a Proceed/Cancel popup explains
+that it will wait for readings and node commands before updating
+itself. This is command-delivery sequencing, not a persistent
+coordinator that proves every node finished installing.
+
+Verified Dec 11, 2026: 220 tests pass, the gateway updated live from
+1.1.0 to 1.2.0 after a router-related failed attempt kept the old
+firmware, all nodes reported again, and the admin changes checked
+locally and on the Pi. Waiting for buffered readings or pending
+commands, queued-node release, and Update All Proceed were not
+exercised in a real live update. Admin remains LAN-only under #58;
+firmware updates are not exposed through the public tunnel.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
 - `homeclimate/recommendation` — current OPEN/CLOSED verdict + reasons array
 - `homeclimate/cmd/<node-id>` — downlink commands (e.g. `{"ota": true}`)
-- `homeclimate/status/<node-id>` — node status (e.g. `ota_ready`)
+- `homeclimate/status/<node-id>` — device status (e.g. `ota_ready`, gateway `ota_waiting` / `ota_started` / `ota_failed`)
 - `homeclimate/alerts` — current active dust alerts (retained JSON)
-- `homeclimate/gateway/cmd` — commands for the gateway itself (e.g. `{"forget": "<node-id>"}`)
+- `homeclimate/gateway/cmd` — commands for the gateway itself (`forget`, Pi-triggered firmware update)
 - `homeclimate/pairing` — node pairing announcements (issue #21)
 
 ## Node payload (ESP-NOW binary struct)

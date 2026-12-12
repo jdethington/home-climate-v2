@@ -9,6 +9,7 @@ setting REMOTE_ADDR and headers per request; they assert gating
 behavior only, never database contents.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -454,8 +455,6 @@ def test_device_settings_and_forget(monkeypatch, tmp_path):
     assert resp.status_code == 404
 
 
-
-
 def test_system_settings_page_and_api(monkeypatch, tmp_path):
     dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
     client = dashboard.app.test_client()
@@ -480,4 +479,70 @@ def test_system_settings_page_and_api(monkeypatch, tmp_path):
     assert client.post("/api/settings", json=settings,
                        environ_base=LAN).status_code == 400
 
-    
+
+def test_gateway_update_uses_its_own_manifest(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    firmware = tmp_path / "firmware"
+    firmware.mkdir()
+    monkeypatch.setattr(dashboard, "FIRMWARE_DIR", str(firmware))
+    published = []
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda topic, payload, **kwargs: published.append((topic, payload)))
+    client = dashboard.app.test_client()
+    login(client)
+
+    # Nothing published yet, and the node route can never target indoor0.
+    assert client.post("/api/gateway/update",
+                       environ_base=LAN).status_code == 503
+    assert client.post("/api/update/indoor0",
+                       environ_base=LAN).status_code == 400
+
+    (firmware / "gateway-version.json").write_text(json.dumps(
+        {"version": "1.2.0", "file": "gateway.bin", "md5": "abc"}))
+    status = client.get("/api/status", environ_base=LAN).get_json()
+    assert status["latest_gateway_fw_version"] == "1.2.0"
+
+    resp = client.post("/api/gateway/update", environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.get_json() == {"ok": True, "version": "1.2.0"}
+    topic, payload = published[0]
+    assert topic == "homeclimate/gateway/cmd"
+    command = json.loads(payload)
+    assert command["ota"] is True
+    assert command["url"].endswith("/firmware/gateway.bin")
+    assert command["version"] == "1.2.0"
+    assert client.post("/api/gateway/update", environ_base=TUNNEL,
+                       headers=TUNNEL_HEADERS).status_code == 404
+
+
+def test_node_update_queues_during_gateway_update(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    firmware = tmp_path / "firmware"
+    firmware.mkdir()
+    monkeypatch.setattr(dashboard, "FIRMWARE_DIR", str(firmware))
+    published = []
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda topic, payload, **kwargs: published.append(topic))
+    (firmware / "version.json").write_text(json.dumps(
+        {"version": "1.2.0", "file": "node.bin", "md5": "abc"}))
+    (firmware / "gateway-version.json").write_text(json.dumps(
+        {"version": "1.2.0", "file": "gateway.bin", "md5": "def"}))
+    from database import Database
+    db = Database(dashboard.DB_PATH)
+    db.set_node_status("indoor0", "ota_started", "192.168.0.204")
+    db.close()
+
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/update/indoor1", environ_base=LAN)
+    assert resp.status_code == 200
+    assert resp.get_json()["queued"] is True
+    assert resp.get_json()["message"] == (
+        "Gateway update in progress. Node will update on completion.")
+    assert published == []
+    status = client.get("/api/status", environ_base=LAN).get_json()
+    assert status["pending_node_updates"][0]["node_id"] == "indoor1"
+    assert status["pending_node_updates"][0]["gateway_version"] == "1.2.0"
+

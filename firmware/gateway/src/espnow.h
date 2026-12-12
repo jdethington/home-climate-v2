@@ -16,3 +16,8 @@ bool espnowSend(const String &nodeId, const uint8_t *data, unsigned int length);
 // so the command is forwarded when its next reading arrives (it's awake and
 // listening then). Cleared when the node acks (ota_ready) or after 15 min.
 void queueCommand(const String &nodeId, const uint8_t *data, unsigned int length);
+
+// Node commands still waiting for an acknowledgement or expiry. A
+// gateway update must not start or restart over these: they live only
+// in RAM and a reboot would lose them (issue #57).
+int pendingCommandCount();

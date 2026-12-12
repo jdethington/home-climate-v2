@@ -70,11 +70,29 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function freshOtaStatus(nodeId, statuses) {
+function freshStatus(nodeId, statuses) {
   const st = (statuses || []).find((x) => x.node_id === nodeId);
-  if (!st || st.status !== "ota_ready" || !st.ip) return null;
+  if (!st) return null;
   if (Date.now() - new Date(st.ts).getTime() > OTA_FRESH_MS) return null;
   return st;
+}
+
+function freshOtaStatus(nodeId, statuses) {
+  const st = freshStatus(nodeId, statuses);
+  return st && st.status === "ota_ready" && st.ip ? st : null;
+}
+
+// Published version this device can install, or null. Nodes only move
+// forward; the gateway can install any different version, including a
+// downgrade to a known-good binary (issue #57).
+function updateTarget(s, data) {
+  const latest =
+    s.node_id === "indoor0"
+      ? data.latest_gateway_fw_version
+      : data.latest_fw_version;
+  if (!latest) return null;
+  const cmp = compareVersions(s.fw_version, latest);
+  return (s.node_id === "indoor0" ? cmp !== 0 : cmp < 0) ? latest : null;
 }
 
 function applyUnitUI() {
@@ -107,13 +125,7 @@ function metaLine(s, data) {
   parts.push("FW " + s.fw_version);
   if (s.batt_v !== null) parts.push(s.batt_v.toFixed(2) + " V");
   const latestFw = data.latest_fw_version;
-  if (
-    latestFw &&
-    s.node_id !== "indoor0" &&
-    compareVersions(s.fw_version, latestFw) < 0
-  ) {
-    parts.push("update available");
-  }
+  if (updateTarget(s, data)) parts.push("update available");
   if ((data.suspects || {})[s.node_id]) parts.push("suspect");
   const stuck = (data.stuck_sensors || {})[s.node_id];
   if (stuck) parts.push("stuck " + stuck);
@@ -143,15 +155,38 @@ function nodeCard(s, data) {
   card.className = "card" + (isStale(s) ? " stale" : "");
   const suspect = (data.suspects || {})[s.node_id];
   const stuck = (data.stuck_sensors || {})[s.node_id];
+  const dew = dewPointC(s.temp_c, s.humidity);
+  const target = updateTarget(s, data);
+  const offsetC = s.temp_offset_c || 0;
+  const offset = unit === "F" ? (offsetC * 9) / 5 : offsetC;
+  const zone =
+    s.zone_role === "zone1"
+      ? "Zone 1"
+      : s.zone_role === "zone2"
+        ? "Zone 2"
+        : "—";
+  const identity = s.node_id + (s.node_id === "indoor0" ? " · gateway" : "");
   card.innerHTML = `
-        <h2></h2>
+        <div class="node-card-head">
+            <span class="dot ${sensorState(s, data)}"></span>
+            <h2></h2>
+        </div>
+        <div class="node-meta">${identity}</div>
         <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
         ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
         ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
         <div class="row"><span class="label">Humidity</span>
             <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
+        <div class="row"><span class="label">Dew point</span>
+            <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
+        <div class="row"><span class="label">Battery</span>
+            <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
         <div class="row"><span class="label">Firmware</span>
-            <span class="val">${s.fw_version}</span></div>
+            <span class="val">${s.fw_version}${target ? " → " + target : ""}</span></div>
+        <div class="row"><span class="label">LED / zone</span>
+            <span class="val">${s.display_number == null ? "—" : s.display_number} / ${zone}</span></div>
+        <div class="row"><span class="label">Temp offset</span>
+            <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
         <div class="row"><span class="label">Last seen</span>
             <span class="val">${fmtAge(s.ts)}</span></div>`;
   card.querySelector("h2").textContent = s.display_name;
@@ -159,51 +194,219 @@ function nodeCard(s, data) {
   return card;
 }
 
+let currentHealthKind = null;
+let pendingUpdateAll = null;
+
+function updateButtonLabel(s, data) {
+  const queued = (data.pending_node_updates || []).some(
+    (x) => x.node_id === s.node_id,
+  );
+  if (queued) return "Queued";
+  const status = freshStatus(s.node_id, data.node_status);
+  if (status && status.status === "ota_waiting") return "Waiting";
+  if (status && status.status === "ota_started") return "Updating";
+  return pendingUpdates.has(s.node_id) ? "Requested" : "Update";
+}
+
+function healthGroups(data) {
+  const sensors = data.sensors || [];
+  return {
+    reporting: sensors.filter((s) => isStale(s)),
+    suspect: sensors.filter((s) => (data.suspects || {})[s.node_id]),
+    stuck: sensors.filter((s) => (data.stuck_sensors || {})[s.node_id]),
+    firmware: sensors.filter((s) => updateTarget(s, data)),
+  };
+}
+
+function healthDetail(kind, s, data) {
+  if (kind === "reporting") return `Last seen ${fmtAge(s.ts)}`;
+  if (kind === "suspect") return convertReason(data.suspects[s.node_id]);
+  if (kind === "stuck")
+    return `No valid reading for ${data.stuck_sensors[s.node_id]}`;
+  return `${s.fw_version} → ${updateTarget(s, data)}`;
+}
+
+function openHealthModal(kind, data = lastStatus) {
+  const titles = {
+    reporting: "Nodes not reporting",
+    suspect: "Suspect sensors",
+    stuck: "Stuck sensors",
+    firmware: "Firmware updates",
+  };
+  const nodes = healthGroups(data)[kind];
+  if (nodes.length === 0) {
+    closeHealthModal();
+    return;
+  }
+  currentHealthKind = kind;
+  document.getElementById("healthTitle").textContent = titles[kind];
+  const list = document.getElementById("healthList");
+  const actions = document.getElementById("healthActions");
+  list.innerHTML = "";
+  actions.innerHTML = "";
+  nodes.forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "node-row";
+    row.innerHTML = `
+        <span class="dot ${sensorState(s, data)}"></span>
+        <div class="node-main">
+            <div class="node-name"></div>
+            <div class="node-meta"></div>
+        </div>`;
+    row.querySelector(".node-name").textContent = s.display_name;
+    row.querySelector(".node-meta").textContent =
+      `${s.node_id} · ${healthDetail(kind, s, data)}`;
+    if (kind === "firmware") {
+      const btn = document.createElement("button");
+      btn.className = "btn-accent";
+      btn.textContent = updateButtonLabel(s, data);
+      btn.disabled = btn.textContent !== "Update";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        startUpdate(s, btn);
+      });
+      row.appendChild(btn);
+    }
+    row.addEventListener("click", () => {
+      closeHealthModal();
+      openNodeModal(s);
+    });
+    list.appendChild(row);
+  });
+  if (kind === "firmware") {
+    const available = nodes.filter(
+      (s) => updateButtonLabel(s, data) === "Update",
+    );
+    const sensorNodes = available.filter((s) => s.node_id !== "indoor0");
+    const gateway = available.find((s) => s.node_id === "indoor0") || null;
+    if (sensorNodes.length) {
+      const btn = document.createElement("button");
+      btn.className = "btn-accent";
+      btn.textContent = gateway ? "Update all" : "Update all nodes";
+      btn.addEventListener("click", () =>
+        openUpdateAll(sensorNodes, gateway, data),
+      );
+      actions.appendChild(btn);
+    }
+  }
+  document.getElementById("healthModal").hidden = false;
+}
+
+function closeHealthModal() {
+  currentHealthKind = null;
+  document.getElementById("healthModal").hidden = true;
+}
+
+function openUpdateAll(nodes, gateway, data) {
+  pendingUpdateAll = { nodes, gateway };
+  const gatewayStatus = freshStatus("indoor0", data.node_status);
+  let text;
+  if (gateway) {
+    text =
+      "Sensor nodes will receive their update commands first. " +
+      "The gateway will wait until buffered readings are sent and " +
+      "node commands are acknowledged or expire, then update itself. " +
+      "A node that does not respond within 15 minutes will be skipped.";
+  } else if (gatewayStatus && gatewayStatus.status === "ota_started") {
+    text =
+      "The gateway update is already in progress. Sensor node updates " +
+      "will be queued on the Pi and sent when the gateway reports " +
+      "its new firmware.";
+  } else {
+    text =
+      "Sensor nodes will receive their update commands. Each " +
+      "command waits until that node reports; a node that does not " +
+      "respond within 15 minutes will be skipped.";
+  }
+  document.getElementById("updateAllText").textContent = text;
+  document.getElementById("updateAllModal").hidden = false;
+}
+
+function closeUpdateAll() {
+  pendingUpdateAll = null;
+  document.getElementById("updateAllModal").hidden = true;
+}
+
+async function proceedUpdateAll() {
+  if (!pendingUpdateAll) return;
+  const { nodes, gateway } = pendingUpdateAll;
+  const proceed = document.getElementById("updateAllProceed");
+  const cancel = document.getElementById("updateAllCancel");
+  proceed.disabled = true;
+  cancel.disabled = true;
+  try {
+    // Sequential on purpose: if a node request fails, stop before
+    // asking the gateway to update over an incomplete set.
+    for (const s of nodes) await requestUpdate(s);
+    if (gateway) await requestUpdate(gateway);
+    closeUpdateAll();
+  } catch (err) {
+    closeUpdateAll();
+    alert(`Update all stopped: ${err.message}`);
+  } finally {
+    proceed.disabled = false;
+    cancel.disabled = false;
+    try {
+      await loadStatus();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+}
+
 function renderHealth(data) {
   const sensors = data.sensors || [];
-  const reporting = sensors.filter((s) => !isStale(s)).length;
-  const suspectCount = Object.keys(data.suspects || {}).length;
-  const stuckCount = Object.keys(data.stuck_sensors || {}).length;
-  const latestFw = data.latest_fw_version;
-  const updates = sensors.filter(
-    (s) =>
-      latestFw &&
-      s.node_id !== "indoor0" &&
-      compareVersions(s.fw_version, latestFw) < 0,
-  ).length;
-  const gateway = sensors.find((s) => s.node_id === "indoor0");
+  const groups = healthGroups(data);
+  const reporting = sensors.length - groups.reporting.length;
   const stats = [
     {
+      kind: "reporting",
       num: `${reporting} / ${sensors.length}`,
       lbl: "Nodes reporting",
-      cls: reporting === sensors.length ? "good" : "bad",
+      help: "Nodes reporting: Nodes with a reading in the last 15 minutes. Click when a node is missing to see only the problem nodes.",
+      cls: groups.reporting.length ? "bad" : "good",
     },
     {
-      num: suspectCount,
+      kind: "suspect",
+      num: groups.suspect.length,
       lbl: "Suspect sensors",
-      cls: suspectCount ? "warn" : "good",
+      help: "Suspect sensors: Nodes that are reporting, but whose readings look wrong compared with the other sensors or the weather. Placement, such as direct sun, can cause this.",
+      cls: groups.suspect.length ? "warn" : "good",
     },
     {
-      num: stuckCount,
-      lbl: "Stuck / silent",
-      cls: stuckCount ? "bad" : "good",
-    },
-    { num: updates, lbl: "Firmware updates", cls: updates ? "warn" : "good" },
-    {
-      num: gateway ? gateway.fw_version : "—",
-      lbl: "Gateway firmware",
-      cls: "",
+      kind: "stuck",
+      num: groups.stuck.length,
+      lbl: "Stuck sensors",
+      help: "Stuck sensors: Nodes that are still reporting, but whose last six readings had no valid temperature.",
+      cls: groups.stuck.length ? "bad" : "good",
     },
   ];
-  document.getElementById("healthStats").innerHTML = stats
-    .map(
-      (st) => `
-        <div class="stat ${st.cls}">
-            <div class="num">${st.num}</div>
-            <div class="lbl">${st.lbl}</div>
-        </div>`,
-    )
-    .join("");
+  if (groups.firmware.length) {
+    stats.push({
+      kind: "firmware",
+      num: groups.firmware.length,
+      lbl: "Firmware updates",
+      help: "Firmware updates: Nodes or the gateway with published firmware available. Click to update them individually or all together.",
+      cls: "warn",
+    });
+  }
+  const el = document.getElementById("healthStats");
+  el.innerHTML = "";
+  stats.forEach((st) => {
+    const card = document.createElement("div");
+    const clickable = groups[st.kind].length > 0;
+    card.className = `stat ${st.cls}` + (clickable ? " clickable" : "");
+    card.innerHTML = `
+        <div class="num">${st.num}</div>
+        <div class="lbl"><span class="setting-name" tabindex="0"></span></div>`;
+    const name = card.querySelector(".setting-name");
+    name.textContent = st.lbl;
+    name.dataset.help = st.help;
+    if (clickable)
+      card.addEventListener("click", () => openHealthModal(st.kind, data));
+    el.appendChild(card);
+  });
+  if (currentHealthKind) openHealthModal(currentHealthKind, data);
 }
 
 function renderAlerts(data) {
@@ -364,22 +567,41 @@ function scheduleStatus() {
 function fillModalInfo(s) {
   modalSensor = s;
   const data = lastStatus || {};
-  const latestFw = data.latest_fw_version;
   const isGateway = s.node_id === "indoor0";
+  const latestFw = isGateway
+    ? data.latest_gateway_fw_version
+    : data.latest_fw_version;
+  const target = updateTarget(s, data);
   const ota = freshOtaStatus(s.node_id, data.node_status);
+  const gatewayStatus = isGateway
+    ? freshStatus(s.node_id, data.node_status)
+    : null;
   const pending = pendingUpdates.has(s.node_id);
-  const updateAvailable =
-    latestFw && !isGateway && compareVersions(s.fw_version, latestFw) < 0;
+  const queued = (data.pending_node_updates || []).some(
+    (x) => x.node_id === s.node_id,
+  );
+  const updateButton = `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
   let fwHtml;
-  if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
+
+  if (gatewayStatus && gatewayStatus.status === "ota_waiting")
+    fwHtml = `${s.fw_version} — waiting for buffered readings or node commands…`;
+  else if (gatewayStatus && gatewayStatus.status === "ota_started")
+    fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
+  else if (gatewayStatus && gatewayStatus.status === "ota_failed" && target)
+    fwHtml = `${s.fw_version} — update failed ` + updateButton;
+  else if (queued)
+    fwHtml = `${s.fw_version} — Gateway update in progress. Node will update on completion.`;
+  else if (ota) fwHtml = `${s.fw_version} — updating to ${latestFw}…`;
   else if (pending)
-    fwHtml = `${s.fw_version} — waiting for node… (up to 5 min)`;
-  else if (updateAvailable) {
-    fwHtml =
-      `${s.fw_version} → ${latestFw} available ` +
-      `<button class="btn-accent" id="modalUpdate">Update firmware</button>`;
+    fwHtml = isGateway
+      ? `${s.fw_version} — update requested…`
+      : `${s.fw_version} — waiting for node… (up to 5 min)`;
+  else if (target) {
+    fwHtml = `${s.fw_version} → ${target} available ` + updateButton;
   } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
+
   const dew = dewPointC(s.temp_c, s.humidity);
+
   document.getElementById("modalInfo").innerHTML = `
         <div class="row"><span class="label">MAC</span>
             <span class="val">${s.device_mac || "—"}</span></div>
@@ -393,10 +615,13 @@ function fillModalInfo(s) {
             <span class="val">${fwHtml}</span></div>
         <div class="row"><span class="label">Last seen</span>
             <span class="val">${fmtAge(s.ts)}</span></div>`;
+
   const updateBtn = document.getElementById("modalUpdate");
+
   if (updateBtn) {
     updateBtn.addEventListener("click", () => startUpdate(s, updateBtn));
   }
+
   document.getElementById("modalRemove").hidden = isGateway;
 }
 
@@ -480,14 +705,24 @@ function closeNodeModal() {
   modalSensor = null;
 }
 
+async function requestUpdate(s) {
+  const isGateway = s.node_id === "indoor0";
+  const res = await fetch(
+    isGateway ? "/api/gateway/update" : `/api/update/${s.node_id}`,
+    { method: "POST" },
+  );
+  const data = await res.json();
+  if (!data.ok)
+    throw new Error(`${s.display_name}: ${data.error || "publish failed"}`);
+  pendingUpdates.add(s.node_id);
+  waitForOta(s.node_id, data.version);
+  return data;
+}
+
 async function startUpdate(s, btn) {
   btn.disabled = true;
   try {
-    const res = await fetch(`/api/update/${s.node_id}`, { method: "POST" });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || "publish failed");
-    pendingUpdates.add(s.node_id);
-    waitForOta(s.node_id, lastStatus.latest_fw_version);
+    await requestUpdate(s);
     await loadStatus();
   } catch (err) {
     alert(`Update failed: ${err.message}`);
@@ -497,29 +732,41 @@ async function startUpdate(s, btn) {
 
 function waitForOta(nodeId, targetVersion) {
   if (otaPollers[nodeId]) clearInterval(otaPollers[nodeId]);
+
   let tries = 0;
+
   otaPollers[nodeId] = setInterval(async () => {
     tries++;
+
     try {
       await loadStatus();
     } catch (e) {
       console.error(e);
     }
+
     const s =
       lastStatus &&
       (lastStatus.sensors || []).find((x) => x.node_id === nodeId);
-    const done = s && compareVersions(s.fw_version, targetVersion) >= 0;
-    if (done || tries >= 12) {
+    const status = lastStatus && freshStatus(nodeId, lastStatus.node_status);
+    const failed = status && status.status === "ota_failed";
+    const done =
+      s &&
+      (nodeId === "indoor0"
+        ? compareVersions(s.fw_version, targetVersion) === 0
+        : compareVersions(s.fw_version, targetVersion) >= 0);
+
+    if (done || failed || tries >= 36) {
       clearInterval(otaPollers[nodeId]);
       delete otaPollers[nodeId];
       pendingUpdates.delete(nodeId);
+
       try {
         await loadStatus();
       } catch (e) {
         console.error(e);
       }
     }
-  }, 30 * 1000);
+  }, 10 * 1000);
 }
 
 async function removeDevice(mac, label, btn) {
@@ -587,6 +834,26 @@ document.getElementById("reasonsClose").addEventListener("click", () => {
 
 document.getElementById("reasonsModal").addEventListener("click", (e) => {
   if (e.target.id === "reasonsModal") e.target.hidden = true;
+});
+
+document
+  .getElementById("healthClose")
+  .addEventListener("click", closeHealthModal);
+
+document.getElementById("healthModal").addEventListener("click", (e) => {
+  if (e.target.id === "healthModal") closeHealthModal();
+});
+
+document
+  .getElementById("updateAllProceed")
+  .addEventListener("click", proceedUpdateAll);
+
+document
+  .getElementById("updateAllCancel")
+  .addEventListener("click", closeUpdateAll);
+
+document.getElementById("updateAllModal").addEventListener("click", (e) => {
+  if (e.target.id === "updateAllModal") closeUpdateAll();
 });
 
 document.getElementById("nodeModal").addEventListener("click", (e) => {

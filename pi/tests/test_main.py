@@ -66,3 +66,29 @@ def test_reading_timestamp_computes_past_ts():
     assert before - timedelta(seconds=3605) <= parsed
     assert parsed <= before - timedelta(seconds=3595)
 
+
+def test_pending_node_update_releases_only_on_target_gateway(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.queue_node_update(
+        "indoor1", "http://pi/firmware/node.bin", "1.2.0", "1.2.0")
+    published = []
+
+    class Result:
+        rc = 0
+
+    class Client:
+        def publish(self, topic, payload):
+            published.append((topic, json.loads(payload)))
+            return Result()
+
+    main.release_pending_node_updates(Client(), db, "1.1.0")
+    assert published == []
+    assert len(db.get_pending_node_updates()) == 1
+
+    main.release_pending_node_updates(Client(), db, "1.2.0")
+    assert published == [(
+        "homeclimate/cmd/indoor1",
+        {"ota": True, "url": "http://pi/firmware/node.bin"})]
+    assert db.get_pending_node_updates() == []
+
+

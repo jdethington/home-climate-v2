@@ -527,6 +527,17 @@ section > h2 {
   color: var(--open);
 }
 
+.stat.clickable {
+  cursor: pointer;
+}
+.stat.clickable:hover {
+  border-color: var(--accent);
+}
+
+#updateAllModal .modal {
+  width: min(480px, 100%);
+}
+
 .view-toggle {
   display: flex;
   justify-content: flex-end;
@@ -604,6 +615,18 @@ section > h2 {
 }
 .node-cards .card {
   cursor: pointer;
+}
+
+.node-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.node-card-head h2 {
+  margin-bottom: 0;
+}
+.node-cards .node-meta {
+  margin: 0.2rem 0 0.6rem;
 }
 
 button {
