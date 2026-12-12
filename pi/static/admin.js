@@ -155,15 +155,38 @@ function nodeCard(s, data) {
   card.className = "card" + (isStale(s) ? " stale" : "");
   const suspect = (data.suspects || {})[s.node_id];
   const stuck = (data.stuck_sensors || {})[s.node_id];
+  const dew = dewPointC(s.temp_c, s.humidity);
+  const target = updateTarget(s, data);
+  const offsetC = s.temp_offset_c || 0;
+  const offset = unit === "F" ? (offsetC * 9) / 5 : offsetC;
+  const zone =
+    s.zone_role === "zone1"
+      ? "Zone 1"
+      : s.zone_role === "zone2"
+        ? "Zone 2"
+        : "—";
+  const identity = s.node_id + (s.node_id === "indoor0" ? " · gateway" : "");
   card.innerHTML = `
-        <h2></h2>
+        <div class="node-card-head">
+            <span class="dot ${sensorState(s, data)}"></span>
+            <h2></h2>
+        </div>
+        <div class="node-meta">${identity}</div>
         <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
         ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
         ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
         <div class="row"><span class="label">Humidity</span>
             <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
+        <div class="row"><span class="label">Dew point</span>
+            <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
+        <div class="row"><span class="label">Battery</span>
+            <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
         <div class="row"><span class="label">Firmware</span>
-            <span class="val">${s.fw_version}</span></div>
+            <span class="val">${s.fw_version}${target ? " → " + target : ""}</span></div>
+        <div class="row"><span class="label">LED / zone</span>
+            <span class="val">${s.display_number == null ? "—" : s.display_number} / ${zone}</span></div>
+        <div class="row"><span class="label">Temp offset</span>
+            <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
         <div class="row"><span class="label">Last seen</span>
             <span class="val">${fmtAge(s.ts)}</span></div>`;
   card.querySelector("h2").textContent = s.display_name;

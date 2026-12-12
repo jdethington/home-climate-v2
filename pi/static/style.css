@@ -606,6 +606,18 @@ section > h2 {
   cursor: pointer;
 }
 
+.node-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.node-card-head h2 {
+  margin-bottom: 0;
+}
+.node-cards .node-meta {
+  margin: 0.2rem 0 0.6rem;
+}
+
 button {
   font-size: 0.9rem;
   border-radius: 999px;
