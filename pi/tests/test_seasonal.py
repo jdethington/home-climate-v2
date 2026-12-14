@@ -3,9 +3,11 @@ from datetime import datetime, timedelta, timezone
 
 from nws_forecast import Forecast, ForecastPeriod
 from seasonal import (
+    Conditions,
     SeasonalSettings,
     ThermostatStatus,
     choose_season,
+    decide,
     fahrenheit_c,
 )
 
@@ -126,4 +128,201 @@ def test_missing_forecast_has_no_auto_season():
     choice = choose_season(SeasonalSettings(), None, START)
     assert choice.season is None
 
-    
+
+def _conditions(indoor_f, outdoor_f, indoor_dew_f=50, outdoor_dew_f=40):
+    return Conditions(
+        indoor_temp_c=fahrenheit_c(indoor_f),
+        indoor_dewpoint_c=(
+            None if indoor_dew_f is None else fahrenheit_c(indoor_dew_f)
+        ),
+        outdoor_temp_c=fahrenheit_c(outdoor_f),
+        outdoor_dewpoint_c=(
+            None if outdoor_dew_f is None else fahrenheit_c(outdoor_dew_f)
+        ),
+    )
+
+
+def _change_periods(forecast, indexes, **changes):
+    periods = list(forecast.periods)
+    for index in indexes:
+        periods[index] = replace(periods[index], **changes)
+    return replace(forecast, periods=tuple(periods))
+
+
+def test_winter_opens_to_bank_heat():
+    decision = decide(
+        SeasonalSettings(), "winter", _conditions(70, 72), _forecast(), START
+    )
+    assert decision.state == "OPEN"
+    assert decision.direction == "warming"
+
+
+def test_winter_stays_open_while_outdoor_is_warmer_at_all():
+    decision = decide(
+        SeasonalSettings(),
+        "winter",
+        _conditions(70, 70.5),
+        _forecast(),
+        START,
+        state="OPEN",
+        direction="warming",
+    )
+    assert decision.state == "OPEN"
+
+
+def test_winter_closes_at_comfort_high():
+    decision = decide(
+        SeasonalSettings(),
+        "winter",
+        _conditions(75, 78),
+        _forecast(),
+        START,
+        state="OPEN",
+        direction="warming",
+    )
+    assert decision.state == "CLOSED"
+
+
+def test_winter_needs_a_cold_night():
+    forecast = _change_periods(
+        _forecast(), range(9, 19), temp_c=fahrenheit_c(70)
+    )
+    decision = decide(
+        SeasonalSettings(), "winter", _conditions(70, 72), forecast, START
+    )
+    assert decision.state == "CLOSED"
+    assert "overnight" in decision.reasons[0]
+
+
+def test_warming_dew_point_high_blocks_opening():
+    decision = decide(
+        SeasonalSettings(),
+        "winter",
+        _conditions(70, 72, outdoor_dew_f=61),
+        _forecast(),
+        START,
+    )
+    assert decision.state == "CLOSED"
+    assert "dew point" in decision.reasons[0]
+
+
+def test_summer_opens_to_bank_cooling():
+    decision = decide(
+        SeasonalSettings(),
+        "summer",
+        _conditions(78, 70, indoor_dew_f=50, outdoor_dew_f=50),
+        _forecast(low_f=65, high_f=90),
+        START,
+    )
+    assert decision.state == "OPEN"
+    assert decision.direction == "cooling"
+
+
+def test_cooling_dew_point_difference_can_allow_higher_dew_point():
+    settings = SeasonalSettings(cooling_dewpoint_difference_c=50 / 9)
+    decision = decide(
+        settings,
+        "summer",
+        _conditions(78, 70, indoor_dew_f=50, outdoor_dew_f=60),
+        _forecast(low_f=65, high_f=90),
+        START,
+    )
+    assert decision.state == "OPEN"
+
+
+def test_summer_closes_at_comfort_low():
+    decision = decide(
+        SeasonalSettings(),
+        "summer",
+        _conditions(72, 68),
+        _forecast(low_f=65, high_f=90),
+        START,
+        state="OPEN",
+        direction="cooling",
+    )
+    assert decision.state == "CLOSED"
+
+
+def test_spring_fall_outdoor_temperature_chooses_direction():
+    forecast = _forecast(low_f=55, high_f=82)
+    warming = decide(
+        SeasonalSettings(),
+        "spring_fall",
+        _conditions(73.5, 75),
+        forecast,
+        START,
+    )
+    cooling = decide(
+        SeasonalSettings(),
+        "spring_fall",
+        _conditions(73.5, 70),
+        forecast,
+        START,
+    )
+    assert warming.direction == "warming"
+    assert cooling.direction == "cooling"
+
+
+def test_spring_fall_neither_forecast_stays_closed():
+    forecast = _change_periods(
+        _forecast(low_f=65, high_f=74),
+        range(9, 19),
+        temp_c=fahrenheit_c(70),
+    )
+    decision = decide(
+        SeasonalSettings(),
+        "spring_fall",
+        _conditions(73.5, 75),
+        forecast,
+        START,
+    )
+    assert decision.state == "CLOSED"
+
+
+def test_open_direction_does_not_flip_straight_to_the_other():
+    decision = decide(
+        SeasonalSettings(),
+        "spring_fall",
+        _conditions(74, 68),
+        _forecast(low_f=55, high_f=82),
+        START,
+        state="OPEN",
+        direction="warming",
+    )
+    assert decision.state == "CLOSED"
+    assert decision.direction is None
+
+
+def test_dust_and_rain_are_hard_vetoes():
+    settings = SeasonalSettings()
+    conditions = _conditions(70, 72)
+    dust = decide(
+        settings,
+        "winter",
+        conditions,
+        _forecast(),
+        START,
+        dust_alert="Blowing Dust Advisory",
+    )
+    rainy = _change_periods(_forecast(), [1], rain_chance=50.0)
+    rain = decide(settings, "winter", conditions, rainy, START)
+    assert dust.state == "CLOSED" and "dust" in dust.reasons[0]
+    assert rain.state == "CLOSED" and "rain" in rain.reasons[0]
+
+
+def test_missing_dew_point_or_forecast_fails_closed():
+    settings = SeasonalSettings()
+    missing_dew = decide(
+        settings,
+        "winter",
+        _conditions(70, 72, outdoor_dew_f=None),
+        _forecast(),
+        START,
+    )
+    missing_forecast = decide(
+        settings, "winter", _conditions(70, 72), None, START
+    )
+    assert missing_dew.state == "CLOSED"
+    assert missing_forecast.state == "CLOSED"
+
+
