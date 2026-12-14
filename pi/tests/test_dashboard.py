@@ -593,3 +593,25 @@ def test_seasonal_settings_defaults_and_validation(monkeypatch, tmp_path):
         "/api/settings", json=invalid, environ_base=LAN
     ).status_code == 400
 
+
+def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    page = client.get("/settings", environ_base=LAN).get_data(as_text=True)
+    page = " ".join(page.split())
+    for text in (
+        "Season",
+        "Banking",
+        "Moisture and rain",
+        'id="hamburger"',
+        'data-key="seasonal.season"',
+        'data-key="seasonal.winter_heating_setpoint_c"',
+        'data-key="seasonal.rain_chance_limit"',
+        "Home: unavailable",
+        'data-suggestion="heating"',
+    ):
+        assert text in page
+    assert page.count('class="card settings-card collapsed"') == 5
+    assert 'data-key="recommendation.open_margin_c"' not in page
+
