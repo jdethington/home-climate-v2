@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from nws_forecast import (
     next_24h_range_c,
     overnight_low_c,
+    periods_overlapping,
     rain_chance_percent,
 )
 
@@ -351,3 +352,77 @@ def decide(
         return _closed(state, failure)
     prefix = "opening" if opening else "staying open"
     return Decision("OPEN", chosen, [f"{prefix}: {headline}"] + reasons)
+
+@dataclass(frozen=True)
+class PredictedWindow:
+    start: datetime
+    end: datetime
+    direction: str
+
+
+def predict_windows(
+    settings,
+    season,
+    indoor_temp_c,
+    indoor_dewpoint_c,
+    forecast,
+    now,
+    state="CLOSED",
+    direction=None,
+    dust_alert=None,
+    dust_expires=None,
+):
+    """Estimate helpful OPEN windows in the next 24 hours.
+
+    Indoor temperature and dew point are held constant. This is a
+    planning estimate, not a thermal model: opening the house will
+    change the indoor temperature, and the live recommendation will
+    judge the real sensors when that hour arrives.
+    """
+    if season not in SEASON_LABELS or forecast is None:
+        return []
+
+    end = now + timedelta(hours=24)
+    windows = []
+    for period in periods_overlapping(forecast, now, end):
+        moment = max(now, period.start)
+        active_dust = dust_alert if (
+            dust_alert
+            and (dust_expires is None or moment < dust_expires)
+        ) else None
+        decision = decide(
+            settings,
+            season,
+            Conditions(
+                indoor_temp_c=indoor_temp_c,
+                indoor_dewpoint_c=indoor_dewpoint_c,
+                outdoor_temp_c=period.temp_c,
+                outdoor_dewpoint_c=period.dewpoint_c,
+            ),
+            forecast,
+            moment,
+            state=state,
+            direction=direction,
+            dust_alert=active_dust,
+        )
+        state = decision.state
+        direction = decision.direction
+        if state != "OPEN":
+            continue
+
+        window = PredictedWindow(
+            start=moment,
+            end=min(period.end, end),
+            direction=direction,
+        )
+        if (
+            windows
+            and windows[-1].direction == window.direction
+            and windows[-1].end == window.start
+        ):
+            previous = windows.pop()
+            window = PredictedWindow(
+                previous.start, window.end, window.direction
+            )
+        windows.append(window)
+    return windows

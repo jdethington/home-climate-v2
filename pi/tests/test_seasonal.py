@@ -9,6 +9,7 @@ from seasonal import (
     choose_season,
     decide,
     fahrenheit_c,
+    predict_windows,
 )
 
 START = datetime(2026, 12, 14, 13, 0, tzinfo=timezone(timedelta(hours=-7)))
@@ -324,5 +325,81 @@ def test_missing_dew_point_or_forecast_fails_closed():
     )
     assert missing_dew.state == "CLOSED"
     assert missing_forecast.state == "CLOSED"
+
+
+def _predict(forecast, **kwargs):
+    return predict_windows(
+        SeasonalSettings(),
+        "winter",
+        fahrenheit_c(70),
+        fahrenheit_c(50),
+        forecast,
+        START,
+        **kwargs,
+    )
+
+
+def test_prediction_merges_consecutive_helpful_hours():
+    forecast = _forecast()
+    forecast = _change_periods(
+        forecast, [2, 3], temp_c=fahrenheit_c(72)
+    )
+    forecast = _change_periods(
+        forecast, [4], temp_c=fahrenheit_c(70.5)
+    )
+    windows = _predict(forecast)
+    assert len(windows) == 1
+    assert windows[0].start == START + timedelta(hours=2)
+    assert windows[0].end == START + timedelta(hours=5)
+    assert windows[0].direction == "warming"
+
+
+def test_prediction_rain_splits_a_window():
+    forecast = _change_periods(
+        _forecast(), [2, 3, 4, 5], temp_c=fahrenheit_c(72)
+    )
+    forecast = _change_periods(forecast, [4], rain_chance=50.0)
+    windows = _predict(forecast)
+    assert [(window.start, window.end) for window in windows] == [
+        (START + timedelta(hours=2), START + timedelta(hours=3)),
+        (START + timedelta(hours=5), START + timedelta(hours=6)),
+    ]
+
+
+def test_prediction_dust_blocks_until_it_expires():
+    forecast = _change_periods(
+        _forecast(), [2, 3, 4, 5], temp_c=fahrenheit_c(72)
+    )
+    windows = _predict(
+        forecast,
+        dust_alert="Blowing Dust Advisory",
+        dust_expires=START + timedelta(hours=4),
+    )
+    assert len(windows) == 1
+    assert windows[0].start == START + timedelta(hours=4)
+    assert windows[0].end == START + timedelta(hours=6)
+
+
+def test_prediction_starts_from_the_current_open_state():
+    forecast = _change_periods(
+        _forecast(), [0], temp_c=fahrenheit_c(70.5)
+    )
+    assert _predict(forecast) == []
+    windows = _predict(forecast, state="OPEN", direction="warming")
+    assert len(windows) == 1
+    assert windows[0].end == START + timedelta(hours=1)
+
+
+def test_prediction_stops_at_24_hours():
+    forecast = _change_periods(
+        _forecast(), [23, 24], temp_c=fahrenheit_c(72)
+    )
+    windows = _predict(forecast)
+    assert len(windows) == 1
+    assert windows[0].end == START + timedelta(hours=24)
+
+
+def test_prediction_without_a_forecast_is_empty():
+    assert _predict(None) == []
 
 
