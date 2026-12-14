@@ -4,6 +4,7 @@
 // are differences stored in Celsius: Fahrenheit is Celsius * 1.8,
 // with no +32.
 let defaults = {};
+let loadedSettings = {};
 let unit = localStorage.getItem("homeclimate-unit") || "F";
 
 function applyUnit() {
@@ -36,6 +37,7 @@ function showValue(field, value) {
 async function loadSettings() {
   const data = await (await fetch("/api/settings")).json();
   defaults = data.defaults || {};
+  loadedSettings = data.settings || {};
   for (const field of fields()) {
     showValue(field, data.settings[field.dataset.key]);
   }
@@ -56,7 +58,7 @@ document
   .getElementById("systemSettings")
   .addEventListener("submit", async (e) => {
     e.preventDefault();
-    const values = {};
+    const values = { ...loadedSettings };
     for (const field of fields()) {
       if (field.type === "checkbox") {
         values[field.dataset.key] = field.checked;
@@ -92,6 +94,7 @@ document
     } finally {
       button.disabled = false;
     }
+    loadedSettings = data.settings || values;
   });
 
 document.getElementById("unitSwitch").addEventListener("change", (e) => {

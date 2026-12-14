@@ -546,3 +546,50 @@ def test_node_update_queues_during_gateway_update(monkeypatch, tmp_path):
     assert status["pending_node_updates"][0]["node_id"] == "indoor1"
     assert status["pending_node_updates"][0]["gateway_version"] == "1.2.0"
 
+
+def test_seasonal_settings_defaults_and_validation(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    data = client.get("/api/settings", environ_base=LAN).get_json()
+    settings = data["settings"]
+    assert settings["seasonal.season"] == "auto"
+    assert settings["seasonal.overriding_thermostat"] == "Home"
+    assert settings["seasonal.rain_chance_limit"] == 50.0
+
+    settings["seasonal.season"] = "winter"
+    settings["seasonal.use_thermostat_mode"] = True
+    assert client.post(
+        "/api/settings", json=settings, environ_base=LAN
+    ).status_code == 200
+
+    invalid = dict(settings)
+    invalid["seasonal.season"] = "monsoon"
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.forecast_winter_high_c"] = invalid[
+        "seasonal.forecast_summer_high_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.winter_heating_setpoint_c"] = invalid[
+        "seasonal.winter_comfort_high_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.summer_cooling_setpoint_c"] = invalid[
+        "seasonal.summer_comfort_low_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+

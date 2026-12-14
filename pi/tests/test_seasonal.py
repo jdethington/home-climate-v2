@@ -10,6 +10,7 @@ from seasonal import (
     decide,
     fahrenheit_c,
     predict_windows,
+    settings_from_values,
 )
 
 START = datetime(2026, 12, 14, 13, 0, tzinfo=timezone(timedelta(hours=-7)))
@@ -401,5 +402,19 @@ def test_prediction_stops_at_24_hours():
 
 def test_prediction_without_a_forecast_is_empty():
     assert _predict(None) == []
+
+
+def test_settings_from_database_values():
+    settings = settings_from_values({
+        "seasonal.season": "winter",
+        "seasonal.use_thermostat_mode": True,
+        "seasonal.overriding_thermostat": "Hall",
+        "seasonal.rain_chance_limit": 40.0,
+    })
+    assert settings.season == "winter"
+    assert settings.use_thermostat_mode is True
+    assert settings.overriding_thermostat == "Hall"
+    assert settings.rain_chance_limit == 40.0
+    assert settings.winter_heating_setpoint_c == fahrenheit_c(68)
 
 

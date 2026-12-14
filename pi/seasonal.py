@@ -426,3 +426,60 @@ def predict_windows(
             )
         windows.append(window)
     return windows
+
+def settings_from_values(values):
+    """Build SeasonalSettings from the database's dotted keys."""
+    defaults = SeasonalSettings()
+    return SeasonalSettings(
+        season=values.get("seasonal.season", defaults.season),
+        use_thermostat_mode=values.get(
+            "seasonal.use_thermostat_mode", defaults.use_thermostat_mode
+        ),
+        overriding_thermostat=values.get(
+            "seasonal.overriding_thermostat",
+            defaults.overriding_thermostat,
+        ),
+        forecast_winter_high_c=values.get(
+            "seasonal.forecast_winter_high_c",
+            defaults.forecast_winter_high_c,
+        ),
+        forecast_summer_high_c=values.get(
+            "seasonal.forecast_summer_high_c",
+            defaults.forecast_summer_high_c,
+        ),
+        forecast_summer_low_c=values.get(
+            "seasonal.forecast_summer_low_c",
+            defaults.forecast_summer_low_c,
+        ),
+        open_difference_c=values.get(
+            "seasonal.open_difference_c", defaults.open_difference_c
+        ),
+        winter_heating_setpoint_c=values.get(
+            "seasonal.winter_heating_setpoint_c",
+            defaults.winter_heating_setpoint_c,
+        ),
+        winter_comfort_high_c=values.get(
+            "seasonal.winter_comfort_high_c",
+            defaults.winter_comfort_high_c,
+        ),
+        summer_cooling_setpoint_c=values.get(
+            "seasonal.summer_cooling_setpoint_c",
+            defaults.summer_cooling_setpoint_c,
+        ),
+        summer_comfort_low_c=values.get(
+            "seasonal.summer_comfort_low_c",
+            defaults.summer_comfort_low_c,
+        ),
+        cooling_dewpoint_difference_c=values.get(
+            "seasonal.cooling_dewpoint_difference_c",
+            defaults.cooling_dewpoint_difference_c,
+        ),
+        warming_dewpoint_high_c=values.get(
+            "seasonal.warming_dewpoint_high_c",
+            defaults.warming_dewpoint_high_c,
+        ),
+        rain_chance_limit=values.get(
+            "seasonal.rain_chance_limit", defaults.rain_chance_limit
+        ),
+    )
+

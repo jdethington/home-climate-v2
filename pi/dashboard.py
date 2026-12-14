@@ -244,6 +244,17 @@ SETTING_RANGES = {
     "recommendation.open_margin_c": (0, 10),
     "recommendation.hold_margin_c": (0, 10),
     "recommendation.dewpoint_margin_c": (0, 10),
+    "seasonal.forecast_winter_high_c": (-20, 60),
+    "seasonal.forecast_summer_high_c": (-20, 60),
+    "seasonal.forecast_summer_low_c": (-20, 60),
+    "seasonal.open_difference_c": (0, 25 / 9),
+    "seasonal.winter_heating_setpoint_c": (0, 40),
+    "seasonal.winter_comfort_high_c": (0, 40),
+    "seasonal.summer_cooling_setpoint_c": (0, 40),
+    "seasonal.summer_comfort_low_c": (0, 40),
+    "seasonal.cooling_dewpoint_difference_c": (-50 / 9, 50 / 9),
+    "seasonal.warming_dewpoint_high_c": (-20, 35),
+    "seasonal.rain_chance_limit": (0, 100),
     "data_quality.suspect_indoor_c": (0.1, 30),
     "data_quality.suspect_outdoor_c": (0.1, 30),
     "data_quality.suspect_nws_c": (0.1, 30),
@@ -256,6 +267,10 @@ SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
     "ntfy.quiet_start",
     "ntfy.quiet_end",
+}
+SETTING_CHOICES = {
+    "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
+    "seasonal.overriding_thermostat": ("Home", "Hall"),
 }
 
 
@@ -281,6 +296,13 @@ def system_settings():
         if not isinstance(data["ntfy.enabled"], bool):
             return jsonify({"ok": False,
                             "error": "notifications enabled must be true or false"}), 400
+        if not isinstance(data["seasonal.use_thermostat_mode"], bool):
+            return jsonify({"ok": False,
+                            "error": "use thermostat mode must be true or false"}), 400
+        for key, choices in SETTING_CHOICES.items():
+            if data[key] not in choices:
+                return jsonify({"ok": False,
+                                "error": f"{key} must be one of {', '.join(choices)}"}), 400
         for key, (low, high) in SETTING_RANGES.items():
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -297,6 +319,23 @@ def system_settings():
         if data["recommendation.hold_margin_c"] > data["recommendation.open_margin_c"]:
             return jsonify({"ok": False,
                             "error": "hold margin cannot be larger than open margin"}), 400
+        seasonal_rules = (
+            (data["seasonal.forecast_winter_high_c"]
+            < data["seasonal.forecast_summer_high_c"],
+            "Forecast Winter High Below must be below Forecast Summer High"),
+            (data["seasonal.forecast_summer_low_c"]
+            < data["seasonal.forecast_summer_high_c"],
+            "Forecast Summer Low Above must be below Forecast Summer High"),
+            (data["seasonal.winter_heating_setpoint_c"]
+            < data["seasonal.winter_comfort_high_c"],
+            "Winter Heating Setpoint must be below Winter Comfort High"),
+            (data["seasonal.summer_cooling_setpoint_c"]
+            > data["seasonal.summer_comfort_low_c"],
+            "Summer Cooling Setpoint must be above Summer Comfort Low"),
+        )
+        for valid, error in seasonal_rules:
+            if not valid:
+                return jsonify({"ok": False, "error": error}), 400
         db.set_settings(data)
         return jsonify({"ok": True, "settings": db.get_settings()})
     finally:
