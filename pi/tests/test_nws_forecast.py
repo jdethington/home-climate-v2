@@ -120,4 +120,44 @@ def test_current_temperature_still_works_for_suspect_sensors(monkeypatch):
     )
     assert nws_forecast.get_forecast_temp_c(START) == 18.5
 
-    
+
+def test_next_24h_range_excludes_the_following_hour():
+    temps = [20.0] * 72
+    temps[0] = 10.0
+    temps[23] = 30.0
+    temps[24] = 40.0
+    assert nws_forecast.next_24h_range_c(_forecast(temps), START) == (10.0, 30.0)
+
+
+def test_overnight_low_uses_coming_night_during_the_day():
+    temps = [20.0] * 72
+    temps[18] = 2.0   # 7-8 AM
+    temps[19] = 0.0   # after the overnight window
+    assert nws_forecast.overnight_low_c(_forecast(temps), START) == 2.0
+
+
+def test_overnight_low_uses_only_the_rest_of_the_night():
+    temps = [20.0] * 72
+    temps[11] = 0.0   # midnight, already past at 2:30 AM
+    temps[18] = 4.0   # 7-8 AM
+    now = datetime(2026, 12, 15, 2, 30, tzinfo=TZ)
+    assert nws_forecast.overnight_low_c(_forecast(temps), now) == 4.0
+
+
+def test_rain_chance_uses_current_and_next_hour():
+    rains = [0.0] * 72
+    rains[0] = 20.0
+    rains[1] = 60.0
+    rains[2] = 90.0
+    forecast = _forecast(rains=rains)
+    assert nws_forecast.rain_chance_percent(forecast, START) == 60.0
+
+
+def test_rain_chance_is_unavailable_when_a_value_is_missing():
+    rains = [0.0] * 72
+    rains[1] = None
+    assert nws_forecast.rain_chance_percent(
+        _forecast(rains=rains), START
+    ) is None
+
+

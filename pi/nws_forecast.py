@@ -154,10 +154,68 @@ def get_forecast(now=None):
     return cached if _usable(cached, now) else None
 
 
+def periods_overlapping(forecast, start, end):
+    """Forecast periods that overlap the half-open window [start, end)."""
+    return [
+        period for period in forecast.periods
+        if period.start < end and period.end > start
+    ]
+
+
+def temperature_range_c(forecast, start, end):
+    """(low, high) forecast temperatures in a window, or None."""
+    temps = [
+        period.temp_c
+        for period in periods_overlapping(forecast, start, end)
+    ]
+    return (min(temps), max(temps)) if temps else None
+
+
+def next_24h_range_c(forecast, now):
+    return temperature_range_c(forecast, now, now + timedelta(hours=24))
+
+
+def overnight_low_c(forecast, now):
+    """Lowest forecast temperature from 10 PM to 8 AM local time.
+
+    During the day this is the coming night. During the night it is
+    only the rest of the current night, because hours already past
+    cannot be prepared for.
+    """
+    local = now.astimezone(forecast.periods[0].start.tzinfo)
+    if 8 <= local.hour < 22:
+        start = local.replace(hour=22, minute=0, second=0, microsecond=0)
+        end = (local + timedelta(days=1)).replace(
+            hour=8, minute=0, second=0, microsecond=0
+        )
+    elif local.hour >= 22:
+        start = local
+        end = (local + timedelta(days=1)).replace(
+            hour=8, minute=0, second=0, microsecond=0
+        )
+    else:
+        start = local
+        end = local.replace(hour=8, minute=0, second=0, microsecond=0)
+    result = temperature_range_c(forecast, start, end)
+    return result[0] if result is not None else None
+
+
 def current_period(forecast, now):
     for period in forecast.periods:
         if period.start <= now < period.end:
             return period
+    return None
+
+
+def rain_chance_percent(forecast, now):
+    """Highest rain chance in the current or next forecast hour."""
+    for index, period in enumerate(forecast.periods):
+        if period.start <= now < period.end:
+            selected = forecast.periods[index:index + 2]
+            if len(selected) < 2:
+                return None
+            chances = [item.rain_chance for item in selected]
+            return None if None in chances else max(chances)
     return None
 
 
