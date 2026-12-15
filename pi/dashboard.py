@@ -379,7 +379,7 @@ def logout():
 @app.route("/api/view")
 def api_view():
     """Trimmed public status for the view page (issue #58).
-
+        trimmed seasonal details
     Only what the view page displays: verdict, reasons, and each
     location's latest temperature and Relative Humidity (RH). No
     Media Access Control (MAC) addresses, firmware versions,
@@ -389,6 +389,14 @@ def api_view():
     db = Database(DB_PATH)
     try:
         verdict, reasons = db.get_latest_recommendation()
+        details = db.get_latest_recommendation_details()
+        seasonal = {
+            key: details.get(key)
+            for key in (
+                "season", "season_label", "season_reason", "direction",
+                "predicted_windows",
+            )
+        }
         sensors = [
             {
                 "slug": s["slug"],
@@ -401,7 +409,7 @@ def api_view():
             for s in db.get_location_sensors()
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
-                        "sensors": sensors})
+                        "seasonal": seasonal, "sensors": sensors})
     finally:
         db.close()
 
@@ -460,6 +468,7 @@ def api_status():
         sensors = db.get_location_sensors()
         unassigned = db.get_unassigned_devices()
         verdict, reasons = db.get_latest_recommendation()
+        seasonal = db.get_latest_recommendation_details()
         alerts = db.get_nws_alerts()
         node_status = db.get_node_status()
         pending_node_updates = db.get_pending_node_updates()
@@ -487,7 +496,7 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()

@@ -498,6 +498,9 @@ function renderStatus(data) {
   line.innerHTML =
     `Recommendation: <button id="verdictBtn">` +
     `<strong class="${verdict === "OPEN" ? "open" : "closed"}">${verdict}</strong></button>`;
+  document.getElementById("seasonLine").textContent = seasonText(data);
+  document.getElementById("predictionLine").textContent = predictionText(data);
+  document.getElementById("forecastLine").textContent = forecastText(data);
   document.getElementById("verdictBtn").addEventListener("click", () => {
     const list = document.getElementById("reasonsList");
     list.innerHTML = "";

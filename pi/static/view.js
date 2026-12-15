@@ -127,6 +127,8 @@ function renderView(data) {
   const rec = document.getElementById("rec");
   rec.className = "rec " + (data.recommendation === "OPEN" ? "open" : "closed");
   document.getElementById("recommendation").textContent = data.recommendation;
+  document.getElementById("seasonLine").textContent = seasonText(data);
+  document.getElementById("predictionLine").textContent = predictionText(data);
   const reasonsEl = document.getElementById("reasons");
   reasonsEl.innerHTML = "";
   (data.reasons || []).forEach((r) => {

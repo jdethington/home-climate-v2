@@ -91,7 +91,7 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
                       headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     data = resp.get_json()
-    assert set(data) == {"recommendation", "reasons", "sensors"}
+    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors"}
     assert data["recommendation"] == "OPEN"
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
@@ -614,4 +614,35 @@ def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
         assert text in page
     assert page.count('class="card settings-card collapsed"') == 5
     assert 'data-key="recommendation.open_margin_c"' not in page
+
+
+def test_seasonal_details_public_trimmed_admin_full(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    from database import Database
+
+    details = {
+        "season": "winter",
+        "season_label": "Winter",
+        "season_reason": "forecast high 20.0C is below 23.9C",
+        "direction": "warming",
+        "predicted_windows": [],
+        "overnight_low_c": 2.8,
+        "next_24h_high_c": 20.0,
+        "rain_chance": 0.0,
+        "forecast_updated_at": "2026-12-15T16:27:26+00:00",
+    }
+    db = Database(dashboard.DB_PATH)
+    db.set_latest_recommendation("OPEN", ["banking free heat"], details)
+    db.close()
+
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()["seasonal"]
+    assert public["season_label"] == "Winter"
+    assert "overnight_low_c" not in public
+    assert "forecast_updated_at" not in public
+
+    login(client)
+    admin = client.get("/api/status", environ_base=LAN).get_json()["seasonal"]
+    assert admin == details
 
