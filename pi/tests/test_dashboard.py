@@ -642,3 +642,10 @@ def test_seasonal_details_public_trimmed_admin_full(monkeypatch, tmp_path):
     admin = client.get("/api/status", environ_base=LAN).get_json()["seasonal"]
     assert admin == details
 
+
+def test_ecobee_node_cannot_receive_esp32_firmware(client):
+    login(client)
+    resp = client.post("/api/update/ecobee-home-10", environ_base=LAN)
+    assert resp.status_code == 400
+    assert "no ESP32 firmware" in resp.get_json()["error"]
+

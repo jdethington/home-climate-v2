@@ -594,6 +594,9 @@ def update_node(node_id):
     if node_id == "indoor0":
         return jsonify({"ok": False,
                         "error": "gateway uses /api/gateway/update"}), 400
+    if node_id.startswith("ecobee-"):
+        return jsonify({"ok": False,
+                        "error": "ecobee nodes have no ESP32 firmware"}), 400
     manifest = load_manifest()
     if manifest is None:
         return jsonify({"ok": False, "error": "no firmware published"}), 503

@@ -86,6 +86,7 @@ function freshOtaStatus(nodeId, statuses) {
 // forward; the gateway can install any different version, including a
 // downgrade to a known-good binary (issue #57).
 function updateTarget(s, data) {
+  if (!s.fw_version) return null; // ecobee nodes have no ESP32 firmware
   const latest =
     s.node_id === "indoor0"
       ? data.latest_gateway_fw_version

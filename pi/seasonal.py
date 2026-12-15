@@ -286,9 +286,13 @@ def decide(
     if season not in SEASON_LABELS or forecast is None:
         return _closed(state, "forecast unavailable")
 
+    if conditions.indoor_dewpoint_c is None or conditions.outdoor_dewpoint_c is None:
+        return _closed(state, "dew point unavailable (missing humidity)")
+
     rain = rain_chance_percent(forecast, now)
     if rain is None:
         return _closed(state, "rain chance unavailable")
+    
     if rain >= settings.rain_chance_limit:
         return _closed(
             state,
@@ -314,21 +318,26 @@ def decide(
         "summer": ("cooling",),
     }[season]
     opening = state != "OPEN"
+
     if not opening:
+
         if direction not in allowed:
             return _closed(state, "season changed")
+        
         chosen = direction
     elif season == "winter":
         chosen = "warming"
     elif season == "summer":
         chosen = "cooling"
     elif warming_qualifies and cooling_qualifies:
+
         if conditions.outdoor_temp_c > conditions.indoor_temp_c:
             chosen = "warming"
         elif conditions.outdoor_temp_c < conditions.indoor_temp_c:
             chosen = "cooling"
         else:
             return _closed(state, "outdoor and indoor temperatures are equal")
+        
     elif warming_qualifies:
         chosen = "warming"
     elif cooling_qualifies:

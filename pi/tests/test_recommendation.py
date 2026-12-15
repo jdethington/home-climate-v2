@@ -393,3 +393,20 @@ def test_apply_calibration_mac_takes_priority_over_node_id():
     cfg = {"04:B2:47:97:E4:34": -4.6, "indoor0": -3.0}
     assert apply_calibration(cfg, "04:B2:47:97:E4:34", 26.0, node_id="indoor0") == pytest.approx(21.4)
 
+
+def test_temperature_only_node_and_esp32_dew_point():
+    r = _recommender()
+    r.update("indoor1", 20, 40, location_type="indoor")
+    r.update("ecobee-home-10", 30, None, location_type="indoor")
+    indoor, _ = r.averages()
+    assert indoor[0] == pytest.approx(25.0)  # equal node weight
+    assert indoor[1] == pytest.approx(40.0)
+    assert indoor[2] == pytest.approx(dew_point(20, 40))
+
+
+def test_temperature_only_zone_has_no_dew_point():
+    avg = NodeAverage(3)
+    avg.add(20, None, ts=0)
+    avg.add(22, None, ts=300)
+    assert avg.average(now=300) == (21.0, None, None)
+

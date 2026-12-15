@@ -418,3 +418,10 @@ def test_settings_from_database_values():
     assert settings.winter_heating_setpoint_c == fahrenheit_c(68)
 
 
+def test_missing_indoor_dew_point_fails_closed():
+    decision = decide(
+        SeasonalSettings(), "winter",
+        _conditions(70, 72, indoor_dew_f=None), _forecast(), START)
+    assert decision.state == "CLOSED"
+    assert "missing humidity" in decision.reasons[0]
+

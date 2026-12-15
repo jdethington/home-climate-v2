@@ -2,11 +2,14 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+import queue
+import threading
 
 import main
 from database import Database
+from ecobee import EcobeeReading, RemoteSensor
 from nws_forecast import Forecast, ForecastPeriod
-from recommendation import Recommender
+from recommendation import Recommender, SuspectDetector, dew_point
 from seasonal import SeasonalSettings, fahrenheit_c
 
 
@@ -179,4 +182,105 @@ def test_expired_dust_alert_is_ignored():
     event, expires = main.active_dust_alert(alerts, SEASONAL_NOW)
     assert event == "Dust Storm Warning"
     assert expires == SEASONAL_NOW + timedelta(hours=2)
+
+
+def _ecobee_reading(minutes=0, current=19.6):
+    return EcobeeReading(
+        "Home", "heat", "idle", current, 17.2, 17.2, 26.7, 38.0,
+        (RemoteSensor(10, "Kitchen", 30.0),),
+        datetime.now(timezone.utc) + timedelta(minutes=minutes))
+
+
+def test_ecobee_poll_queues_status_and_other_thermostat_is_skipped(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    updates = queue.Queue()
+    assert main.poll_ecobees_once(
+        db, updates,
+        reader=lambda: {"Home": _ecobee_reading(), "Hall": None})
+    userdata = {"recommender": Recommender(), "ecobee_updates": updates}
+    userdata["recommender"].update(
+        "indoor1", 20, 40, location_type="indoor")
+    assert main.drain_ecobee_updates(userdata)
+    indoor, _ = userdata["recommender"].averages()
+    assert indoor[0] == 25.0  # ESP32 + remote, not Other thermostat
+    assert indoor[2] == dew_point(20, 40)
+    assert userdata["thermostats"]["Home"].mode == "heat"
+    assert userdata["thermostats"]["Home"].heating_setpoint_c is None
+    db.close()
+
+
+def test_promoted_ecobee_thermostat_temp_counts_but_humidity_does_not(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    updates = queue.Queue()
+    main.poll_ecobees_once(
+        db, updates, reader=lambda: {"Home": _ecobee_reading()})
+    updates.get_nowait()
+    db.set_location_type("ecobee-home-thermostat", "indoor")
+    main.poll_ecobees_once(
+        db, updates,
+        reader=lambda: {"Home": _ecobee_reading(minutes=5, current=10.0)})
+    userdata = {"recommender": Recommender(), "ecobee_updates": updates}
+    userdata["recommender"].update(
+        "indoor1", 20, 40, location_type="indoor")
+    main.drain_ecobee_updates(userdata)
+    indoor, _ = userdata["recommender"].averages()
+    assert indoor[0] == 20.0  # (20 ESP32 + 10 thermostat + 30 remote) / 3
+    assert indoor[1] == 40.0
+    assert indoor[2] == dew_point(20, 40)
+    db.close()
+
+
+def test_ecobee_unavailable_and_poller_failure_do_not_crash(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    updates = queue.Queue()
+    assert not main.poll_ecobees_once(
+        db, updates, reader=lambda: {"Home": None, "Hall": None})
+    assert updates.empty()
+    db.close()
+    stop = threading.Event()
+
+    def broken():
+        stop.set()
+        raise ModuleNotFoundError("aiohomekit")
+
+    main.ecobee_poller(
+        str(tmp_path / "test.db"), None, updates, stop,
+        reader=broken, interval=0)
+
+
+def test_thermostat_status_conversion_ignores_bad_rows():
+    statuses = main.thermostat_statuses({
+        "Home": {"mode": "heat", "updated_at": "2026-12-15T21:23:00+00:00"},
+        "Hall": {"mode": "heat", "updated_at": "broken"},
+    })
+    assert list(statuses) == ["Home"]
+    assert statuses["Home"].updated_at.tzinfo == timezone.utc
+
+
+def test_ecobee_wakeup_recalculates_in_callback(tmp_path, monkeypatch):
+    updates = queue.Queue()
+    updates.put({"items": [], "thermostats": {"Home": "fresh"}})
+    userdata = {
+        "db": Database(str(tmp_path / "test.db")),
+        "recommender": Recommender(), "detector": SuspectDetector(),
+        "ecobee_updates": updates, "last_verdict": "CLOSED",
+        "last_suspects": {}, "ntfy": {"enabled": False},
+    }
+    seen = []
+    monkeypatch.setattr(
+        main, "seasonal_recommendation",
+        lambda data, hidden: (seen.append(data["thermostats"])
+                              or ("CLOSED", ["test"], {})))
+    monkeypatch.setattr(main, "get_forecast_temp_c", lambda: None)
+    published = []
+
+    class Client:
+        def publish(self, topic, payload, retain=False):
+            published.append(topic)
+
+    main.on_message(Client(), userdata,
+                    FakeMsg({}, topic=main.ECOBEE_READY_TOPIC))
+    assert seen == [{"Home": "fresh"}]
+    assert "homeclimate/recommendation" in published
+    userdata["db"].close()
 

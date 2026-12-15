@@ -10,11 +10,13 @@ service (pi/homeclimate.service).
 """
 
 import json
+import queue
 import time
 from datetime import datetime, timedelta, timezone
 import paho.mqtt.client as mqtt
 
 from database import Database
+from ecobee import read_ecobees
 from recommendation import apply_calibration, ReadingFilter, Recommender, SuspectDetector
 
 from notifier import send_flip, send_notification
@@ -34,6 +36,7 @@ from seasonal import (
     Conditions,
     Decision,
     SeasonalSettings,
+    ThermostatStatus,
     choose_season,
     decide,
     predict_windows,
@@ -49,6 +52,10 @@ from config import ConfigError, load_config
 # verdict, the reading filter, or flip alerts.
 BACKFILL_THRESHOLD_S = 600  # 10 min
 MAX_AGE_S = 7 * 24 * 3600   # sanity clamp: ignore older ages
+ECOBEE_POLL_SECONDS = 300
+# Internal wake-up only: the poller queues plain data, then this
+# message makes paho's callback thread drain and recalculate it.
+ECOBEE_READY_TOPIC = "homeclimate/ecobee/ready"
 
 
 def save_suspects(path, suspects):
@@ -200,6 +207,166 @@ def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
     userdata["seasonal_direction"] = decision.direction
     return decision.state, decision.reasons, details
 
+def thermostat_statuses(rows):
+    """Database thermostat rows as seasonal.ThermostatStatus values.
+
+    Only mode and time cross this boundary. Target and thresholds
+    stay in the database until Settings proves which value it should
+    suggest; season selection never uses thermostat temperatures.
+    """
+    statuses = {}
+    for alias, row in (rows or {}).items():
+        try:
+            updated = datetime.fromisoformat(row["updated_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        statuses[alias] = ThermostatStatus(alias, row.get("mode"), updated)
+    return statuses
+
+def drain_ecobee_updates(userdata):
+    """Apply queued ecobee polls in the MQTT callback thread.
+
+    The poller owns network and its own database connection; this
+    thread alone owns the recommender, seasonal latch, flips, and
+    alerts, so no lock is needed. Ecobee humidity is deliberately
+    not fed to the average, even for a promoted thermostat: remotes
+    have none and the thermostat value may be derived, while ESP32
+    humidity is the settled dew-point source. Other/none/unassigned
+    removes any old group membership.
+    """
+    updates = userdata.get("ecobee_updates")
+    if updates is None:
+        return False
+    changed = False
+    while True:
+        try:
+            update = updates.get_nowait()
+        except queue.Empty:
+            return changed
+        userdata["thermostats"] = update["thermostats"]
+        for item in update["items"]:
+            age = 0.0
+            try:
+                stamp = datetime.fromisoformat(item["ts"])
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age = max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds())
+            except (KeyError, TypeError, ValueError):
+                pass
+            userdata["recommender"].update(
+                item["node_id"], item["temp_c"], None,
+                ts=time.monotonic() - age,
+                location_type=item.get("type") or "none",
+            )
+        changed = True
+
+def publish_recommendation(client, userdata):
+    """Drain ecobee data, judge once, and publish every consumer.
+
+    Sensor readings and the ecobee wake-up share this path, so a
+    flip can be logged or alerted only once. Suspect detection stays
+    ESP32-only: ecobee values are quantized, rooms legitimately
+    differ, and a steady room could look stuck. Silence health
+    checks still see ecobee history in the database.
+    """
+    drain_ecobee_updates(userdata)
+    hidden = userdata["db"].get_retired_node_ids()
+    verdict, reasons, details = seasonal_recommendation(userdata, hidden)
+    userdata["db"].set_latest_recommendation(verdict, reasons, details)
+    node_temps = {
+        node: temp for node, temp in
+        userdata["recommender"].node_averages(hidden=hidden).items()
+        if not node.startswith("ecobee-")
+    }
+    node_types = {
+        node: kind for node, kind in
+        userdata["recommender"].node_types(hidden=hidden).items()
+        if not node.startswith("ecobee-")
+    }
+    suspects = userdata["detector"].check(
+        node_temps, nws_temp_c=get_forecast_temp_c(), node_types=node_types)
+    if suspects != userdata.get("last_suspects"):
+        save_suspects("suspect_state.json", suspects)
+        userdata["last_suspects"] = suspects
+    if verdict != userdata["last_verdict"]:
+        userdata["db"].insert_event(
+            "recommendation", f"{userdata['last_verdict']} -> {verdict}")
+        print(f"Recommendation flipped: {userdata['last_verdict']} -> {verdict}",
+              flush=True)
+        userdata["last_verdict"] = verdict
+        ntfy_cfg = userdata.get("ntfy", {})
+        if ntfy_cfg.get("enabled", True):
+            send_flip(
+                ntfy_cfg.get("topic", ""), verdict, reasons,
+                ntfy_cfg.get("quiet_start", 22),
+                ntfy_cfg.get("quiet_end", 7))
+    # Retained: the verdict is state, not an event.
+    client.publish(
+        "homeclimate/recommendation",
+        json.dumps({"recommendation": verdict, "reasons": reasons}),
+        retain=True)
+    # D10 (#63): synthetic ecobee devices have no display number,
+    # so they can never enter this gateway LED mapping.
+    mapping = userdata["db"].get_display_mapping()
+    if mapping != userdata.get("last_display_mapping"):
+        client.publish("homeclimate/gateway/display",
+                       json.dumps(mapping), retain=True)
+        userdata["last_display_mapping"] = mapping
+    return verdict, reasons
+
+def poll_ecobees_once(db, updates, reader=read_ecobees):
+    """One read-only poll: store it, queue it, return True if queued."""
+    readings = reader()
+    items, modes = [], []
+    for alias in ("Home", "Hall"):
+        reading = (readings or {}).get(alias)
+        if reading is None:
+            continue
+        try:
+            items.extend(db.record_ecobee_reading(reading))
+        except Exception as error:
+            print(f"ecobee: {alias} store failed ({type(error).__name__})",
+                  flush=True)
+            continue
+        modes.append(f"{alias} {reading.mode}")
+    if not modes:
+        return False
+    updates.put({
+        "items": items,
+        "thermostats": thermostat_statuses(db.get_thermostat_statuses()),
+    })
+    print(f"ecobee: {', '.join(modes)}; {len(items)} node reading(s)",
+          flush=True)
+    return True
+
+def ecobee_poller(db_path, client, updates, stop_event,
+                  reader=read_ecobees, interval=ECOBEE_POLL_SECONDS):
+    """Poll Home/Hall now and every five minutes, read-only (#65).
+
+    Own database connection, like the NWS poller. Missing optional library, pairing file, network,
+    or a store failure leaves the ESP32-only service running. The
+    wait subtracts poll time, so an 11-second read keeps a five-
+    minute cadence. If the wake-up publish fails, the queue is
+    drained by the next sensor reading.
+    """
+    db = Database(db_path)
+    try:
+        while not stop_event.is_set():
+            started = time.monotonic()
+            try:
+                if poll_ecobees_once(db, updates, reader):
+                    result = client.publish(ECOBEE_READY_TOPIC, "ready")
+                    if result.rc != 0:
+                        print(f"ecobee: wake-up publish failed ({result.rc})",
+                              flush=True)
+            except Exception as error:
+                print(f"ecobee: poll failed ({type(error).__name__})", flush=True)
+            stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+    finally:
+        db.close()
+
 def release_pending_node_updates(client, db, gateway_version):
     """Send node updates held during a gateway update (issue #57).
 
@@ -229,9 +396,17 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
         print(f"Subscribed to topic: {topic}")
 
 def on_message(client, userdata, msg):
+    if msg.topic == ECOBEE_READY_TOPIC:
+        refresh_settings(userdata)
+        verdict, reasons = publish_recommendation(client, userdata)
+        print(f"ecobee: recommendation {verdict}: {'; '.join(reasons)}",
+            flush=True)
+        return
+    
     if msg.topic == "homeclimate/pairing":
         handle_pairing(userdata, msg)
         return
+    
     # Status messages (homeclimate/status/#) are not readings — route them
     # before the sensor path, or they'd land as NULL rows in readings.
     if msg.topic.startswith("homeclimate/status/"):
@@ -266,8 +441,10 @@ def on_message(client, userdata, msg):
     # is, not by what it's called. An unknown location (None)
     # falls back to the node_id prefix inside the recommender.
     location_type = None
+
     if location_id is not None:
         loc = userdata["db"].get_location(location_id)
+
         if loc is not None:
             location_type = loc["type"]
             
@@ -280,6 +457,7 @@ def on_message(client, userdata, msg):
     humidity = payload.get("humidity")
 
     ts, age_s = reading_timestamp(payload)
+
     if age_s > BACKFILL_THRESHOLD_S:
         # Backfill (issue #82): store at the computed timestamp only.
         # No filter, recommender, suspect check, or flip logic — an
@@ -330,60 +508,7 @@ def on_message(client, userdata, msg):
     userdata["recommender"].update(
         node_id, temp_c, humidity, location_type=location_type
     )    
-    hidden = userdata["db"].get_retired_node_ids()
-
-    verdict, reasons, details = seasonal_recommendation(userdata, hidden)
-    userdata["db"].set_latest_recommendation(verdict, reasons, details)
-    # Suspect detection (issue #52, module 3): flag sensors that read
-    # wrong. The flags go to suspect_state.json for the dashboard.
-    # Readings are never excluded from the average.
-    node_temps = userdata["recommender"].node_averages(hidden=hidden)
-    suspects = userdata["detector"].check(
-        node_temps, nws_temp_c=get_forecast_temp_c(),
-        node_types=userdata["recommender"].node_types(hidden=hidden),
-    )
-    if suspects != userdata.get("last_suspects"):
-        save_suspects("suspect_state.json", suspects)
-        userdata["last_suspects"] = suspects
-
-    if verdict != userdata["last_verdict"]:
-        userdata["db"].insert_event(
-            "recommendation", f"{userdata['last_verdict']} -> {verdict}"
-        )
-        print(f"Recommendation flipped: {userdata['last_verdict']} -> {verdict}")
-        userdata["last_verdict"] = verdict
-
-        ntfy_cfg = userdata.get("ntfy", {})
-        if ntfy_cfg.get("enabled", True):
-            send_flip(
-                ntfy_cfg.get("topic", ""),
-                verdict,
-                reasons,
-                ntfy_cfg.get("quiet_start", 22),
-                ntfy_cfg.get("quiet_end", 7),
-            )
-    # Retained: the verdict is state, not an event — a late subscriber
-    # (dashboard, future services) should see the current verdict
-    # immediately instead of waiting for the next reading.
-    client.publish(
-        "homeclimate/recommendation",
-        json.dumps({"recommendation": verdict, "reasons": reasons}),
-        retain=True,
-    )
-
-    # D10 (#63): publish the Pi-assigned display numbers to the gateway
-    # (retained) whenever the mapping changes, so the gateway's LED
-    # blinks the right number for a stale device. The mapping is tiny
-    # and changes only when a device is added, assigned, or removed —
-    # the cache means this publishes almost never.
-    mapping = userdata["db"].get_display_mapping()
-    if mapping != userdata.get("last_display_mapping"):
-        client.publish(
-            "homeclimate/gateway/display",
-            json.dumps(mapping),
-            retain=True,
-        )
-        userdata["last_display_mapping"] = mapping
+    verdict, reasons = publish_recommendation(client, userdata)
 
     stamp = datetime.now().isoformat(timespec='seconds')
     print(f"{stamp} {msg.topic}: {msg.payload.decode()} -> {verdict}: {'; '.join(reasons)}")
@@ -487,7 +612,19 @@ def main():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.user_data_set({"topics": mqtt_config["topics"], "db": db, "recommender": recommender, "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}), "filter": reading_filter, "detector": detector, "last_suspects": None})
+    ecobee_updates = queue.Queue()
+    topics = list(mqtt_config["topics"])
+    if ECOBEE_READY_TOPIC not in topics:
+        topics.append(ECOBEE_READY_TOPIC)
+    client.user_data_set({
+        "topics": topics, "db": db, "recommender": recommender,
+        "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}),
+        "filter": reading_filter, "detector": detector,
+        "last_suspects": None, "ecobee_updates": ecobee_updates,
+        # Freshness is judged by choose_season(); stale rows fall
+        # back to forecast, fresh rows work before the first poll.
+        "thermostats": thermostat_statuses(db.get_thermostat_statuses()),
+    })
 
     # The broker may not be up yet when this service starts — retry
     # instead of crashing and letting systemd restart us in a loop.
@@ -507,6 +644,12 @@ def main():
         daemon=True,
     )
     poller.start()
+
+    threading.Thread(
+        target=ecobee_poller,
+        args=(config["database"]["path"], client, ecobee_updates, stop_event),
+        daemon=True,
+    ).start()
 
     try:
         client.loop_forever()
