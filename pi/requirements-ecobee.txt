@@ -1,0 +1,8 @@
+# Optional, Pi-only HomeKit reader for the ecobee thermostats (#65).
+# Keep this out of requirements.txt and requirements-dev.txt:
+# aiohomekit pulls in Bluetooth, Constrained Application Protocol
+# (CoAP), zeroconf, and cryptography packages that Windows,
+# Continuous Integration (CI), and the dashboard do not need.
+# Bluetooth is installed but not enabled unless bleak is imported
+# or AIOHOMEKIT_TRANSPORT_BLE is set.
+aiohomekit==4.0.1

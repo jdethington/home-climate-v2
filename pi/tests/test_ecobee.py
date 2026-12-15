@@ -1,6 +1,8 @@
+import asyncio
+import contextlib
 from datetime import datetime, timezone
 
-from ecobee import RemoteSensor, parse_ecobee
+from ecobee import RemoteSensor, _format_reading, parse_ecobee, read_ecobees
 
 NOW = datetime(2026, 12, 15, 20, 53, tzinfo=timezone.utc)
 BASE = "-0000-1000-8000-0026BB765291"
@@ -141,4 +143,92 @@ def test_bad_optional_values_do_not_lose_the_mode_or_good_remotes():
     assert reading.current_temp_c is None
     assert reading.humidity is None
     assert [remote.name for remote in reading.remotes] == ["Good"]
+
+
+class _Pairing:
+    def __init__(self, accessories=None, error=None, delay=0):
+        self.accessories = accessories
+        self.error = error
+        self.delay = delay
+        self.description = object()  # already discovered
+
+    async def list_accessories_and_characteristics(self):
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error:
+            raise self.error
+        return self.accessories
+
+
+def _session(pairings=None, error=None):
+    @contextlib.asynccontextmanager
+    async def session(path):
+        if error:
+            raise error
+        yield pairings or {}
+
+    return session
+
+
+def _pairing_file(tmp_path):
+    path = tmp_path / "homekit.json"
+    path.write_text("{}")  # fake sessions never read it
+    return path
+
+
+def test_reader_missing_file_is_unavailable(tmp_path):
+    assert read_ecobees(tmp_path / "missing.json") == {
+        "Home": None, "Hall": None
+    }
+
+
+def test_reader_missing_library_is_unavailable(tmp_path):
+    readings = read_ecobees(
+        _pairing_file(tmp_path),
+        session=_session(error=ModuleNotFoundError("aiohomekit")),
+    )
+    assert readings == {"Home": None, "Hall": None}
+
+
+def test_reader_one_failure_and_missing_alias_do_not_lose_the_other(tmp_path):
+    home = _Pairing([_thermostat(), _remote(10, "Kitchen", 18.7)])
+    readings = read_ecobees(
+        _pairing_file(tmp_path), discovery_seconds=0,
+        session=_session({"Home": home, "Hall": _Pairing(error=OSError())}),
+    )
+    assert readings["Home"].mode == "heat"
+    assert readings["Home"].remotes[0].name == "Kitchen"
+    assert readings["Hall"] is None
+
+    readings = read_ecobees(
+        _pairing_file(tmp_path), discovery_seconds=0,
+        session=_session({"Home": home}),
+    )
+    assert readings["Home"] is not None
+    assert readings["Hall"] is None
+
+
+def test_reader_timeout_is_bounded_per_thermostat(tmp_path):
+    readings = read_ecobees(
+        _pairing_file(tmp_path), discovery_seconds=0, timeout=0.01,
+        session=_session({
+            "Home": _Pairing([_thermostat()], delay=1),
+            "Hall": _Pairing([_thermostat()]),
+        }),
+    )
+    assert readings["Home"] is None
+    assert readings["Hall"].mode == "heat"
+
+
+def test_one_shot_format_is_one_safe_line():
+    reading = parse_ecobee(
+        "Hall", [_thermostat(), _remote(10, "My Room", 23.3)], NOW
+    )
+    line = _format_reading("Hall", reading)
+    assert "\n" not in line
+    assert "Hall: heat idle" in line
+    assert "target=16.7°C" in line
+    assert "heating=20.0°C" in line
+    assert "remotes=My Room 23.3°C" in line
+    assert _format_reading("Home", None) == "Home: unavailable"
 
