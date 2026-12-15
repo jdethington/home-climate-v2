@@ -22,7 +22,23 @@ import os
 
 import threading
 from nws_alerts import fetch_dust_alerts
-from nws_forecast import get_forecast_temp_c
+from nws_forecast import (
+    get_forecast,
+    get_forecast_temp_c,
+    next_24h_range_c,
+    overnight_low_c,
+    rain_chance_percent,
+)
+from seasonal import (
+    SEASON_LABELS,
+    Conditions,
+    Decision,
+    SeasonalSettings,
+    choose_season,
+    decide,
+    predict_windows,
+    settings_from_values,
+)
 from config import ConfigError, load_config
 
 # Backfill handling (issue #82): the gateway buffers readings during
@@ -74,9 +90,7 @@ def refresh_settings(userdata):
         print(f"Settings read failed, keeping last good values: {e}", flush=True)
         return
     r = userdata["recommender"]
-    r.open_margin = s["recommendation.open_margin_c"]
-    r.hold_margin = s["recommendation.hold_margin_c"]
-    r.dewpoint_margin = s["recommendation.dewpoint_margin_c"]
+    userdata["seasonal_settings"] = settings_from_values(s)
     d = userdata["detector"]
     d.indoor_threshold_c = s["data_quality.suspect_indoor_c"]
     d.outdoor_threshold_c = s["data_quality.suspect_outdoor_c"]
@@ -87,6 +101,104 @@ def refresh_settings(userdata):
     ntfy["enabled"] = s["ntfy.enabled"]
     ntfy["quiet_start"] = s["ntfy.quiet_start"]
     ntfy["quiet_end"] = s["ntfy.quiet_end"]
+
+def active_dust_alert(alerts, now):
+    """(event, latest_expiration) for unexpired dust alerts (#65).
+
+    A failed National Weather Service (NWS) poll keeps the last rows
+    in the database, so expiration is checked here every reading.
+    An alert with no usable expiration stays active rather than
+    being ignored.
+    """
+    active = []
+    for alert in alerts:
+        expires = None
+        raw = alert.get("expires")
+        if raw:
+            try:
+                expires = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except (AttributeError, ValueError):
+                expires = None
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        if expires is None or expires > now:
+            active.append((alert.get("event") or "Dust alert", expires))
+    if not active:
+        return None, None
+    expirations = [expires for _, expires in active if expires is not None]
+    return active[0][0], max(expirations) if expirations else None
+
+def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
+    """Judge the house now and build dashboard details (#65)."""
+    now = now or datetime.now(timezone.utc)
+    forecast = get_forecast(now) if forecast is None else forecast
+    settings = userdata.get("seasonal_settings", SeasonalSettings())
+    choice = choose_season(
+        settings, forecast, now, userdata.get("thermostats"))
+    state = userdata.get("seasonal_state", "CLOSED")
+    direction = userdata.get("seasonal_direction")
+    if choice.season != userdata.get("seasonal_season"):
+        # Never carry an OPEN latch into a new season.
+        state, direction = "CLOSED", None
+
+    indoor, outdoor = userdata["recommender"].averages(hidden=hidden)
+    dust_alert, dust_expires = active_dust_alert(
+        userdata["db"].get_nws_alerts(), now)
+    if indoor is None or outdoor is None:
+        missing = "indoor" if indoor is None else "outdoor"
+        prefix = "closing" if state == "OPEN" else "staying closed"
+        decision = Decision(
+            "CLOSED", None, [f"{prefix}: no fresh {missing} readings"])
+    else:
+        decision = decide(
+            settings,
+            choice.season,
+            Conditions(indoor[0], indoor[2], outdoor[0], outdoor[2]),
+            forecast,
+            now,
+            state=state,
+            direction=direction,
+            dust_alert=dust_alert,
+        )
+
+    windows = []
+    if indoor is not None:
+        windows = predict_windows(
+            settings,
+            choice.season,
+            indoor[0],
+            indoor[2],
+            forecast,
+            now,
+            state=decision.state,
+            direction=decision.direction,
+            dust_alert=dust_alert,
+            dust_expires=dust_expires,
+        )
+    result = next_24h_range_c(forecast, now) if forecast else None
+    details = {
+        "season": choice.season,
+        "season_label": SEASON_LABELS.get(choice.season),
+        "season_reason": choice.reason,
+        "direction": decision.direction,
+        "predicted_windows": [
+            {
+                "start": window.start.isoformat(),
+                "end": window.end.isoformat(),
+                "direction": window.direction,
+            }
+            for window in windows
+        ],
+        "overnight_low_c": overnight_low_c(forecast, now) if forecast else None,
+        "next_24h_high_c": result[1] if result else None,
+        "rain_chance": rain_chance_percent(forecast, now) if forecast else None,
+        "forecast_updated_at": (
+            forecast.fetched_at.isoformat() if forecast else None),
+    }
+    userdata["seasonal_season"] = choice.season
+    userdata["seasonal_state"] = decision.state
+    userdata["seasonal_direction"] = decision.direction
+    return decision.state, decision.reasons, details
 
 def release_pending_node_updates(client, db, gateway_version):
     """Send node updates held during a gateway update (issue #57).
@@ -220,8 +332,8 @@ def on_message(client, userdata, msg):
     )    
     hidden = userdata["db"].get_retired_node_ids()
 
-    verdict, reasons = userdata["recommender"].recommend(hidden=hidden)
-    userdata["db"].set_latest_recommendation(verdict, reasons)
+    verdict, reasons, details = seasonal_recommendation(userdata, hidden)
+    userdata["db"].set_latest_recommendation(verdict, reasons, details)
     # Suspect detection (issue #52, module 3): flag sensors that read
     # wrong. The flags go to suspect_state.json for the dashboard.
     # Readings are never excluded from the average.

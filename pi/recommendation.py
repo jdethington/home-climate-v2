@@ -374,6 +374,14 @@ class Recommender:
         hums = sum(hums) / len(hums)
         return temps, hums, dew_point(temps, hums)
 
+    def averages(self, hidden=frozenset(), now=None):
+        """(indoor, outdoor), each (temp_c, humidity, dewpoint_c)
+        or None when that side has no fresh readings (issue #65)."""
+        return (
+            self._zone_average(self.indoor, hidden, now=now),
+            self._zone_average(self.outdoor, hidden, now=now),
+        )
+
     def node_averages(self, hidden=frozenset(), now=None):
         """{node_id: temp_c} for nodes with a fresh average.
 

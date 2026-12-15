@@ -325,6 +325,15 @@ MIGRATIONS = {
             requested_at TEXT NOT NULL
         )""",
     ],
+
+    13: [
+        # Seasonal display data (issue #65): season, direction,
+        # predicted windows, and forecast summary as one JSON object.
+        # The verdict and reasons keep their own columns because the
+        # gateway and existing dashboard already use them directly.
+        "ALTER TABLE latest_recommendation ADD COLUMN details TEXT NOT NULL DEFAULT '{}'",
+    ],
+
 }
 
 def _now_iso():
@@ -415,13 +424,27 @@ class Database:
         )
         self.conn.commit()
 
-    def set_latest_recommendation(self, recommendation, reasons):
+    def set_latest_recommendation(self, recommendation, reasons, details=None):
         self.conn.execute(
             """INSERT OR REPLACE INTO latest_recommendation
-            (id, ts, recommendation, reasons) VALUES (1, ?, ?, ?)""",
-            (_now_iso(), recommendation, json.dumps(reasons)),
+            (id, ts, recommendation, reasons, details)
+            VALUES (1, ?, ?, ?, ?)""",
+            (_now_iso(), recommendation, json.dumps(reasons),
+            json.dumps(details or {})),
         )
         self.conn.commit()
+
+    def get_latest_recommendation_details(self):
+        row = self.conn.execute(
+            "SELECT details FROM latest_recommendation WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return {}
+        try:
+            details = json.loads(row[0])
+        except (TypeError, ValueError):
+            return {}
+        return details if isinstance(details, dict) else {}
 
     def get_latest_recommendation(self):
         row = self.conn.execute(
