@@ -884,3 +884,42 @@ def test_ecobee_retired_and_unassigned_are_not_reset(tmp_path):
     assert db.get_thermostat_statuses()["Home"]["mode"] == "off"
     db.close()
 
+
+def test_ecobee_sensor_type_and_no_stale_location_card(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_ecobee_reading(_ecobee())
+    sensors = {s["slug"]: s for s in db.get_location_sensors()}
+    assert sensors["ecobee-home-10"]["sensor_type"] == "ecobee remote"
+    assert sensors["ecobee-home-thermostat"]["sensor_type"] == (
+        "ecobee thermostat")
+    db.assign_device("ecobee:Home:10", None)
+    assert "ecobee-home-10" not in {
+        s["slug"] for s in db.get_location_sensors()}
+    unassigned = {d["mac"]: d for d in db.get_unassigned_devices()}
+    assert unassigned["ecobee:Home:10"]["sensor_type"] == "ecobee remote"
+    # Forget deletes the device; its old reading must not become a
+    # legacy card while waiting for the next poll to recreate it.
+    db.forget_device("ecobee:Home:11")
+    assert "ecobee-home-11" not in {
+        s["slug"] for s in db.get_location_sensors()}
+    db.close()
+
+
+def test_location_card_falls_back_after_newer_node_moves(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    for mac, node in (("AA:BB:CC:DD:EE:01", "indoor1"),
+                      ("AA:BB:CC:DD:EE:02", "indoor2")):
+        db.get_or_create_device(mac, node)
+        db.assign_device(mac, 1)
+    db.insert_reading("indoor1", 20.0, 40.0, None, "1.1.13",
+                      device_id="AA:BB:CC:DD:EE:01", location_id=1,
+                      ts="2026-12-15T21:00:00+00:00")
+    db.insert_reading("indoor2", 25.0, 40.0, None, "1.1.13",
+                      device_id="AA:BB:CC:DD:EE:02", location_id=1,
+                      ts="2026-12-15T21:05:00+00:00")
+    db.assign_device("AA:BB:CC:DD:EE:02", None)
+    card = next(s for s in db.get_location_sensors()
+                if s["slug"] == "backdoor")
+    assert (card["node_id"], card["temp_c"]) == ("indoor1", 20.0)
+    db.close()
+

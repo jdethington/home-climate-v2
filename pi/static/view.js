@@ -297,7 +297,11 @@ function modalDatasets(temp) {
 function renderModalChart() {
   if (!modalRows) return;
   if (modalChart) modalChart.destroy();
-  const temp = chartMode === "temp";
+  // A temperature-only ecobee remote has no humidity line to show,
+  // so its modal stays on temperature even in humidity mode (#65).
+  const temp =
+    chartMode === "temp" ||
+    (modalSensor && modalRows.every((r) => r.humidity === null));
   modalChart = new Chart(document.getElementById("modalChart"), {
     type: "line",
     data: {

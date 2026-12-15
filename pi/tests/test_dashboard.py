@@ -649,3 +649,70 @@ def test_ecobee_node_cannot_receive_esp32_firmware(client):
     assert resp.status_code == 400
     assert "no ESP32 firmware" in resp.get_json()["error"]
 
+
+def _seed_ecobee(dashboard):
+    from datetime import datetime, timezone
+
+    from database import Database
+    from ecobee import EcobeeReading, RemoteSensor
+
+    db = Database(dashboard.DB_PATH)
+    db.record_ecobee_reading(EcobeeReading(
+        "Home", "heat", "idle", 19.9, 17.2, 17.2, 26.7, 37.0,
+        (RemoteSensor(10, "Kitchen", 20.1),),
+        datetime.now(timezone.utc)))
+    db.close()
+
+
+def test_ecobee_admin_type_public_trimmed_and_settings_safe(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_ecobee(dashboard)
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()["sensors"]
+    kitchen = next(s for s in public if s["display_name"] == "Kitchen")
+    assert kitchen["humidity"] is None
+    assert "sensor_type" not in kitchen
+    login(client)
+    sensors = client.get("/api/status", environ_base=LAN).get_json()["sensors"]
+    kitchen = next(s for s in sensors if s["display_name"] == "Kitchen")
+    assert kitchen["sensor_type"] == "ecobee remote"
+    resp = client.post("/api/device/settings", json={
+        "mac": kitchen["device_mac"], "slug": kitchen["slug"],
+        "location_type": "indoor", "zone_role": "zone1",
+        "temp_offset_c": 0.5, "display_number": 3,
+    }, environ_base=LAN)
+    assert resp.status_code == 200
+    from database import Database
+    db = Database(dashboard.DB_PATH)
+    assert db.get_device(kitchen["device_mac"])["display_number"] is None
+    db.close()
+
+
+def test_ecobee_remove_never_commands_gateway(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_ecobee(dashboard)
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("MQTT")))
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/remove/ecobee:Home:10", environ_base=LAN)
+    assert resp.status_code == 200
+
+
+def test_ecobee_dashboard_static_guards():
+    admin = " ".join((PI_DIR / "static/admin.js").read_text(encoding="utf-8").split())
+    view = " ".join((PI_DIR / "static/view.js").read_text(encoding="utf-8").split())
+    page = " ".join((PI_DIR / "templates/index.html").read_text(encoding="utf-8").split())
+    for text in ("const isEcobee", "isEcobee(s) || !s.fw_version",
+                 "fieldDisplayNumberRow", "fieldIntervalRow",
+                 "firmwareNote", "hardwareRows"):
+        assert text in admin
+    assert 'if (s.fw_version) parts.push("FW " + s.fw_version);' in admin
+    assert "modalRows.every((r) => r.humidity === null)" in view
+    for text in ('id="fieldDisplayNumberRow"', 'id="fieldIntervalRow"',
+                 'id="firmwareNote"'):
+        assert text in page
+

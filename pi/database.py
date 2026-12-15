@@ -949,23 +949,31 @@ class Database:
         location shows no card until a device is assigned to it
         again. Each entry has location_id, slug, display_name, type,
         zone_role, node_id, device_mac, device_name, ts, temp_c,
-        humidity, batt_v, fw_version.
+        humidity, batt_v, fw_version, sensor_type. A reading counts
+        only while its device is still assigned to that location, so
+        unassigning or moving a node cannot leave a stale card behind
+        (issue #65). Legacy readings with no device still show.
         """
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number,d.temp_offset_c
-            FROM readings r
-            INNER JOIN (
-                SELECT location_id, MAX(ts) AS max_ts
-                FROM readings
-                WHERE location_id IS NOT NULL
-                GROUP BY location_id
-            ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
-            LEFT JOIN locations l ON l.id = r.location_id
-            LEFT JOIN devices d ON d.mac = r.device_id
-            WHERE d.active = 1 OR d.mac IS NULL
-            ORDER BY l.type, l.slug"""
+                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type
+                FROM readings r
+                INNER JOIN (
+                    SELECT r2.location_id, MAX(r2.ts) AS max_ts
+                    FROM readings r2
+                    LEFT JOIN devices d2 ON d2.mac = r2.device_id
+                    WHERE r2.location_id IS NOT NULL
+                        AND (r2.device_id IS NULL OR (d2.active = 1
+                        AND d2.location_id = r2.location_id))
+                    GROUP BY r2.location_id
+                        ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
+                    LEFT JOIN locations l ON l.id = r.location_id
+                    LEFT JOIN devices d ON d.mac = r.device_id
+                    WHERE r.device_id IS NULL OR (d.active = 1
+                        AND d.location_id = r.location_id)
+                    ORDER BY l.type, l.slug
+            """
         ).fetchall()
         return [
             {
@@ -975,6 +983,7 @@ class Database:
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
                 "fw_version": r[11], "device_name": r[12], "display_number": r[13],
                 "temp_offset_c": r[14] if r[14] is not None else 0.0,
+                "sensor_type": r[15],
             }
             for r in rows
         ]
@@ -986,11 +995,11 @@ class Database:
         removed device that reports again comes back active and
         unassigned. Each entry has mac, display_name, node_id, ts,
         temp_c, humidity, batt_v, fw_version (reading fields are
-        None if the device never reported).
+        None if the device never reported), sensor_type.
         """
         rows = self.conn.execute(
-            """SELECT d.mac, d.display_name,
-                    r.node_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version
+            """SELECT d.mac, d.display_name, r.node_id, r.ts, r.temp_c, r.humidity, 
+                    r.batt_v, r.fw_version, d.sensor_type
             FROM devices d
             LEFT JOIN (
                 SELECT device_id, MAX(ts) AS max_ts
@@ -1008,6 +1017,7 @@ class Database:
                 "node_id": r[2], "ts": r[3],
                 "temp_c": r[4], "humidity": r[5], "batt_v": r[6],
                 "fw_version": r[7],
+                "sensor_type": r[8],
             }
             for r in rows
         ]

@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=12) }}">
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
-  <script defer src="{{ url_for('static', filename='admin.js', v=10) }}"></script>
+  <script defer src="{{ url_for('static', filename='admin.js', v=11) }}"></script>
 </head>
 
 <body>
@@ -142,8 +142,10 @@
           </select>
         </label>
         <label>Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
-        <label>Display number (LED) <input id="fieldDisplayNumber" inputmode="numeric"></label>
-        <label>Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric" value="5"></label>
+        <label id="fieldDisplayNumberRow">Display number (LED) <input id="fieldDisplayNumber"
+            inputmode="numeric"></label>
+        <label id="fieldIntervalRow">Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric"
+            value="5"></label>
       </form>
       <div id="modalInfo"></div>
       <div class="modal-actions">
@@ -152,7 +154,7 @@
         <button class="btn-danger" id="modalRemove">Remove</button>
         <button class="btn-danger" id="modalForget">Forget</button>
       </div>
-      <p class="phase-note">Reading interval and other firmware
+      <p class="phase-note" id="firmwareNote">Reading interval and other firmware
         settings come later, with the firmware downlink.</p>
     </div>
   </div>

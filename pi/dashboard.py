@@ -679,12 +679,15 @@ def remove_device(mac):
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # The gateway tracks nodes by node_id — find this device's
-        # current node_id from its latest reading.
-        row = db.conn.execute(
-            "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
-            (mac,),
-        ).fetchone()
+        # The gateway tracks ESP32 nodes by node_id. Ecobee nodes
+        # never went through it, so removing one is database-only
+        # and cannot fail on a bogus gateway command (issue #65).
+        row = None
+        if not (device.get("sensor_type") or "").startswith("ecobee"):
+            row = db.conn.execute(
+                "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
+                (mac,),
+            ).fetchone()
         if row is not None:
             payload = json.dumps({"forget": row[0]})
             try:
@@ -814,8 +817,13 @@ def device_settings():
         if loc is None:
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 404
-        if db.get_device(mac) is None:
+        device = db.get_device(mac)
+        if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
+        # Synthetic ecobee nodes have no gateway LED (issue #65).
+        # Force this here too, not only by hiding the modal field.
+        if (device.get("sensor_type") or "").startswith("ecobee"):
+            number = None
         ok, err = db.set_display_number(mac, number)
         if not ok:
             return jsonify({"ok": False, "error": err}), 409
