@@ -29,9 +29,6 @@ REQUIRED = {
 }
 
 OPTIONAL = {
-    "recommendation.open_margin_c": (int, float),
-    "recommendation.hold_margin_c": (int, float),
-    "recommendation.dewpoint_margin_c": (int, float),
     "recommendation.average_readings": int,
     "data_quality.max_jump_c": (int, float),
     "data_quality.max_age_minutes": (int, float),

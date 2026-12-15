@@ -66,107 +66,50 @@ def _recommender():
     return Recommender({"recommendation": {"average_readings": 1}})
 
 
-def test_opens_when_cooler_and_dry():
-    r = _recommender()
-    r.update("indoor1", 25, 40)
-    r.update("outdoor1", 20, 30)
-    state, _ = r.recommend()
-    assert state == "OPEN"
-
-
-def test_stays_closed_below_open_margin():
-    r = _recommender()
-    r.update("indoor1", 25, 40)
-    r.update("outdoor1", 24, 30)  # margin 1.0C < open 2.0C
-    state, _ = r.recommend()
-    assert state == "CLOSED"
-
-
-def test_hysteresis_holds_then_closes():
-    r = _recommender()
-    r.update("indoor1", 25, 40)
-    r.update("outdoor1", 20, 30)
-    assert r.recommend()[0] == "OPEN"
-    # Margin 1.0C: at the hold threshold, still open.
-    r.update("outdoor1", 24, 30)
-    assert r.recommend()[0] == "OPEN"
-    # Margin 0.5C: below hold, closes.
-    r.update("outdoor1", 24.5, 30)
-    assert r.recommend()[0] == "CLOSED"
-
-
-def test_dew_point_gate_blocks_opening():
-    r = _recommender()
-    r.update("indoor1", 25, 40)
-    # 5C cooler, but humid outside — outdoor dew point is above indoor.
-    r.update("outdoor1", 20, 90)
-    state, _ = r.recommend()
-    assert state == "CLOSED"
-
-
-def test_dew_point_gate_closes_open_verdict():
-    r = _recommender()
-    r.update("indoor1", 25, 40)
-    r.update("outdoor1", 20, 30)
-    assert r.recommend()[0] == "OPEN"
-    r.update("outdoor1", 20, 90)  # humidity jumps, gate fails
-    assert r.recommend()[0] == "CLOSED"
-
-
 def test_waiting_for_readings():
     r = _recommender()
-    state, reasons = r.recommend()
-    assert state == "CLOSED"
-    assert "no fresh indoor readings — staying closed" in reasons
+    assert r.averages() == (None, None)
     r.update("indoor1", 25, 40)
-    _, reasons = r.recommend()
-    assert "no fresh outdoor readings — staying closed" in reasons
+    indoor, outdoor = r.averages()
+    assert indoor[0] == 25
+    assert outdoor is None
 
 
 def test_unknown_node_ids_ignored():
     r = _recommender()
-    r.update("node-B204", 20, 30)  # provisional id, no zone
-    _, reasons = r.recommend()
-    assert "no fresh indoor readings — staying closed" in reasons
+    r.update("node-B204", 20, 30)
+    assert r.averages() == (None, None)
+
 
 def test_recommender_groups_by_location_type():
-    # Issue #63, Module 4: grouping comes from the location's type,
-    # not the node's name. A provisional id with an indoor type
-    # feeds the indoor average.
     r = _recommender()
     r.update("node-ABCD", 25, 40, location_type="indoor")
     r.update("outdoor1", 20, 30, location_type="outdoor")
-    state, _ = r.recommend()
-    assert state == "OPEN"
+    indoor, outdoor = r.averages()
+    assert indoor[0] == 25
+    assert outdoor[0] == 20
 
 
 def test_recommender_unknown_location_type_feeds_no_average():
-    # A location type that is neither indoor nor outdoor (a future
-    # type, e.g. a garage) feeds neither average — never guess.
     r = _recommender()
     r.update("node-ABCD", 25, 40, location_type="garage")
     r.update("outdoor1", 20, 30, location_type="outdoor")
-    _, reasons = r.recommend()
-    assert "no fresh indoor readings — staying closed" in reasons
+    indoor, outdoor = r.averages()
+    assert indoor is None
+    assert outdoor[0] == 20
 
 
 def test_recommender_node_moving_zones():
-    # A node that moves (e.g. pantry -> backyard) stops feeding
-    # the zone it left. node_types() tracks the current type.
     r = _recommender()
     r.update("node-ABCD", 25, 40, location_type="indoor")
     r.update("outdoor1", 20, 30, location_type="outdoor")
-    assert r.recommend()[0] == "OPEN"
+    assert r.averages()[0][0] == 25
     assert r.node_types() == {"node-ABCD": "indoor", "outdoor1": "outdoor"}
-    # The node moves outdoors.
     r.update("node-ABCD", 20, 30, location_type="outdoor")
     assert r.node_types() == {"node-ABCD": "outdoor", "outdoor1": "outdoor"}
-    # No indoor readings left — the verdict closes (it was OPEN,
-    # so this is a "closing", not a "staying closed").
-    state, reasons = r.recommend()
-    assert state == "CLOSED"
-    assert "closing: no fresh indoor readings" in reasons
-
+    assert r.averages()[0] is None
+    
+    
 def test_detector_groups_by_node_types():
     # Issue #63, Module 4: the suspect detector groups by location
     # type, not name. A provisional id with an indoor type joins
@@ -184,11 +127,8 @@ def test_hidden_nodes_excluded_from_average():
     r.update("indoor1", 20.0, 50.0)
     r.update("indoor2", 30.0, 50.0)  # would skew the average if counted
     r.update("outdoor1", 10.0, 50.0)
-    state, reasons = r.recommend(hidden={"indoor2"})
-    assert state == "OPEN"
-    # The indoor average is 20.0C (indoor2 excluded), not 25.0C.
-    assert "20.0C" in reasons[0]
-
+    indoor, _ = r.averages(hidden={"indoor2"})
+    assert indoor[0] == 20.0
 
 # --- ingestion filter (issue #52a) ---
 
@@ -286,6 +226,7 @@ def make_recommender(max_age_minutes=15.0, window=3):
     }
     return Recommender(cfg)
 
+
 def test_average_drops_stale_readings():
     avg = NodeAverage(window=3, max_age_seconds=900)
     avg.add(20.0, 50.0, ts=0)
@@ -294,53 +235,44 @@ def test_average_drops_stale_readings():
     assert a is not None and a[0] == 22.0
     assert avg.average(now=1800) is None
 
-def test_stale_zone_closes_open_verdict():
-    r = make_recommender()
-    r.update("indoor1", 24.0, 50.0, ts=0)
-    r.update("outdoor1", 20.0, 50.0, ts=0)
-    assert r.recommend(now=0)[0] == "OPEN"
-    state, reasons = r.recommend(now=16 * 60)
-    assert state == "CLOSED"
-    assert any("no fresh" in x for x in reasons)
 
-def test_fresh_readings_keep_open():
+def test_stale_zones_have_no_averages():
     r = make_recommender()
     r.update("indoor1", 24.0, 50.0, ts=0)
     r.update("outdoor1", 20.0, 50.0, ts=0)
-    assert r.recommend(now=0)[0] == "OPEN"
+    assert r.averages(now=0)[0][0] == 24.0
+    assert r.averages(now=16 * 60) == (None, None)
+
+
+def test_fresh_readings_keep_averages():
+    r = make_recommender()
+    r.update("indoor1", 24.0, 50.0, ts=0)
+    r.update("outdoor1", 20.0, 50.0, ts=0)
     r.update("indoor1", 24.0, 50.0, ts=10 * 60)
     r.update("outdoor1", 20.0, 50.0, ts=10 * 60)
-    assert r.recommend(now=10 * 60)[0] == "OPEN"
+    indoor, outdoor = r.averages(now=10 * 60)
+    assert indoor[0] == 24.0
+    assert outdoor[0] == 20.0
 
-def test_one_stale_zone_closes():
+
+def test_one_stale_zone_has_no_average():
     r = make_recommender()
     r.update("indoor1", 24.0, 50.0, ts=0)
     r.update("outdoor1", 20.0, 50.0, ts=0)
-    assert r.recommend(now=0)[0] == "OPEN"
     r.update("indoor1", 24.0, 50.0, ts=10 * 60)
-    state, reasons = r.recommend(now=16 * 60)
-    assert state == "CLOSED"
-    assert any("outdoor" in x for x in reasons)
+    indoor, outdoor = r.averages(now=16 * 60)
+    assert indoor[0] == 24.0
+    assert outdoor is None
 
-def test_stale_while_closed_stays_closed():
-    r = make_recommender()
-    r.update("indoor1", 20.0, 50.0, ts=0)
-    r.update("outdoor1", 24.0, 50.0, ts=0)
-    assert r.recommend(now=0)[0] == "CLOSED"
-    state, reasons = r.recommend(now=16 * 60)
-    assert state == "CLOSED"
-    assert any("staying closed" in x for x in reasons)
 
 def test_nan_does_not_refresh():
     r = make_recommender()
     r.update("indoor1", 24.0, 50.0, ts=0)
     r.update("outdoor1", 20.0, 50.0, ts=0)
-    assert r.recommend(now=0)[0] == "OPEN"
     r.update("indoor1", float("nan"), float("nan"), ts=10 * 60)
     r.update("outdoor1", float("nan"), float("nan"), ts=10 * 60)
-    state, _ = r.recommend(now=16 * 60)
-    assert state == "CLOSED"
-
+    assert r.averages(now=16 * 60) == (None, None)
+    
 # --- module 3: suspect detection (#52) ---
 
 def make_detector(**overrides):

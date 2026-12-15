@@ -61,9 +61,6 @@ GATEWAY_MAC = "04:B2:47:97:E4:34"
 # Editable system settings (issue #60 Phase 3): dotted key ->
 # default. Seeded from config.yaml, stored as JSON, applied live.
 SETTING_DEFAULTS = {
-    "recommendation.open_margin_c": 2.0,
-    "recommendation.hold_margin_c": 1.0,
-    "recommendation.dewpoint_margin_c": 1.0,
     "seasonal.season": "auto",
     "seasonal.use_thermostat_mode": False,
     "seasonal.overriding_thermostat": "Home",
@@ -332,6 +329,15 @@ MIGRATIONS = {
         # The verdict and reasons keep their own columns because the
         # gateway and existing dashboard already use them directly.
         "ALTER TABLE latest_recommendation ADD COLUMN details TEXT NOT NULL DEFAULT '{}'",
+    ],
+
+    14: [
+        # Seasonal settings replace the old cooling-only margins (#65).
+        """DELETE FROM settings WHERE key IN (
+            'recommendation.open_margin_c',
+            'recommendation.hold_margin_c',
+            'recommendation.dewpoint_margin_c'
+        )""",
     ],
 
 }

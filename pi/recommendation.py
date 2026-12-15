@@ -290,26 +290,16 @@ class NodeAverage:
 
 
 class Recommender:
-    """OPEN/CLOSED verdict from indoor vs outdoor averages.
-
-    State latches: OPEN locks in at >= open_margin cooler and holds
-    until the margin drops below hold_margin. The dew-point gate is
-    evaluated every cycle: outdoor dew point must stay at least
-    dewpoint_margin below indoor dew point, or the verdict closes.
-    """
+    """Fresh indoor and outdoor averages for seasonal.py."""
 
     def __init__(self, config=None):
         cfg = (config or {}).get("recommendation", {})
-        self.open_margin = cfg.get("open_margin_c", 2.0)
-        self.hold_margin = cfg.get("hold_margin_c", 1.0)
-        self.dewpoint_margin = cfg.get("dewpoint_margin_c", 1.0)
         self.window = cfg.get("average_readings", 3)
         dq = (config or {}).get("data_quality", {})
         self.max_age_seconds = dq.get("max_age_minutes", 15) * 60
         self.indoor = {}
         self.outdoor = {}
         self._node_type = {}  # node_id -> "indoor" / "outdoor" (from location type)
-        self.state = "CLOSED"  # initial state
 
     def _group(self, node_id, location_type=None):
         # Group by the location's type (issue #63): a node's name no
@@ -414,78 +404,3 @@ class Recommender:
                 )
         return out
 
-    def recommend(self, hidden=frozenset(), now=None):
-        """Return (state, reasons): the verdict and why, in plain words."""
-        indoor = self._zone_average(self.indoor, hidden, now=now)
-        outdoor = self._zone_average(self.outdoor, hidden, now=now)
-        if indoor is None:
-            was_open = self.state == "OPEN"
-            self.state = "CLOSED"
-            if was_open:
-                return "CLOSED", ["closing: no fresh indoor readings"]
-            return "CLOSED", ["no fresh indoor readings — staying closed"]
-        if outdoor is None:
-            was_open = self.state == "OPEN"
-            self.state = "CLOSED"
-            if was_open:
-                return "CLOSED", ["closing: no fresh outdoor readings"]
-            return "CLOSED", ["no fresh outdoor readings — staying closed"]
-        indoor_temp, indoor_hum, indoor_dp = indoor
-        outdoor_temp, outdoor_hum, outdoor_dp = outdoor
-        margin = indoor_temp - outdoor_temp
-        reasons = []
-        if margin >= 0:
-            reasons.append(
-                f"outdoor {outdoor_temp:.1f}C is {margin:.1f}C cooler "
-                f"than indoor {indoor_temp:.1f}C"
-            )
-        else:
-            reasons.append(
-                f"outdoor {outdoor_temp:.1f}C is {-margin:.1f}C warmer "
-                f"than indoor {indoor_temp:.1f}C"
-            )
-        # A missing dew point fails the gate closed — never open on
-        # conditions you cannot verify.
-        dp_ok = (indoor_dp is not None and outdoor_dp is not None
-                and outdoor_dp <= indoor_dp - self.dewpoint_margin)
-        if indoor_dp is None or outdoor_dp is None:
-            reasons.append("dew point unavailable (missing humidity)")
-        elif dp_ok:
-            reasons.append(
-                f"outdoor dew point {outdoor_dp:.1f}C is below "
-                f"indoor {indoor_dp:.1f}C"
-            )
-        else:
-            reasons.append(
-                f"outdoor dew point {outdoor_dp:.1f}C is above "
-                f"indoor {indoor_dp:.1f}C "
-                f"(needs <= {indoor_dp - self.dewpoint_margin:.1f}C)"
-            )
-        if self.state == "OPEN":
-            if margin < self.hold_margin or not dp_ok:
-                self.state = "CLOSED"
-                if margin < self.hold_margin:
-                    reasons.append(
-                        f"closing: margin {margin:.1f}C below "
-                        f"hold {self.hold_margin:.1f}C"
-                    )
-                else:
-                    reasons.append("closing: dew point gate failed")
-            else:
-                reasons.append(
-                    f"staying open: margin {margin:.1f}C above "
-                    f"hold {self.hold_margin:.1f}C"
-                )
-        else:  # CLOSED
-            if margin >= self.open_margin and dp_ok:
-                self.state = "OPEN"
-                reasons.append(
-                    f"opening: margin {margin:.1f}C meets "
-                    f"open {self.open_margin:.1f}C"
-                )
-            elif margin < self.open_margin:
-                reasons.append(
-                    f"staying closed: margin {margin:.1f}C below "
-                    f"open {self.open_margin:.1f}C"
-                )
-        return self.state, reasons

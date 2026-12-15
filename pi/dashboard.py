@@ -241,9 +241,6 @@ def admin():
 # Editable setting ranges (issue #60 Phase 3). Temperatures are
 # Celsius differences, as stored.
 SETTING_RANGES = {
-    "recommendation.open_margin_c": (0, 10),
-    "recommendation.hold_margin_c": (0, 10),
-    "recommendation.dewpoint_margin_c": (0, 10),
     "seasonal.forecast_winter_high_c": (-20, 60),
     "seasonal.forecast_summer_high_c": (-20, 60),
     "seasonal.forecast_summer_low_c": (-20, 60),
@@ -316,9 +313,6 @@ def system_settings():
                                 "error": f"{key} must be between {low} and {high}"}), 400
             if key in SETTING_INTEGERS:
                 data[key] = int(value)
-        if data["recommendation.hold_margin_c"] > data["recommendation.open_margin_c"]:
-            return jsonify({"ok": False,
-                            "error": "hold margin cannot be larger than open margin"}), 400
         seasonal_rules = (
             (data["seasonal.forecast_winter_high_c"]
             < data["seasonal.forecast_summer_high_c"],

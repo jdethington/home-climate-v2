@@ -464,20 +464,16 @@ def test_system_settings_page_and_api(monkeypatch, tmp_path):
     assert client.get("/settings", environ_base=LAN).status_code == 200
     data = client.get("/api/settings", environ_base=LAN).get_json()
     settings = data["settings"]
-    assert data["defaults"]["recommendation.open_margin_c"] == 2.0
-    settings["recommendation.open_margin_c"] = 2.5
+    assert data["defaults"]["seasonal.rain_chance_limit"] == 50.0
+    settings["seasonal.rain_chance_limit"] = 60.0
     settings["ntfy.quiet_start"] = 21
     resp = client.post("/api/settings", json=settings, environ_base=LAN)
     assert resp.status_code == 200
-    assert resp.get_json()["settings"]["recommendation.open_margin_c"] == 2.5
+    assert resp.get_json()["settings"]["seasonal.rain_chance_limit"] == 60.0
 
-    settings["recommendation.hold_margin_c"] = 3.0
-    assert client.post("/api/settings", json=settings,
-                       environ_base=LAN).status_code == 400
-    settings["recommendation.hold_margin_c"] = 1.0
     settings["ntfy.quiet_start"] = 24
     assert client.post("/api/settings", json=settings,
-                       environ_base=LAN).status_code == 400
+                    environ_base=LAN).status_code == 400
 
 
 def test_gateway_update_uses_its_own_manifest(monkeypatch, tmp_path):
