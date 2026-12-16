@@ -232,3 +232,15 @@ def test_one_shot_format_is_one_safe_line():
     assert "remotes=My Room 23.3°C" in line
     assert _format_reading("Home", None) == "Home: unavailable"
 
+
+def test_remote_battery_only_from_battery_service():
+    remote = _remote(4295343932, "Kitchen", 18.7)
+    # Live dump shape: low status repeats elsewhere; percentage is
+    # in Battery service 96. A decoy 68 elsewhere must not win.
+    remote["services"][1]["characteristics"].append(
+        {"type": _uuid("68"), "iid": 999, "value": 12})
+    remote["services"].append(_service("96", 192, {"68": 100, "79": 0}))
+    bad = _remote(11, "Bad Battery", 20.0)
+    bad["services"].append(_service("96", 192, {"68": 101}))
+    reading = parse_ecobee("Home", [_thermostat(), remote, bad], NOW)
+    assert [x.battery_percent for x in reading.remotes] == [100.0, None]

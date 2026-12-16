@@ -32,7 +32,7 @@ LOCATIONS_SEED = [
 # order.
 EXPORT_COLUMNS = {
     "raw": ["ts", "node_id", "location", "temp_c", "humidity",
-            "batt_v", "fw_version"],
+            "batt_v", "fw_version", "battery_percent"],
     "hourly": ["hour", "location", "temp_avg", "temp_min", "temp_max",
                "humidity_avg", "sample_count"],
     "daily": ["date", "location", "temp_avg", "temp_high", "temp_low",
@@ -363,6 +363,13 @@ MIGRATIONS = {
             humidity REAL
         )""",
     ],
+    16: [
+        # Ecobee remotes report battery percentage, not voltage
+        # (issue #65). Keep it out of batt_v so ESP32 voltage and
+        # HomeKit percentage can never be averaged or displayed as
+        # the same measurement.
+        "ALTER TABLE readings ADD COLUMN battery_percent REAL",
+    ],
 
 }
 
@@ -420,13 +427,13 @@ class Database:
         row = self.conn.execute("SELECT version FROM schema_version").fetchone()
         return row[0] if row else 0
 
-    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None, ts=None):
+    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None, ts=None, battery_percent=None):
         # ts: explicit timestamp for backfilled readings (issue #82);
         # None stamps arrival time, as before.
         self.conn.execute(
-            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (node_id, ts or _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id),
+            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id, battery_percent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (node_id, ts or _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id, battery_percent),
         )
         self.conn.commit()
 
@@ -651,7 +658,7 @@ class Database:
             + timedelta(days=1)).strftime("%Y-%m-%d")
         if resolution == "raw":
             sql = """SELECT r.ts, r.node_id, l.slug, r.temp_c, r.humidity,
-                            r.batt_v, r.fw_version
+                            r.batt_v, r.fw_version, r.battery_percent
                     FROM readings r
                     LEFT JOIN locations l ON l.id = r.location_id
                     WHERE r.ts >= ? AND r.ts < ?"""
@@ -949,7 +956,7 @@ class Database:
         location shows no card until a device is assigned to it
         again. Each entry has location_id, slug, display_name, type,
         zone_role, node_id, device_mac, device_name, ts, temp_c,
-        humidity, batt_v, fw_version, sensor_type. A reading counts
+        humidity, batt_v, fw_version, sensor_type, battery_percent. A reading counts
         only while its device is still assigned to that location, so
         unassigning or moving a node cannot leave a stale card behind
         (issue #65). Legacy readings with no device still show.
@@ -957,7 +964,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type
+                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type, r.battery_percent
                 FROM readings r
                 INNER JOIN (
                     SELECT r2.location_id, MAX(r2.ts) AS max_ts
@@ -983,7 +990,7 @@ class Database:
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
                 "fw_version": r[11], "device_name": r[12], "display_number": r[13],
                 "temp_offset_c": r[14] if r[14] is not None else 0.0,
-                "sensor_type": r[15],
+                "sensor_type": r[15], "battery_percent": r[16],
             }
             for r in rows
         ]
@@ -995,11 +1002,11 @@ class Database:
         removed device that reports again comes back active and
         unassigned. Each entry has mac, display_name, node_id, ts,
         temp_c, humidity, batt_v, fw_version (reading fields are
-        None if the device never reported), sensor_type.
+        None if the device never reported), sensor_type, battery_percent.
         """
         rows = self.conn.execute(
             """SELECT d.mac, d.display_name, r.node_id, r.ts, r.temp_c, r.humidity, 
-                    r.batt_v, r.fw_version, d.sensor_type
+                    r.batt_v, r.fw_version, d.sensor_type, r.battery_percent
             FROM devices d
             LEFT JOIN (
                 SELECT device_id, MAX(ts) AS max_ts
@@ -1018,6 +1025,7 @@ class Database:
                 "temp_c": r[4], "humidity": r[5], "batt_v": r[6],
                 "fw_version": r[7],
                 "sensor_type": r[8],
+                "battery_percent": r[9],
             }
             for r in rows
         ]
@@ -1167,7 +1175,7 @@ class Database:
 
     def _record_ecobee_node(self, alias, part, kind, display_name,
                             location_type, sensor_type, temp_c,
-                            humidity, ts):
+                            humidity, ts, battery_percent=None):
         """Create one ecobee node on first sight and store one reading.
 
         The device ID is stable and name-free (ecobee:Home:thermostat
@@ -1239,9 +1247,10 @@ class Database:
         self.conn.execute(
             """INSERT INTO readings
                 (node_id, ts, temp_c, humidity, batt_v, fw_version,
-                device_id, location_id)
-                VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)""",
-            (node_id, ts, temp_c, humidity, device_id, location_id),
+                device_id, location_id, battery_percent)
+                VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)""",
+            (node_id, ts, temp_c, humidity, device_id, location_id,
+             battery_percent),
         )
         return {
             "alias": alias, "kind": kind, "device_id": device_id,
@@ -1251,6 +1260,7 @@ class Database:
             "type": location["type"] if location else None,
             "zone_role": location["zone_role"] if location else None,
             "temp_c": temp_c, "humidity": humidity, "ts": ts,
+            "battery_percent": battery_percent,
         }
 
     def record_ecobee_reading(self, reading):
@@ -1307,7 +1317,8 @@ class Database:
                 item = self._record_ecobee_node(
                     reading.name, remote.accessory_id, "remote",
                     remote.name, "indoor", "ecobee remote",
-                    remote.temp_c, None, ts)
+                    remote.temp_c, None, ts,
+                    battery_percent=remote.battery_percent)
                 if item is not None:
                     stored.append(item)
         return stored

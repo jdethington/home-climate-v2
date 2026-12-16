@@ -335,6 +335,54 @@ def system_settings():
     finally:
         db.close()
 
+@app.route("/api/thermostats")
+@require_admin(api=True)
+def thermostat_status():
+    """Fresh Home/Hall status for Settings (issue #65).
+
+    Admin-only and deliberately narrower than the database row:
+    mode, running state, current temperature, current setpoint,
+    humidity, and update time. HomeKit's target is the current
+    setpoint -- proved against the ecobee app on 2026-12-15, when
+    Home Work was 63 F and Hall Work was 62 F. The heating and
+    cooling thresholds did not match Hall's current setpoint, so
+    they are not returned and cannot become a suggestion by
+    accident. Missing, malformed, or over-15-minute-old status is
+    unavailable, matching season selection.
+    """
+    db = Database(DB_PATH)
+    try:
+        rows = db.get_thermostat_statuses()
+    finally:
+        db.close()
+    now = datetime.now(timezone.utc)
+    thermostats = {}
+    for alias in ("Home", "Hall"):
+        row = rows.get(alias) or {}
+        try:
+            updated = datetime.fromisoformat(row["updated_at"])
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            updated = None
+        if updated is None or now - updated > timedelta(minutes=15):
+            thermostats[alias] = {
+                "alias": alias, "available": False,
+                "updated_at": row.get("updated_at"),
+            }
+            continue
+        thermostats[alias] = {
+            "alias": alias,
+            "available": True,
+            "mode": row.get("mode"),
+            "running": row.get("running"),
+            "current_temp_c": row.get("current_temp_c"),
+            "target_temp_c": row.get("target_temp_c"),
+            "humidity": row.get("humidity"),
+            "updated_at": row.get("updated_at"),
+        }
+    return jsonify({"ok": True, "thermostats": thermostats})
+
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
 def login():

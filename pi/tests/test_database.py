@@ -73,7 +73,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 15
+    assert db.version == 16
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -99,7 +99,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 15
+    assert db.version == 16
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -143,7 +143,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 15
+    assert db.version == 16
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -358,7 +358,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 15
+    assert db.version == 16
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -399,12 +399,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 15
+    assert db.version == 16
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 15
+    assert db.version == 16
     db.close()
 
 
@@ -767,7 +767,7 @@ def test_settings_seed_get_set(tmp_path):
 def _ecobee(name="Home", minutes=0, current=19.6, remotes=None,
             mode="heat"):
     if remotes is None:
-        remotes = (RemoteSensor(10, "Kitchen", 19.7),
+        remotes = (RemoteSensor(10, "Kitchen", 19.7, 100.0),
                    RemoteSensor(11, "Aprtment", 20.7))
     return EcobeeReading(
         name=name, mode=mode, running="idle", current_temp_c=current,
@@ -801,19 +801,22 @@ def test_ecobee_first_sight_nodes_zones_and_nulls(tmp_path):
     assert db.get_device("ecobee:Home:10")["display_number"] is None
     assert db.get_display_mapping() == []
     rows = db.conn.execute(
-        """SELECT humidity, batt_v, fw_version FROM readings
+        """SELECT humidity, batt_v, fw_version, battery_percent FROM readings
             WHERE device_id IN ('ecobee:Home:thermostat', 'ecobee:Home:10')
             ORDER BY device_id DESC""").fetchall()
-    assert rows == [(38.0, None, None), (None, None, None)]
+    assert rows == [(38.0, None, None, None),
+                    (None, None, None, 100.0)]
+    assert sensors["ecobee-home-10"]["battery_percent"] == 100.0
     # Ordinary readings need no special history, aggregate, or export.
     assert db.aggregate_hourly("2026-12-15T21:00:00") == 5
     kitchen = sensors["ecobee-home-10"]["location_id"]
     assert db.conn.execute(
         "SELECT humidity_avg FROM readings_hourly WHERE location_id = ?",
         (kitchen,)).fetchone() == (None,)
-    assert list(db.export_rows(
-        "raw", "ecobee-home-10", "2026-12-15", "2026-12-15"))[0][1] == (
-            "ecobee-home-10")
+    exported = list(db.export_rows(
+        "raw", "ecobee-home-10", "2026-12-15", "2026-12-15"))[0]
+    assert (exported[1], exported[5], exported[7]) == (
+        "ecobee-home-10", None, 100.0)
     db.close()
 
 

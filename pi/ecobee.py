@@ -32,6 +32,7 @@ BASE_UUID = "-0000-1000-8000-0026BB765291"
 ACCESSORY_INFORMATION = "0000003E" + BASE_UUID
 THERMOSTAT = "0000004A" + BASE_UUID
 TEMPERATURE_SENSOR = "0000008A" + BASE_UUID
+BATTERY = "00000096" + BASE_UUID
 
 CURRENT_STATE = "0000000F" + BASE_UUID
 CURRENT_HUMIDITY = "00000010" + BASE_UUID
@@ -41,6 +42,7 @@ COOLING_THRESHOLD = "0000000D" + BASE_UUID
 NAME = "00000023" + BASE_UUID
 TARGET_MODE = "00000033" + BASE_UUID
 TARGET_TEMPERATURE = "00000035" + BASE_UUID
+BATTERY_LEVEL = "00000068" + BASE_UUID
 
 MODES = {0: "off", 1: "heat", 2: "cool", 3: "auto"}
 RUNNING = {0: "idle", 1: "heating", 2: "cooling"}
@@ -51,6 +53,7 @@ class RemoteSensor:
     accessory_id: int
     name: str
     temp_c: float
+    battery_percent: float | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,18 @@ def _remote_name(accessory, sensor_values):
     return name or None
 
 
+def _remote_battery(accessory):
+    # Low-battery status is repeated on several ecobee services.
+    # The percentage belongs to the Battery service, so read only
+    # there rather than accepting a same-numbered characteristic
+    # from some other service.
+    for service in _services(accessory):
+        if _uuid(service.get("type")) == BATTERY:
+            return _number(
+                _characteristics(service).get(BATTERY_LEVEL), 0.0, 100.0)
+    return None
+
+
 def parse_ecobee(name, accessories, updated_at):
     """Parse one paired ecobee, or return None if it is unusable.
 
@@ -191,7 +206,9 @@ def parse_ecobee(name, accessories, updated_at):
             temp_c = _temperature(sensor_values.get(CURRENT_TEMPERATURE))
             remote_name = _remote_name(accessory, sensor_values)
             if temp_c is not None and remote_name:
-                remotes.append(RemoteSensor(accessory_id, remote_name, temp_c))
+                remotes.append(RemoteSensor(
+                    accessory_id, remote_name, temp_c,
+                    _remote_battery(accessory)))
             break
 
     return EcobeeReading(
@@ -341,7 +358,10 @@ def _format_reading(alias, reading):
     if reading is None:
         return f"{alias}: unavailable"
     remotes = ", ".join(
-        f"{remote.name} {remote.temp_c:.1f}°C" for remote in reading.remotes
+        f"{remote.name} {remote.temp_c:.1f}°C"
+        + ("" if remote.battery_percent is None
+           else f" battery={remote.battery_percent:.0f}%")
+        for remote in reading.remotes
     ) or "none"
     return (
         f"{alias}: {reading.mode} {reading.running} "

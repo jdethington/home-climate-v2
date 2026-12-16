@@ -85,6 +85,26 @@ function freshOtaStatus(nodeId, statuses) {
 const isEcobee = (s) =>
   (s.sensor_type || "").startsWith("ecobee") ||
   (s.node_id || "").startsWith("ecobee-");
+const isEcobeeRemote = (s) => s.sensor_type === "ecobee remote";
+const batteryText = (s) =>
+  s.battery_percent == null ? null : `Battery ${s.battery_percent.toFixed(0)}%`;
+
+function batteryRow(s) {
+  return s.battery_percent == null
+    ? ""
+    : `<div class="row"><span class="label">Battery</span>
+          <span class="val">${s.battery_percent.toFixed(0)} %</span></div>`;
+}
+
+function humidityRow(s) {
+  // Ecobee remotes have no humidity sensor; a permanent dash is
+  // clutter. Thermostats and ESP32 nodes keep the row.
+  return isEcobeeRemote(s)
+    ? ""
+    : `<div class="row"><span class="label">Humidity</span>
+          <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>`;
+}
+
 // Published version this device can install, or null. Nodes only move
 // forward; the gateway can install any different version, including a
 // downgrade to a known-good binary (issue #57).
@@ -127,6 +147,7 @@ function metaLine(s, data) {
   if (s.node_id === "indoor0") parts.push("gateway");
   if (isEcobee(s)) {
     parts.push(s.sensor_type || "ecobee");
+    if (batteryText(s)) parts.push(batteryText(s));
   } else {
     if (s.display_number != null) parts.push("LED " + s.display_number);
     if (s.fw_version) parts.push("FW " + s.fw_version);
@@ -176,6 +197,7 @@ function nodeCard(s, data) {
   const hardwareRows = isEcobee(s)
     ? `<div class="row"><span class="label">Sensor</span>
           <span class="val">${s.sensor_type || "ecobee"}</span></div>
+      ${batteryRow(s)}
       <div class="row"><span class="label">Zone</span>
           <span class="val">${zone}</span></div>`
     : `<div class="row"><span class="label">Dew point</span>
@@ -195,8 +217,7 @@ function nodeCard(s, data) {
       <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
       ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
       ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
-      <div class="row"><span class="label">Humidity</span>
-          <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
+      ${humidityRow(s)}
       ${hardwareRows}
       <div class="row"><span class="label">Temp offset</span>
           <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
@@ -471,7 +492,12 @@ function renderNewDevices(data) {
       meta:
         d.temp_c === null
           ? "no readings yet"
-          : `${toDisplay(d.temp_c)} ${unitLabel()} · ${d.humidity === null ? "—" : d.humidity.toFixed(0) + " %"}`,
+          : `${toDisplay(d.temp_c)} ${unitLabel()}` +
+            (batteryText(d)
+              ? ` · ${batteryText(d)}`
+              : isEcobeeRemote(d)
+                ? ""
+                : ` · ${d.humidity === null ? "—" : d.humidity.toFixed(0) + " %"}`),
       seen: fmtAge(d.ts),
       assignable: false,
       sensor_type: d.sensor_type,
@@ -623,7 +649,8 @@ function fillModalInfo(s) {
   const dew = dewPointC(s.temp_c, s.humidity);
   const hardwareRows = isEcobee(s)
     ? `<div class="row"><span class="label">Sensor</span>
-          <span class="val">${s.sensor_type || "ecobee"}</span></div>`
+          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+      ${batteryRow(s)}`
     : `<div class="row"><span class="label">Dew point</span>
           <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
       <div class="row"><span class="label">Battery</span>
@@ -636,8 +663,7 @@ function fillModalInfo(s) {
           <span class="val">${s.device_mac || "—"}</span></div>
       <div class="row"><span class="label">Node</span>
           <span class="val">${s.device_name || s.node_id}</span></div>
-      <div class="row"><span class="label">Humidity</span>
-          <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
+      ${humidityRow(s)}
       ${hardwareRows}
       <div class="row"><span class="label">Last seen</span>
           <span class="val">${fmtAge(s.ts)}</span></div>`;
