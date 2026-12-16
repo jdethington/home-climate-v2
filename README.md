@@ -10,6 +10,12 @@ v1 (Wi-Fi HTTP polling, Local Area Network (LAN)-only dashboard) lives at
 [jdethington/home-climate-esp32](https://github.com/jdethington/home-climate-esp32)
 and is untouched by this repo.
 
+## Status
+
+Running in my home. Verified December 15, 2026: 293 automated tests pass, live database schema 16, and seasonal recommendations (#65) are complete — forecast-based Winter/Summer/Spring-Fall logic that banks free heat or cooling, with dew-point rules and dust and rain vetoes, plus read-only local HomeKit integration for two ecobee thermostats and their remote sensors. Summer, Spring/Fall, and the vetoes are unit-tested, not yet live-proved.
+
+Built solo: ESP32 node and gateway firmware in C++ (PlatformIO), Python services and dashboard on a Raspberry Pi, SQLite storage, phone alerts, health monitoring, and manual over-the-air firmware updates for nodes and gateway. Older sections below keep the test count from when each feature was verified; 293 is the current count.
+
 ## Architecture
 
 ```
