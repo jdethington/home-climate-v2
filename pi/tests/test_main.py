@@ -4,10 +4,12 @@ import json
 from datetime import datetime, timedelta, timezone
 import queue
 import threading
+from pathlib import Path
 
 import main
 from database import Database
 from ecobee import EcobeeReading, RemoteSensor
+from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
 from nws_forecast import Forecast, ForecastPeriod
 from recommendation import Recommender, SuspectDetector, dew_point
 from seasonal import SeasonalSettings, fahrenheit_c
@@ -283,4 +285,107 @@ def test_ecobee_wakeup_recalculates_in_callback(tmp_path, monkeypatch):
     assert seen == [{"Home": "fresh"}]
     assert "homeclimate/recommendation" in published
     userdata["db"].close()
+
+
+# --- La Crosse poller (issue #68, Module 2B) ---
+
+LACROSSE_ENVIRON = {"LACROSSE_VIEW_EMAIL": "fake@example.com",
+                    "LACROSSE_VIEW_PASSWORD": "fake-password"}
+
+
+def _lacrosse_sensors():
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    by_key = {x.key: x for x in SENSORS}
+    return (
+        LaCrosseSensor(by_key["jacob-desk"], "fake-private-desk",
+                       "Weather Station Display", ()),
+        LaCrosseSensor(by_key["backyard-fence"], "fake-private-fence",
+                       "LTV-WSDTH04", (
+                           LaCrosseReading(now, temp_c=20.0, humidity=27.0,
+                                           wind_speed_kmh=6.6),
+                           LaCrosseReading(now + timedelta(minutes=1),
+                                           wind_speed_kmh=7.2),
+                       )),
+    )
+
+
+def test_lacrosse_poll_stores_counts_and_overlap_once(tmp_path, capsys):
+    db = Database(str(tmp_path / "test.db"))
+    sensors = _lacrosse_sensors()
+    assert main.poll_lacrosse_once(db, reader=lambda: sensors) == 2
+    # The same overlapping 15-minute window inserts nothing twice.
+    assert main.poll_lacrosse_once(db, reader=lambda: sensors) == 0
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM devices WHERE mac LIKE 'lacrosse:%'"
+    ).fetchone()[0] == 2
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings WHERE node_id LIKE 'lacrosse-%'"
+    ).fetchone()[0] == 2
+    out = capsys.readouterr().out
+    assert "2 sensor(s), 2 reading(s), 2 new timestamp(s)" in out
+    assert "fake-private" not in out
+    db.close()
+
+
+def test_lacrosse_poll_unavailable_stores_nothing(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    assert main.poll_lacrosse_once(db, reader=lambda: None) is None
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM devices WHERE mac LIKE 'lacrosse:%'"
+    ).fetchone()[0] == 0
+    db.close()
+
+
+def test_lacrosse_poller_missing_credentials_disabled_once(tmp_path, capsys):
+    def never():
+        raise AssertionError("reader must not run without credentials")
+
+    path = tmp_path / "test.db"
+    main.lacrosse_poller(str(path), threading.Event(),
+                         reader=never, environ={})
+    assert capsys.readouterr().out == "lacrosse: disabled, credentials not set\n"
+    assert not path.exists()
+
+
+def test_lacrosse_poller_immediate_failure_then_recovery(tmp_path, monkeypatch):
+    # Store only: no recommendation, MQTT wake-up, or alert path.
+    monkeypatch.setattr(
+        main, "publish_recommendation",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("recommendation")))
+    calls = []
+
+    def reader():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("cloud down")
+        return _lacrosse_sensors()
+
+    class Stop:
+        def __init__(self):
+            self.waits = []
+
+        def is_set(self):
+            return len(self.waits) >= 2
+
+        def wait(self, seconds):
+            self.waits.append(seconds)
+
+    stop = Stop()
+    main.lacrosse_poller(str(tmp_path / "test.db"), stop, reader=reader,
+                         environ=LACROSSE_ENVIRON)
+    assert len(calls) == 2  # immediate first poll, failure kept the loop
+    assert len(stop.waits) == 2
+    assert all(290 < wait <= 300 for wait in stop.waits)
+    db = Database(str(tmp_path / "test.db"))
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings WHERE node_id LIKE 'lacrosse-%'"
+    ).fetchone()[0] == 2
+    db.close()
+
+
+def test_lacrosse_poller_is_started_without_a_client():
+    source = "".join(Path(main.__file__).read_text(encoding="utf-8").split())
+    assert "LACROSSE_POLL_SECONDS=300" in source
+    assert "target=lacrosse_poller" in source
+    assert 'args=(config["database"]["path"],stop_event)' in source
 

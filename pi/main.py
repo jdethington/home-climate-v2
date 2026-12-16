@@ -17,6 +17,7 @@ import paho.mqtt.client as mqtt
 
 from database import Database
 from ecobee import read_ecobees
+from lacrosse import EMAIL_VARIABLE, PASSWORD_VARIABLE, read_lacrosse
 from recommendation import apply_calibration, ReadingFilter, Recommender, SuspectDetector
 
 from notifier import send_flip, send_notification
@@ -56,6 +57,7 @@ ECOBEE_POLL_SECONDS = 300
 # Internal wake-up only: the poller queues plain data, then this
 # message makes paho's callback thread drain and recalculate it.
 ECOBEE_READY_TOPIC = "homeclimate/ecobee/ready"
+LACROSSE_POLL_SECONDS = 300
 
 
 def save_suspects(path, suspects):
@@ -367,6 +369,59 @@ def ecobee_poller(db_path, client, updates, stop_event,
     finally:
         db.close()
 
+def poll_lacrosse_once(db, reader=read_lacrosse):
+    """One cloud poll: store it, return new timestamps or None.
+
+    The reader asks for the last 15 minutes and the database keeps
+    each timestamp once, so overlapping polls only fill gaps. It
+    already prints one bounded unavailable line (exception type
+    only) when the library, login, or network fails, so None needs
+    no second log line here.
+    """
+    sensors = reader()
+    if sensors is None:
+        return None
+    inserted = db.record_lacrosse_sensors(sensors)
+    readings = sum(len(sensor.readings) for sensor in sensors)
+    print(f"lacrosse: {len(sensors)} sensor(s), {readings} reading(s), "
+          f"{inserted} new timestamp(s)", flush=True)
+    return inserted
+
+def lacrosse_poller(db_path, stop_event, reader=read_lacrosse,
+                    interval=LACROSSE_POLL_SECONDS, environ=None):
+    """Poll La Crosse now and every five minutes, store only (#68).
+
+    Deliberately no MQTT client, queue, or wake-up topic, unlike
+    the ecobee poller: La Crosse is a comparison input, so storing
+    it must not move the official recommendation, suspect flags,
+    flips, or alerts. Current stays exactly today's sensors.
+
+    Own database connection, like the other pollers. One thread
+    and a wait that subtracts poll time mean polls never overlap;
+    the reader's bounded calls (20 seconds each, 5 to log out)
+    cannot reach the five-minute interval. Missing credentials
+    disable the poller with one line instead of retrying forever.
+    A cloud outage, missing optional library, or store failure
+    leaves the rest of Home Climate running, and the next success
+    line shows recovery. ``environ`` is injectable only for tests.
+    """
+    environ = os.environ if environ is None else environ
+    if not environ.get(EMAIL_VARIABLE) or not environ.get(PASSWORD_VARIABLE):
+        print("lacrosse: disabled, credentials not set", flush=True)
+        return
+    db = Database(db_path)
+    try:
+        while not stop_event.is_set():
+            started = time.monotonic()
+            try:
+                poll_lacrosse_once(db, reader)
+            except Exception as error:
+                print(f"lacrosse: poll failed ({type(error).__name__})",
+                      flush=True)
+            stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+    finally:
+        db.close()
+
 def release_pending_node_updates(client, db, gateway_version):
     """Send node updates held during a gateway update (issue #57).
 
@@ -650,6 +705,13 @@ def main():
         args=(config["database"]["path"], client, ecobee_updates, stop_event),
         daemon=True,
     ).start()
+
+    threading.Thread(
+        target=lacrosse_poller,
+        args=(config["database"]["path"], stop_event),
+        daemon=True,
+    ).start()
+
 
     try:
         client.loop_forever()
