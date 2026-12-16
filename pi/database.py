@@ -1,5 +1,6 @@
 """SQLite storage (issue #11): readings, events, latest_recommendation,
-nws_alerts, node_status, paired_devices, hidden_nodes, locations, devices. WAL mode.
+nws_alerts, node_status, paired_devices, hidden_nodes, locations, devices,
+thermostat_status. WAL mode.
 
 The database file itself is gitignored (*.db in .gitignore) — only the
 schema (this file) lives in the repo. Timestamps are stamped here at
@@ -31,7 +32,7 @@ LOCATIONS_SEED = [
 # order.
 EXPORT_COLUMNS = {
     "raw": ["ts", "node_id", "location", "temp_c", "humidity",
-            "batt_v", "fw_version"],
+            "batt_v", "fw_version", "battery_percent"],
     "hourly": ["hour", "location", "temp_avg", "temp_min", "temp_max",
                "humidity_avg", "sample_count"],
     "daily": ["date", "location", "temp_avg", "temp_high", "temp_low",
@@ -58,12 +59,28 @@ NODE_MAC = {
 
 GATEWAY_MAC = "04:B2:47:97:E4:34"
 
+# HomeKit does not report a heating/cooling zone. A remote inherits
+# the zone of the thermostat it is paired with (issue #65); this is
+# only the first-sight default, so a later dashboard change stands.
+ECOBEE_ZONES = {"Home": "zone1", "Hall": "zone2"}
+
 # Editable system settings (issue #60 Phase 3): dotted key ->
 # default. Seeded from config.yaml, stored as JSON, applied live.
 SETTING_DEFAULTS = {
-    "recommendation.open_margin_c": 2.0,
-    "recommendation.hold_margin_c": 1.0,
-    "recommendation.dewpoint_margin_c": 1.0,
+    "seasonal.season": "auto",
+    "seasonal.use_thermostat_mode": False,
+    "seasonal.overriding_thermostat": "Home",
+    "seasonal.forecast_winter_high_c": (75 - 32) * 5 / 9,
+    "seasonal.forecast_summer_high_c": (90 - 32) * 5 / 9,
+    "seasonal.forecast_summer_low_c": (70 - 32) * 5 / 9,
+    "seasonal.open_difference_c": 5 / 9,
+    "seasonal.winter_heating_setpoint_c": (68 - 32) * 5 / 9,
+    "seasonal.winter_comfort_high_c": (75 - 32) * 5 / 9,
+    "seasonal.summer_cooling_setpoint_c": (75 - 32) * 5 / 9,
+    "seasonal.summer_comfort_low_c": (72 - 32) * 5 / 9,
+    "seasonal.cooling_dewpoint_difference_c": 0.0,
+    "seasonal.warming_dewpoint_high_c": (60 - 32) * 5 / 9,
+    "seasonal.rain_chance_limit": 50.0,
     "data_quality.suspect_indoor_c": 4.0,
     "data_quality.suspect_outdoor_c": 8.0,
     "data_quality.suspect_nws_c": 10.0,
@@ -311,10 +328,59 @@ MIGRATIONS = {
             requested_at TEXT NOT NULL
         )""",
     ],
+
+    13: [
+        # Seasonal display data (issue #65): season, direction,
+        # predicted windows, and forecast summary as one JSON object.
+        # The verdict and reasons keep their own columns because the
+        # gateway and existing dashboard already use them directly.
+        "ALTER TABLE latest_recommendation ADD COLUMN details TEXT NOT NULL DEFAULT '{}'",
+    ],
+
+    14: [
+        # Seasonal settings replace the old cooling-only margins (#65).
+        """DELETE FROM settings WHERE key IN (
+            'recommendation.open_margin_c',
+            'recommendation.hold_margin_c',
+            'recommendation.dewpoint_margin_c'
+        )""",
+    ],
+
+    15: [
+        # Latest read-only ecobee status (issue #65), one row per
+        # thermostat. History lives in readings like every other
+        # node; this table is how the separate dashboard process
+        # will see mode and setpoints. No pairing data is stored.
+        """CREATE TABLE IF NOT EXISTS thermostat_status (
+            alias TEXT PRIMARY KEY,
+            updated_at TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            running TEXT,
+            current_temp_c REAL,
+            target_temp_c REAL,
+            heating_threshold_c REAL,
+            cooling_threshold_c REAL,
+            humidity REAL
+        )""",
+    ],
+    16: [
+        # Ecobee remotes report battery percentage, not voltage
+        # (issue #65). Keep it out of batt_v so ESP32 voltage and
+        # HomeKit percentage can never be averaged or displayed as
+        # the same measurement.
+        "ALTER TABLE readings ADD COLUMN battery_percent REAL",
+    ],
+
 }
 
 def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def _utc_iso(value):
+    """A datetime as UTC ISO seconds, the readings timestamp format."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 class Database:
     def __init__(self, path):
@@ -361,13 +427,13 @@ class Database:
         row = self.conn.execute("SELECT version FROM schema_version").fetchone()
         return row[0] if row else 0
 
-    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None, ts=None):
+    def insert_reading(self, node_id, temp_c, humidity, batt_v, fw_version, device_id=None, location_id=None, ts=None, battery_percent=None):
         # ts: explicit timestamp for backfilled readings (issue #82);
         # None stamps arrival time, as before.
         self.conn.execute(
-            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (node_id, ts or _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id),
+            """INSERT INTO readings (node_id, ts, temp_c, humidity, batt_v, fw_version, device_id, location_id, battery_percent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (node_id, ts or _now_iso(), temp_c, humidity, batt_v, fw_version, device_id, location_id, battery_percent),
         )
         self.conn.commit()
 
@@ -401,13 +467,27 @@ class Database:
         )
         self.conn.commit()
 
-    def set_latest_recommendation(self, recommendation, reasons):
+    def set_latest_recommendation(self, recommendation, reasons, details=None):
         self.conn.execute(
             """INSERT OR REPLACE INTO latest_recommendation
-            (id, ts, recommendation, reasons) VALUES (1, ?, ?, ?)""",
-            (_now_iso(), recommendation, json.dumps(reasons)),
+            (id, ts, recommendation, reasons, details)
+            VALUES (1, ?, ?, ?, ?)""",
+            (_now_iso(), recommendation, json.dumps(reasons),
+            json.dumps(details or {})),
         )
         self.conn.commit()
+
+    def get_latest_recommendation_details(self):
+        row = self.conn.execute(
+            "SELECT details FROM latest_recommendation WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return {}
+        try:
+            details = json.loads(row[0])
+        except (TypeError, ValueError):
+            return {}
+        return details if isinstance(details, dict) else {}
 
     def get_latest_recommendation(self):
         row = self.conn.execute(
@@ -578,7 +658,7 @@ class Database:
             + timedelta(days=1)).strftime("%Y-%m-%d")
         if resolution == "raw":
             sql = """SELECT r.ts, r.node_id, l.slug, r.temp_c, r.humidity,
-                            r.batt_v, r.fw_version
+                            r.batt_v, r.fw_version, r.battery_percent
                     FROM readings r
                     LEFT JOIN locations l ON l.id = r.location_id
                     WHERE r.ts >= ? AND r.ts < ?"""
@@ -876,23 +956,31 @@ class Database:
         location shows no card until a device is assigned to it
         again. Each entry has location_id, slug, display_name, type,
         zone_role, node_id, device_mac, device_name, ts, temp_c,
-        humidity, batt_v, fw_version.
+        humidity, batt_v, fw_version, sensor_type, battery_percent. A reading counts
+        only while its device is still assigned to that location, so
+        unassigning or moving a node cannot leave a stale card behind
+        (issue #65). Legacy readings with no device still show.
         """
         rows = self.conn.execute(
             """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
                     r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number,d.temp_offset_c
-            FROM readings r
-            INNER JOIN (
-                SELECT location_id, MAX(ts) AS max_ts
-                FROM readings
-                WHERE location_id IS NOT NULL
-                GROUP BY location_id
-            ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
-            LEFT JOIN locations l ON l.id = r.location_id
-            LEFT JOIN devices d ON d.mac = r.device_id
-            WHERE d.active = 1 OR d.mac IS NULL
-            ORDER BY l.type, l.slug"""
+                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type, r.battery_percent
+                FROM readings r
+                INNER JOIN (
+                    SELECT r2.location_id, MAX(r2.ts) AS max_ts
+                    FROM readings r2
+                    LEFT JOIN devices d2 ON d2.mac = r2.device_id
+                    WHERE r2.location_id IS NOT NULL
+                        AND (r2.device_id IS NULL OR (d2.active = 1
+                        AND d2.location_id = r2.location_id))
+                    GROUP BY r2.location_id
+                        ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
+                    LEFT JOIN locations l ON l.id = r.location_id
+                    LEFT JOIN devices d ON d.mac = r.device_id
+                    WHERE r.device_id IS NULL OR (d.active = 1
+                        AND d.location_id = r.location_id)
+                    ORDER BY l.type, l.slug
+            """
         ).fetchall()
         return [
             {
@@ -902,6 +990,7 @@ class Database:
                 "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
                 "fw_version": r[11], "device_name": r[12], "display_number": r[13],
                 "temp_offset_c": r[14] if r[14] is not None else 0.0,
+                "sensor_type": r[15], "battery_percent": r[16],
             }
             for r in rows
         ]
@@ -913,11 +1002,11 @@ class Database:
         removed device that reports again comes back active and
         unassigned. Each entry has mac, display_name, node_id, ts,
         temp_c, humidity, batt_v, fw_version (reading fields are
-        None if the device never reported).
+        None if the device never reported), sensor_type, battery_percent.
         """
         rows = self.conn.execute(
-            """SELECT d.mac, d.display_name,
-                    r.node_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version
+            """SELECT d.mac, d.display_name, r.node_id, r.ts, r.temp_c, r.humidity, 
+                    r.batt_v, r.fw_version, d.sensor_type, r.battery_percent
             FROM devices d
             LEFT JOIN (
                 SELECT device_id, MAX(ts) AS max_ts
@@ -935,6 +1024,8 @@ class Database:
                 "node_id": r[2], "ts": r[3],
                 "temp_c": r[4], "humidity": r[5], "batt_v": r[6],
                 "fw_version": r[7],
+                "sensor_type": r[8],
+                "battery_percent": r[9],
             }
             for r in rows
         ]
@@ -1081,6 +1172,174 @@ class Database:
             if loc is not None:
                 location_id = loc["id"]
         return NODE_MAC.get(node_id), location_id
+
+    def _record_ecobee_node(self, alias, part, kind, display_name,
+                            location_type, sensor_type, temp_c,
+                            humidity, ts, battery_percent=None):
+        """Create one ecobee node on first sight and store one reading.
+
+        The device ID is stable and name-free (ecobee:Home:thermostat
+        or ecobee:Home:<accessory id>), so renaming a room in ecobee
+        does not split its history. The node ID and location slug use
+        hyphens instead of colons because the dashboard puts both in
+        URLs without encoding them. One location per device matters:
+        get_location_sensors() returns the latest reading per
+        location, so Kitchen must not share the pantry ESP32 location.
+
+        Creation is first-sight only. An existing device keeps its
+        location, active flag, display number, and temperature
+        offset, and its location keeps the dashboard's name, type,
+        and zone -- promoting a thermostat from Other to Indoor must
+        survive every later poll. A retired (removed) device stores
+        nothing: unlike an ESP32, the poller would otherwise undo
+        Remove five minutes later. An active but unassigned device
+        still logs with no location, like an unknown ESP32.
+        """
+        device_id = f"ecobee:{alias}:{part}"
+        node_id = f"ecobee-{alias.lower()}-{part}"
+        row = self.conn.execute(
+            "SELECT location_id, active, temp_offset_c FROM devices WHERE mac = ?",
+            (device_id,),
+        ).fetchone()
+        if row is None:
+            # Adopt the deterministic slug if it is already there:
+            # Forget deletes only the device, so a forgotten ecobee
+            # comes back to its own location and history.
+            location = self.get_location_by_slug(node_id)
+            if location is None:
+                cur = self.conn.execute(
+                    """INSERT INTO locations (slug, display_name, type, zone_role)
+                        VALUES (?, ?, ?, ?)""",
+                    (node_id, display_name, location_type,
+                    ECOBEE_ZONES[alias]),
+                )
+                location_id = cur.lastrowid
+            else:
+                location_id = location["id"]
+            # display_number stays NULL: synthetic devices must never
+            # enter get_display_mapping() or a gateway LED command.
+            self.conn.execute(
+                """INSERT INTO devices
+                    (mac, display_name, location_id, fw_version,
+                    sensor_type, active, display_number, temp_offset_c)
+                    VALUES (?, ?, ?, NULL, ?, 1, NULL, 0.0)""",
+                (device_id, node_id, location_id, sensor_type),
+            )
+            row = (location_id, 1, 0.0)
+        location_id, active, offset = row
+        if not active or temp_c is None:
+            return None
+        location = (self.get_location(location_id)
+                    if location_id is not None else None)
+        if location is None:
+            location_id = None
+        # Exact-timestamp dedup: recording the same poll twice is a
+        # no-op, and the caller gets no duplicate queue item. Real
+        # polls are minutes apart, so this cannot drop a real one.
+        if self.conn.execute(
+            "SELECT 1 FROM readings WHERE device_id = ? AND ts = ? LIMIT 1",
+            (device_id, ts),
+        ).fetchone():
+            return None
+        # The dashboard offset applies before storage, as it does for
+        # ESP32 readings in main.py. Thermostat status stays raw.
+        temp_c = float(temp_c) + float(offset or 0.0)
+        self.conn.execute(
+            """INSERT INTO readings
+                (node_id, ts, temp_c, humidity, batt_v, fw_version,
+                device_id, location_id, battery_percent)
+                VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)""",
+            (node_id, ts, temp_c, humidity, device_id, location_id,
+             battery_percent),
+        )
+        return {
+            "alias": alias, "kind": kind, "device_id": device_id,
+            "node_id": node_id, "location_id": location_id,
+            "slug": location["slug"] if location else None,
+            "display_name": location["display_name"] if location else None,
+            "type": location["type"] if location else None,
+            "zone_role": location["zone_role"] if location else None,
+            "temp_c": temp_c, "humidity": humidity, "ts": ts,
+            "battery_percent": battery_percent,
+        }
+
+    def record_ecobee_reading(self, reading):
+        """Store one thermostat poll and return the new node readings.
+
+        ``reading`` is ecobee.EcobeeReading; database.py does not
+        import ecobee.py, it only reads the plain values. The latest
+        status, thermostat history, and remote history commit or
+        roll back together. Remotes start Indoor with NULL humidity.
+        The thermostat starts Other with temperature and humidity:
+        tracked in admin and history, but outside the recommendation
+        until its history proves it is not an average of its remotes.
+
+        Status updates even if the thermostat node was removed or its
+        current temperature is missing, because season and Settings
+        do not depend on the node card. The returned dicts are only
+        readings actually stored, with the current dashboard type
+        and zone, so the poller can queue them for the recommender
+        and skip Other, None, and unassigned nodes itself.
+        """
+        if reading.name not in ECOBEE_ZONES:
+            raise ValueError(f"unknown ecobee alias: {reading.name}")
+        ts = _utc_iso(reading.updated_at)
+        stored = []
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO thermostat_status
+                    (alias, updated_at, mode, running, current_temp_c,
+                    target_temp_c, heating_threshold_c,
+                    cooling_threshold_c, humidity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(alias) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        mode = excluded.mode,
+                        running = excluded.running,
+                        current_temp_c = excluded.current_temp_c,
+                        target_temp_c = excluded.target_temp_c,
+                        heating_threshold_c = excluded.heating_threshold_c,
+                        cooling_threshold_c = excluded.cooling_threshold_c,
+                        humidity = excluded.humidity""",
+                (reading.name, ts, reading.mode, reading.running,
+                reading.current_temp_c, reading.target_temp_c,
+                reading.heating_threshold_c,
+                reading.cooling_threshold_c, reading.humidity),
+            )
+            item = self._record_ecobee_node(
+                reading.name, "thermostat", "thermostat",
+                f"{reading.name} Thermostat", "other",
+                "ecobee thermostat", reading.current_temp_c,
+                reading.humidity, ts)
+            if item is not None:
+                stored.append(item)
+            for remote in reading.remotes:
+                item = self._record_ecobee_node(
+                    reading.name, remote.accessory_id, "remote",
+                    remote.name, "indoor", "ecobee remote",
+                    remote.temp_c, None, ts,
+                    battery_percent=remote.battery_percent)
+                if item is not None:
+                    stored.append(item)
+        return stored
+
+    def get_thermostat_statuses(self):
+        """Latest ecobee status by alias: {alias: status dict}."""
+        rows = self.conn.execute(
+            """SELECT alias, updated_at, mode, running, current_temp_c,
+                    target_temp_c, heating_threshold_c,
+                    cooling_threshold_c, humidity
+            FROM thermostat_status ORDER BY alias"""
+        ).fetchall()
+        return {
+            r[0]: {
+                "alias": r[0], "updated_at": r[1], "mode": r[2],
+                "running": r[3], "current_temp_c": r[4],
+                "target_temp_c": r[5], "heating_threshold_c": r[6],
+                "cooling_threshold_c": r[7], "humidity": r[8],
+            }
+            for r in rows
+        }
 
     def record_pairing(self, mac, node_id):
         self.conn.execute(

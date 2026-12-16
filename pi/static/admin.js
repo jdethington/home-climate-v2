@@ -82,10 +82,34 @@ function freshOtaStatus(nodeId, statuses) {
   return st && st.status === "ota_ready" && st.ip ? st : null;
 }
 
+const isEcobee = (s) =>
+  (s.sensor_type || "").startsWith("ecobee") ||
+  (s.node_id || "").startsWith("ecobee-");
+const isEcobeeRemote = (s) => s.sensor_type === "ecobee remote";
+const batteryText = (s) =>
+  s.battery_percent == null ? null : `Battery ${s.battery_percent.toFixed(0)}%`;
+
+function batteryRow(s) {
+  return s.battery_percent == null
+    ? ""
+    : `<div class="row"><span class="label">Battery</span>
+          <span class="val">${s.battery_percent.toFixed(0)} %</span></div>`;
+}
+
+function humidityRow(s) {
+  // Ecobee remotes have no humidity sensor; a permanent dash is
+  // clutter. Thermostats and ESP32 nodes keep the row.
+  return isEcobeeRemote(s)
+    ? ""
+    : `<div class="row"><span class="label">Humidity</span>
+          <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>`;
+}
+
 // Published version this device can install, or null. Nodes only move
 // forward; the gateway can install any different version, including a
 // downgrade to a known-good binary (issue #57).
 function updateTarget(s, data) {
+  if (isEcobee(s) || !s.fw_version) return null; // ecobee nodes have no ESP32 firmware
   const latest =
     s.node_id === "indoor0"
       ? data.latest_gateway_fw_version
@@ -121,10 +145,14 @@ function sensorState(s, data) {
 function metaLine(s, data) {
   const parts = [s.node_id];
   if (s.node_id === "indoor0") parts.push("gateway");
-  if (s.display_number != null) parts.push("LED " + s.display_number);
-  parts.push("FW " + s.fw_version);
-  if (s.batt_v !== null) parts.push(s.batt_v.toFixed(2) + " V");
-  const latestFw = data.latest_fw_version;
+  if (isEcobee(s)) {
+    parts.push(s.sensor_type || "ecobee");
+    if (batteryText(s)) parts.push(batteryText(s));
+  } else {
+    if (s.display_number != null) parts.push("LED " + s.display_number);
+    if (s.fw_version) parts.push("FW " + s.fw_version);
+    if (s.batt_v !== null) parts.push(s.batt_v.toFixed(2) + " V");
+  }
   if (updateTarget(s, data)) parts.push("update available");
   if ((data.suspects || {})[s.node_id]) parts.push("suspect");
   const stuck = (data.stuck_sensors || {})[s.node_id];
@@ -166,29 +194,35 @@ function nodeCard(s, data) {
         ? "Zone 2"
         : "—";
   const identity = s.node_id + (s.node_id === "indoor0" ? " · gateway" : "");
+  const hardwareRows = isEcobee(s)
+    ? `<div class="row"><span class="label">Sensor</span>
+          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+      ${batteryRow(s)}
+      <div class="row"><span class="label">Zone</span>
+          <span class="val">${zone}</span></div>`
+    : `<div class="row"><span class="label">Dew point</span>
+          <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
+      <div class="row"><span class="label">Battery</span>
+          <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
+      <div class="row"><span class="label">Firmware</span>
+          <span class="val">${s.fw_version || "—"}${target ? " → " + target : ""}</span></div>
+      <div class="row"><span class="label">LED / zone</span>
+          <span class="val">${s.display_number == null ? "—" : s.display_number} / ${zone}</span></div>`;
   card.innerHTML = `
-        <div class="node-card-head">
-            <span class="dot ${sensorState(s, data)}"></span>
-            <h2></h2>
-        </div>
-        <div class="node-meta">${identity}</div>
-        <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
-        ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
-        ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
-        <div class="row"><span class="label">Humidity</span>
-            <span class="val">${s.humidity === null ? "—" : s.humidity.toFixed(0) + " %"}</span></div>
-        <div class="row"><span class="label">Dew point</span>
-            <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
-        <div class="row"><span class="label">Battery</span>
-            <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
-        <div class="row"><span class="label">Firmware</span>
-            <span class="val">${s.fw_version}${target ? " → " + target : ""}</span></div>
-        <div class="row"><span class="label">LED / zone</span>
-            <span class="val">${s.display_number == null ? "—" : s.display_number} / ${zone}</span></div>
-        <div class="row"><span class="label">Temp offset</span>
-            <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
-        <div class="row"><span class="label">Last seen</span>
-            <span class="val">${fmtAge(s.ts)}</span></div>`;
+      <div class="node-card-head">
+          <span class="dot ${sensorState(s, data)}"></span>
+          <h2></h2>
+      </div>
+      <div class="node-meta">${identity}</div>
+      <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
+      ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
+      ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
+      ${humidityRow(s)}
+      ${hardwareRows}
+      <div class="row"><span class="label">Temp offset</span>
+          <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
+      <div class="row"><span class="label">Last seen</span>
+          <span class="val">${fmtAge(s.ts)}</span></div>`;
   card.querySelector("h2").textContent = s.display_name;
   card.addEventListener("click", () => openNodeModal(s));
   return card;
@@ -458,21 +492,30 @@ function renderNewDevices(data) {
       meta:
         d.temp_c === null
           ? "no readings yet"
-          : `${toDisplay(d.temp_c)} ${unitLabel()} · ${d.humidity === null ? "—" : d.humidity.toFixed(0) + " %"}`,
+          : `${toDisplay(d.temp_c)} ${unitLabel()}` +
+            (batteryText(d)
+              ? ` · ${batteryText(d)}`
+              : isEcobeeRemote(d)
+                ? ""
+                : ` · ${d.humidity === null ? "—" : d.humidity.toFixed(0) + " %"}`),
       seen: fmtAge(d.ts),
       assignable: false,
+      sensor_type: d.sensor_type,
+      node_id: d.node_id,
     }),
   );
   section.hidden = items.length === 0;
   items.forEach((item) => {
     const row = document.createElement("div");
     row.className = "node-row";
-    const suffix = item.mac ? item.mac.slice(-5) : "";
+    const identity = isEcobee(item)
+      ? item.sensor_type || "ecobee"
+      : "MAC …" + (item.mac ? item.mac.slice(-5) : "");
     row.innerHTML = `
             <span class="dot warn"></span>
             <div class="node-main">
                 <div class="node-name"></div>
-                <div class="node-meta">MAC …${suffix} · ${item.meta}</div>
+                <div class="node-meta">${identity} · ${item.meta}</div>
             </div>
             <div class="node-seen">${item.seen}</div>
             ${
@@ -484,7 +527,7 @@ function renderNewDevices(data) {
     const btn = row.querySelector("button");
     btn.addEventListener("click", () => {
       if (item.assignable) openAssignModal(item.mac);
-      else removeDevice(item.mac, item.name, btn);
+      else removeDevice(item.mac, item.name, btn, isEcobee(item));
     });
     list.appendChild(row);
   });
@@ -498,6 +541,9 @@ function renderStatus(data) {
   line.innerHTML =
     `Recommendation: <button id="verdictBtn">` +
     `<strong class="${verdict === "OPEN" ? "open" : "closed"}">${verdict}</strong></button>`;
+  document.getElementById("seasonLine").textContent = seasonText(data);
+  document.getElementById("predictionLine").textContent = predictionText(data);
+  document.getElementById("forecastLine").textContent = forecastText(data);
   document.getElementById("verdictBtn").addEventListener("click", () => {
     const list = document.getElementById("reasonsList");
     list.innerHTML = "";
@@ -601,21 +647,29 @@ function fillModalInfo(s) {
   } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
 
   const dew = dewPointC(s.temp_c, s.humidity);
+  const hardwareRows = isEcobee(s)
+    ? `<div class="row"><span class="label">Sensor</span>
+          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+      ${batteryRow(s)}`
+    : `<div class="row"><span class="label">Dew point</span>
+          <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
+      <div class="row"><span class="label">Battery</span>
+          <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
+      <div class="row"><span class="label">Firmware</span>
+          <span class="val">${fwHtml}</span></div>`;
 
   document.getElementById("modalInfo").innerHTML = `
-        <div class="row"><span class="label">MAC</span>
-            <span class="val">${s.device_mac || "—"}</span></div>
-        <div class="row"><span class="label">Node</span>
-            <span class="val">${s.device_name || s.node_id}</span></div>
-        <div class="row"><span class="label">Dew point</span>
-            <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
-        <div class="row"><span class="label">Battery</span>
-            <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
-        <div class="row"><span class="label">Firmware</span>
-            <span class="val">${fwHtml}</span></div>
-        <div class="row"><span class="label">Last seen</span>
-            <span class="val">${fmtAge(s.ts)}</span></div>`;
-
+      <div class="row"><span class="label">${isEcobee(s) ? "ID" : "MAC"}</span>
+          <span class="val">${s.device_mac || "—"}</span></div>
+      <div class="row"><span class="label">Node</span>
+          <span class="val">${s.device_name || s.node_id}</span></div>
+      ${humidityRow(s)}
+      ${hardwareRows}
+      <div class="row"><span class="label">Last seen</span>
+          <span class="val">${fmtAge(s.ts)}</span></div>`;
+  document.getElementById("fieldDisplayNumberRow").hidden = isEcobee(s);
+  document.getElementById("fieldIntervalRow").hidden = isEcobee(s);
+  document.getElementById("firmwareNote").hidden = isEcobee(s);
   const updateBtn = document.getElementById("modalUpdate");
 
   if (updateBtn) {
@@ -769,13 +823,11 @@ function waitForOta(nodeId, targetVersion) {
   }, 10 * 1000);
 }
 
-async function removeDevice(mac, label, btn) {
-  if (
-    !confirm(
-      `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`,
-    )
-  )
-    return;
+async function removeDevice(mac, label, btn, ecobee = false) {
+  const question = ecobee
+    ? `Remove ${label} from the dashboard? Its history stays, polling will not recreate its card, and thermostat status still updates.`
+    : `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`;
+  if (!confirm(question)) return;
   if (btn) btn.disabled = true;
   try {
     const res = await fetch(`/api/remove/${mac}`, { method: "POST" });
@@ -893,7 +945,10 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
         location_type: document.getElementById("fieldLocation").value,
         zone_role: document.getElementById("fieldZone").value || null,
         temp_offset_c: unit === "F" ? (offsetShown * 5) / 9 : offsetShown,
-        display_number: numberRaw === "" ? null : parseInt(numberRaw, 10),
+        display_number:
+          isEcobee(modalSensor) || numberRaw === ""
+            ? null
+            : parseInt(numberRaw, 10),
       }),
     });
     const data = await res.json();
@@ -909,12 +964,10 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
 
 document.getElementById("modalForget").addEventListener("click", async (e) => {
   if (!modalSensor) return;
-  if (
-    !confirm(
-      `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`,
-    )
-  )
-    return;
+  const question = isEcobee(modalSensor)
+    ? `Forget ${modalSensor.display_name} entirely? Its history stays, and the next poll recreates it at its own location.`
+    : `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`;
+  if (!confirm(question)) return;
   e.target.disabled = true;
   try {
     const res = await fetch(`/api/forget/${modalSensor.device_mac}`, {
@@ -933,7 +986,12 @@ document.getElementById("modalForget").addEventListener("click", async (e) => {
 
 document.getElementById("modalRemove").addEventListener("click", (e) => {
   if (modalSensor) {
-    removeDevice(modalSensor.device_mac, modalSensor.display_name, e.target);
+    removeDevice(
+      modalSensor.device_mac,
+      modalSensor.display_name,
+      e.target,
+      isEcobee(modalSensor),
+    );
   }
 });
 

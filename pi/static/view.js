@@ -127,6 +127,8 @@ function renderView(data) {
   const rec = document.getElementById("rec");
   rec.className = "rec " + (data.recommendation === "OPEN" ? "open" : "closed");
   document.getElementById("recommendation").textContent = data.recommendation;
+  document.getElementById("seasonLine").textContent = seasonText(data);
+  document.getElementById("predictionLine").textContent = predictionText(data);
   const reasonsEl = document.getElementById("reasons");
   reasonsEl.innerHTML = "";
   (data.reasons || []).forEach((r) => {
@@ -295,7 +297,11 @@ function modalDatasets(temp) {
 function renderModalChart() {
   if (!modalRows) return;
   if (modalChart) modalChart.destroy();
-  const temp = chartMode === "temp";
+  // A temperature-only ecobee remote has no humidity line to show,
+  // so its modal stays on temperature even in humidity mode (#65).
+  const temp =
+    chartMode === "temp" ||
+    (modalSensor && modalRows.every((r) => r.humidity === null));
   modalChart = new Chart(document.getElementById("modalChart"), {
     type: "line",
     data: {

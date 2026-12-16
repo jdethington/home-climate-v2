@@ -9,7 +9,7 @@ def valid_config():
     return {
         "mqtt": {"host": "192.168.0.104", "port": 1883, "topics": ["homeclimate/sensor/#"]},
         "database": {"path": "homeclimate.db"},
-        "recommendation": {"open_margin_c": 2.0},
+        "recommendation": {"average_readings": 3},
         "data_quality": {"max_jump_c": 10.0},
     }
 
@@ -101,11 +101,11 @@ def test_topics_must_contain_strings():
 
 def test_optional_key_wrong_type_is_flagged():
     cfg = valid_config()
-    cfg["recommendation"]["open_margin_c"] = "two"
+    cfg["recommendation"]["average_readings"] = "three"
     try:
         validate_config(cfg)
     except ConfigError as e:
-        assert "recommendation.open_margin_c" in str(e)
+        assert "recommendation.average_readings" in str(e)
     else:
         raise AssertionError("expected ConfigError")
 

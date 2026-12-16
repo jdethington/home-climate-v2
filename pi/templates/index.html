@@ -6,8 +6,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Home Climate Admin</title>
   <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=5) }}">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=12) }}">
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
+  <script defer src="{{ url_for('static', filename='admin.js', v=12) }}"></script>
 </head>
 
 <body>
@@ -35,16 +37,6 @@
     <div id="health"></div>
 
     <p class="verdict-line" id="verdictLine">Recommendation: …</p>
-
-    <div class="modal-backdrop" id="reasonsModal" hidden>
-      <div class="modal card">
-        <div class="modal-head">
-          <h2>Recommendation reasons</h2>
-          <button id="reasonsClose" aria-label="Close">✕</button>
-        </div>
-        <ul class="reasons-list" id="reasonsList"></ul>
-      </div>
-    </div>
 
     <section>
       <h2>System health</h2>
@@ -83,6 +75,19 @@
   </main>
 
   <footer>Auto-refreshes every 5 minutes · Home Climate v2</footer>
+
+  <div class="modal-backdrop" id="reasonsModal" hidden>
+    <div class="modal card">
+      <div class="modal-head">
+        <h2>Recommendation</h2>
+        <button id="reasonsClose" aria-label="Close">✕</button>
+      </div>
+      <p class="seasonal-line" id="seasonLine"></p>
+      <ul class="reasons-list" id="reasonsList"></ul>
+      <p class="prediction-line" id="predictionLine"></p>
+      <p class="forecast-line" id="forecastLine"></p>
+    </div>
+  </div>
 
   <div class="modal-backdrop" id="healthModal" hidden>
     <div class="modal card">
@@ -137,8 +142,10 @@
           </select>
         </label>
         <label>Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
-        <label>Display number (LED) <input id="fieldDisplayNumber" inputmode="numeric"></label>
-        <label>Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric" value="5"></label>
+        <label id="fieldDisplayNumberRow">Display number (LED) <input id="fieldDisplayNumber"
+            inputmode="numeric"></label>
+        <label id="fieldIntervalRow">Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric"
+            value="5"></label>
       </form>
       <div id="modalInfo"></div>
       <div class="modal-actions">
@@ -147,7 +154,7 @@
         <button class="btn-danger" id="modalRemove">Remove</button>
         <button class="btn-danger" id="modalForget">Forget</button>
       </div>
-      <p class="phase-note">Reading interval and other firmware
+      <p class="phase-note" id="firmwareNote">Reading interval and other firmware
         settings come later, with the firmware downlink.</p>
     </div>
   </div>
@@ -202,7 +209,6 @@
     </div>
   </div>
 
-  <script src="{{ url_for('static', filename='admin.js', v=8) }}"></script>
 </body>
 
 </html>

@@ -5,6 +5,7 @@ import sqlite3
 
 from database import Database, MIGRATIONS, NODE_LOCATION
 from datetime import datetime, timedelta, timezone
+from ecobee import EcobeeReading, RemoteSensor
 
 
 def make_v6_db(path, readings):
@@ -72,7 +73,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 12
+    assert db.version == 16
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -98,7 +99,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 12
+    assert db.version == 16
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -142,7 +143,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 12
+    assert db.version == 16
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -357,7 +358,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 12
+    assert db.version == 16
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -398,12 +399,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 12
+    assert db.version == 16
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 12
+    assert db.version == 16
     db.close()
 
 
@@ -749,15 +750,179 @@ def test_temp_offset_seed_and_set(tmp_path):
 
 def test_settings_seed_get_set(tmp_path):
     db = Database(str(tmp_path / "t.db"))
-    db.seed_settings({"recommendation": {"open_margin_c": 3.5},
+    db.seed_settings({"seasonal": {"rain_chance_limit": 40.0},
                       "ntfy": {"quiet_start": 21}})
     s = db.get_settings()
-    assert s["recommendation.open_margin_c"] == 3.5
+    assert s["seasonal.rain_chance_limit"] == 40.0
     assert s["ntfy.quiet_start"] == 21
     assert s["ntfy.quiet_end"] == 7
-    assert db.set_settings({"recommendation.open_margin_c": 2.5,
-                            "bogus.key": 1}) == ["recommendation.open_margin_c"]
-    db.seed_settings({"recommendation": {"open_margin_c": 9.9}})
-    assert db.get_settings()["recommendation.open_margin_c"] == 2.5
+    assert db.set_settings({"seasonal.rain_chance_limit": 60.0,
+                            "bogus.key": 1}) == ["seasonal.rain_chance_limit"]
+    db.seed_settings({"seasonal": {"rain_chance_limit": 10.0}})
+    assert db.get_settings()["seasonal.rain_chance_limit"] == 60.0
+    db.close()
+    
+# --- Ecobee nodes, history, and status (issue #65, Module 5D) ---
+
+def _ecobee(name="Home", minutes=0, current=19.6, remotes=None,
+            mode="heat"):
+    if remotes is None:
+        remotes = (RemoteSensor(10, "Kitchen", 19.7, 100.0),
+                   RemoteSensor(11, "Aprtment", 20.7))
+    return EcobeeReading(
+        name=name, mode=mode, running="idle", current_temp_c=current,
+        target_temp_c=17.2, heating_threshold_c=17.2,
+        cooling_threshold_c=26.7, humidity=38.0, remotes=remotes,
+        updated_at=datetime(2026, 12, 15, 21, 23, tzinfo=timezone.utc)
+        + timedelta(minutes=minutes),
+    )
+
+
+def test_ecobee_first_sight_nodes_zones_and_nulls(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    stored = db.record_ecobee_reading(_ecobee())
+    db.record_ecobee_reading(_ecobee(
+        "Hall", current=23.3,
+        remotes=(RemoteSensor(12, "My Room", 23.3),)))
+    assert [x["node_id"] for x in stored] == [
+        "ecobee-home-thermostat", "ecobee-home-10", "ecobee-home-11"]
+    sensors = {s["slug"]: s for s in db.get_location_sensors()}
+    assert (sensors["ecobee-home-thermostat"]["display_name"],
+            sensors["ecobee-home-thermostat"]["type"],
+            sensors["ecobee-home-thermostat"]["zone_role"]) == (
+                "Home Thermostat", "other", "zone1")
+    assert (sensors["ecobee-home-11"]["display_name"],
+            sensors["ecobee-home-11"]["type"],
+            sensors["ecobee-home-11"]["zone_role"]) == (
+                "Aprtment", "indoor", "zone1")
+    assert (sensors["ecobee-hall-12"]["display_name"],
+            sensors["ecobee-hall-12"]["zone_role"]) == ("My Room", "zone2")
+    assert db.get_device("ecobee:Home:10")["sensor_type"] == "ecobee remote"
+    assert db.get_device("ecobee:Home:10")["display_number"] is None
+    assert db.get_display_mapping() == []
+    rows = db.conn.execute(
+        """SELECT humidity, batt_v, fw_version, battery_percent FROM readings
+            WHERE device_id IN ('ecobee:Home:thermostat', 'ecobee:Home:10')
+            ORDER BY device_id DESC""").fetchall()
+    assert rows == [(38.0, None, None, None),
+                    (None, None, None, 100.0)]
+    assert sensors["ecobee-home-10"]["battery_percent"] == 100.0
+    # Ordinary readings need no special history, aggregate, or export.
+    assert db.aggregate_hourly("2026-12-15T21:00:00") == 5
+    kitchen = sensors["ecobee-home-10"]["location_id"]
+    assert db.conn.execute(
+        "SELECT humidity_avg FROM readings_hourly WHERE location_id = ?",
+        (kitchen,)).fetchone() == (None,)
+    exported = list(db.export_rows(
+        "raw", "ecobee-home-10", "2026-12-15", "2026-12-15"))[0]
+    assert (exported[1], exported[5], exported[7]) == (
+        "ecobee-home-10", None, 100.0)
+    db.close()
+
+
+def test_ecobee_history_status_and_duplicate_poll(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    assert len(db.record_ecobee_reading(_ecobee())) == 3
+    assert db.record_ecobee_reading(_ecobee()) == []
+    assert db.conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0] == 3
+    db.record_ecobee_reading(_ecobee(minutes=5, current=20.0, mode="cool"))
+    assert db.conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0] == 6
+    status = db.get_thermostat_statuses()["Home"]
+    assert status["updated_at"] == "2026-12-15T21:28:00+00:00"
+    assert (status["mode"], status["current_temp_c"],
+            status["target_temp_c"], status["heating_threshold_c"]) == (
+                "cool", 20.0, 17.2, 17.2)
+    assert db.get_last_seen()["ecobee-home-10"] == status["updated_at"]
+    assert db.get_nan_streak("ecobee-home-10", 6) == 0
+    db.close()
+
+
+def test_ecobee_polls_preserve_dashboard_edits(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_ecobee_reading(_ecobee())
+    db.rename_location("ecobee-home-thermostat", "Living Room")
+    db.set_location_type("ecobee-home-thermostat", "indoor")
+    db.set_zone("ecobee-home-thermostat", "zone2")
+    db.set_temp_offset("ecobee:Home:thermostat", 0.5)
+    stored = db.record_ecobee_reading(_ecobee(
+        minutes=5, current=20.0,
+        remotes=(RemoteSensor(10, "Renamed In Ecobee", 19.7),)))
+    thermostat = stored[0]
+    assert (thermostat["display_name"], thermostat["type"],
+            thermostat["zone_role"], thermostat["temp_c"]) == (
+                "Living Room", "indoor", "zone2", 20.5)
+    assert stored[1]["display_name"] == "Kitchen"
+    # Status is what the ecobee reported, without the node offset.
+    assert db.get_thermostat_statuses()["Home"]["current_temp_c"] == 20.0
+    db.close()
+
+
+def test_ecobee_missing_current_keeps_status_and_remotes(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    stored = db.record_ecobee_reading(_ecobee(current=None))
+    assert [x["kind"] for x in stored] == ["remote", "remote"]
+    assert db.get_device("ecobee:Home:thermostat") is not None
+    assert db.get_thermostat_statuses()["Home"]["current_temp_c"] is None
+    assert "ecobee-home-thermostat" not in db.get_last_seen()
+    db.close()
+
+
+def test_ecobee_retired_and_unassigned_are_not_reset(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_ecobee_reading(_ecobee())
+    db.retire_device("ecobee:Home:10")
+    db.assign_device("ecobee:Home:thermostat", None)
+    stored = db.record_ecobee_reading(_ecobee(minutes=5))
+    assert [x["node_id"] for x in stored] == [
+        "ecobee-home-thermostat", "ecobee-home-11"]
+    assert (stored[0]["location_id"], stored[0]["type"]) == (None, None)
+    assert db.get_device("ecobee:Home:10")["active"] == 0
+    assert db.get_retired_node_ids() == {"ecobee-home-10"}
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings WHERE device_id = 'ecobee:Home:10'"
+    ).fetchone()[0] == 1
+    # Removing the node card never stops season/Settings status.
+    db.retire_device("ecobee:Home:thermostat")
+    db.record_ecobee_reading(_ecobee(minutes=10, mode="off"))
+    assert db.get_thermostat_statuses()["Home"]["mode"] == "off"
+    db.close()
+
+
+def test_ecobee_sensor_type_and_no_stale_location_card(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_ecobee_reading(_ecobee())
+    sensors = {s["slug"]: s for s in db.get_location_sensors()}
+    assert sensors["ecobee-home-10"]["sensor_type"] == "ecobee remote"
+    assert sensors["ecobee-home-thermostat"]["sensor_type"] == (
+        "ecobee thermostat")
+    db.assign_device("ecobee:Home:10", None)
+    assert "ecobee-home-10" not in {
+        s["slug"] for s in db.get_location_sensors()}
+    unassigned = {d["mac"]: d for d in db.get_unassigned_devices()}
+    assert unassigned["ecobee:Home:10"]["sensor_type"] == "ecobee remote"
+    # Forget deletes the device; its old reading must not become a
+    # legacy card while waiting for the next poll to recreate it.
+    db.forget_device("ecobee:Home:11")
+    assert "ecobee-home-11" not in {
+        s["slug"] for s in db.get_location_sensors()}
+    db.close()
+
+
+def test_location_card_falls_back_after_newer_node_moves(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    for mac, node in (("AA:BB:CC:DD:EE:01", "indoor1"),
+                      ("AA:BB:CC:DD:EE:02", "indoor2")):
+        db.get_or_create_device(mac, node)
+        db.assign_device(mac, 1)
+    db.insert_reading("indoor1", 20.0, 40.0, None, "1.1.13",
+                      device_id="AA:BB:CC:DD:EE:01", location_id=1,
+                      ts="2026-12-15T21:00:00+00:00")
+    db.insert_reading("indoor2", 25.0, 40.0, None, "1.1.13",
+                      device_id="AA:BB:CC:DD:EE:02", location_id=1,
+                      ts="2026-12-15T21:05:00+00:00")
+    db.assign_device("AA:BB:CC:DD:EE:02", None)
+    card = next(s for s in db.get_location_sensors()
+                if s["slug"] == "backdoor")
+    assert (card["node_id"], card["temp_c"]) == ("indoor1", 20.0)
     db.close()
 

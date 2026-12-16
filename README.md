@@ -621,9 +621,9 @@ logged readings. Name stays the place name; changing Location
 keeps the name and history. Other and None sensors feed no
 indoor/outdoor average or recommendation.
 
-System settings have their own admin page. Recommendation
-margins, suspect-sensor thresholds, notifications enabled, and
-quiet hours live in a database settings table seeded from
+System settings have their own admin page. Seasonal
+recommendation settings, suspect-sensor thresholds, notifications
+enabled, and quiet hours live in a database settings table seeded from
 `config.yaml`. Changes apply live when the next reading arrives;
 a failed settings read keeps the last good values. The page has
 the shared Celsius/Fahrenheit toggle, explanation bubbles on
@@ -671,6 +671,32 @@ commands, queued-node release, and Update All Proceed were not
 exercised in a real live update. Admin remains LAN-only under #58;
 firmware updates are not exposed through the public tunnel.
 
+## Seasonal recommendations and ecobee (#65)
+
+The recommendation banks free heat before a cold night in
+Winter and free cooling before a hot day in Summer, using the
+NWS hourly forecast, dew-point rules, and dust and rain vetoes.
+Spring/Fall reuses the Winter and Summer settings and remembers
+its open direction. The next 24 hours are simulated to predict
+the next helpful window. Settings holds the comfort limits; the
+thermostats never override them.
+
+Both ecobee thermostats are read locally over HomeKit every
+five minutes, read-only, with pairing keys kept outside the
+repo. Their remote sensors are full indoor nodes with history
+and battery percent. The thermostats themselves are tracked as
+Other nodes until their history proves whether their temperature
+is independent of their remotes. Settings can suggest a
+setpoint from the selected thermostat's current target, but
+nothing changes until Save. Ecobee nodes receive no firmware
+offers.
+
+Verified Dec 15, 2026: 293 tests pass; live schema 16, five
+fresh ecobee nodes, remotes at 100% battery, and a real-reading
+Winter verdict from forecast. Summer, Spring/Fall, Cool
+suggestions, and the vetoes are unit-tested, not live-proved.
+See `docs/design/65-seasonal-recommendations.md`.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)
@@ -680,6 +706,7 @@ firmware updates are not exposed through the public tunnel.
 - `homeclimate/alerts` — current active dust alerts (retained JSON)
 - `homeclimate/gateway/cmd` — commands for the gateway itself (`forget`, Pi-triggered firmware update)
 - `homeclimate/pairing` — node pairing announcements (issue #21)
+- `homeclimate/ecobee/ready` — internal Pi wake-up after an ecobee poll (issue #65)
 
 ## Node payload (ESP-NOW binary struct)
 

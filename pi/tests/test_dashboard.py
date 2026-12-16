@@ -91,7 +91,7 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
                       headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     data = resp.get_json()
-    assert set(data) == {"recommendation", "reasons", "sensors"}
+    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors"}
     assert data["recommendation"] == "OPEN"
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
@@ -287,7 +287,7 @@ def test_export_csv_download(monkeypatch, tmp_path):
     assert "attachment" in resp.headers["Content-Disposition"]
     assert "homeclimate-raw-all-" in resp.headers["Content-Disposition"]
     lines = resp.data.decode().strip().splitlines()
-    assert lines[0] == "ts,node_id,location,temp_c,humidity,batt_v,fw_version"
+    assert lines[0] == "ts,node_id,location,temp_c,humidity,batt_v,fw_version,battery_percent"
     assert any(",indoor1,desk,21.0,45.0,,1.1.13" in line for line in lines)
     assert any(",outdoor1,back_porch,15.0,30.0,,1.1.13" in line
                for line in lines)
@@ -464,20 +464,16 @@ def test_system_settings_page_and_api(monkeypatch, tmp_path):
     assert client.get("/settings", environ_base=LAN).status_code == 200
     data = client.get("/api/settings", environ_base=LAN).get_json()
     settings = data["settings"]
-    assert data["defaults"]["recommendation.open_margin_c"] == 2.0
-    settings["recommendation.open_margin_c"] = 2.5
+    assert data["defaults"]["seasonal.rain_chance_limit"] == 50.0
+    settings["seasonal.rain_chance_limit"] = 60.0
     settings["ntfy.quiet_start"] = 21
     resp = client.post("/api/settings", json=settings, environ_base=LAN)
     assert resp.status_code == 200
-    assert resp.get_json()["settings"]["recommendation.open_margin_c"] == 2.5
+    assert resp.get_json()["settings"]["seasonal.rain_chance_limit"] == 60.0
 
-    settings["recommendation.hold_margin_c"] = 3.0
-    assert client.post("/api/settings", json=settings,
-                       environ_base=LAN).status_code == 400
-    settings["recommendation.hold_margin_c"] = 1.0
     settings["ntfy.quiet_start"] = 24
     assert client.post("/api/settings", json=settings,
-                       environ_base=LAN).status_code == 400
+                    environ_base=LAN).status_code == 400
 
 
 def test_gateway_update_uses_its_own_manifest(monkeypatch, tmp_path):
@@ -546,3 +542,245 @@ def test_node_update_queues_during_gateway_update(monkeypatch, tmp_path):
     assert status["pending_node_updates"][0]["node_id"] == "indoor1"
     assert status["pending_node_updates"][0]["gateway_version"] == "1.2.0"
 
+
+def test_seasonal_settings_defaults_and_validation(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    data = client.get("/api/settings", environ_base=LAN).get_json()
+    settings = data["settings"]
+    assert settings["seasonal.season"] == "auto"
+    assert settings["seasonal.overriding_thermostat"] == "Home"
+    assert settings["seasonal.rain_chance_limit"] == 50.0
+
+    settings["seasonal.season"] = "winter"
+    settings["seasonal.use_thermostat_mode"] = True
+    assert client.post(
+        "/api/settings", json=settings, environ_base=LAN
+    ).status_code == 200
+
+    invalid = dict(settings)
+    invalid["seasonal.season"] = "monsoon"
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.forecast_winter_high_c"] = invalid[
+        "seasonal.forecast_summer_high_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.winter_heating_setpoint_c"] = invalid[
+        "seasonal.winter_comfort_high_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+    invalid = dict(settings)
+    invalid["seasonal.summer_cooling_setpoint_c"] = invalid[
+        "seasonal.summer_comfort_low_c"
+    ]
+    assert client.post(
+        "/api/settings", json=invalid, environ_base=LAN
+    ).status_code == 400
+
+
+def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    page = client.get("/settings", environ_base=LAN).get_data(as_text=True)
+    page = " ".join(page.split())
+    for text in (
+        "Season",
+        "Banking",
+        "Moisture and rain",
+        'id="hamburger"',
+        'data-key="seasonal.season"',
+        'data-key="seasonal.winter_heating_setpoint_c"',
+        'data-key="seasonal.rain_chance_limit"',
+        "Home: unavailable",
+        'data-suggestion="heating"',
+    ):
+        assert text in page
+    assert page.count('class="card settings-card collapsed"') == 5
+    assert 'data-key="recommendation.open_margin_c"' not in page
+
+
+def test_seasonal_details_public_trimmed_admin_full(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    from database import Database
+
+    details = {
+        "season": "winter",
+        "season_label": "Winter",
+        "season_reason": "forecast high 20.0C is below 23.9C",
+        "direction": "warming",
+        "predicted_windows": [],
+        "overnight_low_c": 2.8,
+        "next_24h_high_c": 20.0,
+        "rain_chance": 0.0,
+        "forecast_updated_at": "2026-12-15T16:27:26+00:00",
+    }
+    db = Database(dashboard.DB_PATH)
+    db.set_latest_recommendation("OPEN", ["banking free heat"], details)
+    db.close()
+
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()["seasonal"]
+    assert public["season_label"] == "Winter"
+    assert "overnight_low_c" not in public
+    assert "forecast_updated_at" not in public
+
+    login(client)
+    admin = client.get("/api/status", environ_base=LAN).get_json()["seasonal"]
+    assert admin == details
+
+
+def test_ecobee_node_cannot_receive_esp32_firmware(client):
+    login(client)
+    resp = client.post("/api/update/ecobee-home-10", environ_base=LAN)
+    assert resp.status_code == 400
+    assert "no ESP32 firmware" in resp.get_json()["error"]
+
+
+def _seed_ecobee(dashboard):
+    from datetime import datetime, timezone
+
+    from database import Database
+    from ecobee import EcobeeReading, RemoteSensor
+
+    db = Database(dashboard.DB_PATH)
+    db.record_ecobee_reading(EcobeeReading(
+        "Home", "heat", "idle", 19.9, 17.2, 17.2, 26.7, 37.0,
+        (RemoteSensor(10, "Kitchen", 20.1, 100.0),),
+        datetime.now(timezone.utc)))
+    db.close()
+
+
+def test_ecobee_admin_type_public_trimmed_and_settings_safe(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_ecobee(dashboard)
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()["sensors"]
+    kitchen = next(s for s in public if s["display_name"] == "Kitchen")
+    assert kitchen["humidity"] is None
+    assert "sensor_type" not in kitchen
+    assert "battery_percent" not in kitchen
+    login(client)
+    sensors = client.get("/api/status", environ_base=LAN).get_json()["sensors"]
+    kitchen = next(s for s in sensors if s["display_name"] == "Kitchen")
+    assert kitchen["sensor_type"] == "ecobee remote"
+    assert (kitchen["batt_v"], kitchen["battery_percent"]) == (None, 100.0)
+    resp = client.post("/api/device/settings", json={
+        "mac": kitchen["device_mac"], "slug": kitchen["slug"],
+        "location_type": "indoor", "zone_role": "zone1",
+        "temp_offset_c": 0.5, "display_number": 3,
+    }, environ_base=LAN)
+    assert resp.status_code == 200
+    from database import Database
+    db = Database(dashboard.DB_PATH)
+    assert db.get_device(kitchen["device_mac"])["display_number"] is None
+    db.close()
+
+
+def test_ecobee_remove_never_commands_gateway(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_ecobee(dashboard)
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("MQTT")))
+    client = dashboard.app.test_client()
+    login(client)
+    resp = client.post("/api/remove/ecobee:Home:10", environ_base=LAN)
+    assert resp.status_code == 200
+
+
+def test_ecobee_dashboard_static_guards():
+    admin = " ".join((PI_DIR / "static/admin.js").read_text(encoding="utf-8").split())
+    view = " ".join((PI_DIR / "static/view.js").read_text(encoding="utf-8").split())
+    page = " ".join((PI_DIR / "templates/index.html").read_text(encoding="utf-8").split())
+    for text in ("const isEcobee", "isEcobee(s) || !s.fw_version",
+                 "fieldDisplayNumberRow", "fieldIntervalRow",
+                 "firmwareNote", "hardwareRows", "batteryRow(s)",
+                 "humidityRow(s)", "isEcobeeRemote", "battery_percent"):
+        assert text in admin
+    assert 'if (s.fw_version) parts.push("FW " + s.fw_version);' in admin
+    assert "modalRows.every((r) => r.humidity === null)" in view
+    for text in ('id="fieldDisplayNumberRow"', 'id="fieldIntervalRow"',
+                 'id="firmwareNote"'):
+        assert text in page
+    assert "admin.js', v=12" in page
+
+
+def test_thermostat_status_admin_fresh_stale_and_target_only(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    assert client.get("/api/thermostats", environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS).status_code == 404
+    assert client.get("/api/thermostats", environ_base=LAN).status_code == 401
+    login(client)
+    missing = client.get("/api/thermostats", environ_base=LAN).get_json()
+    assert missing["thermostats"]["Home"]["available"] is False
+    assert missing["thermostats"]["Hall"]["available"] is False
+
+    from datetime import datetime, timedelta, timezone
+
+    from database import Database
+    from ecobee import EcobeeReading
+
+    now = datetime.now(timezone.utc)
+    db = Database(dashboard.DB_PATH)
+    # Proved in the ecobee app: Hall Work was 62 F, matching target
+    # 16.7 C, not its 20.0 C heating threshold.
+    db.record_ecobee_reading(EcobeeReading(
+        "Hall", "heat", "idle", 23.1, 16.7, 20.0, 26.1, 41.0, (), now))
+    db.record_ecobee_reading(EcobeeReading(
+        "Home", "heat", "idle", 19.9, 17.2, 17.2, 26.7, 37.0, (),
+        now - timedelta(minutes=16)))
+    db.close()
+
+    data = client.get("/api/thermostats", environ_base=LAN).get_json()
+    hall = data["thermostats"]["Hall"]
+    assert hall["available"] is True
+    assert (hall["mode"], hall["running"], hall["current_temp_c"],
+            hall["target_temp_c"], hall["humidity"]) == (
+                "heat", "idle", 23.1, 16.7, 41.0)
+    assert "heating_threshold_c" not in hall
+    assert "cooling_threshold_c" not in hall
+    assert data["thermostats"]["Home"]["available"] is False
+    assert "target_temp_c" not in data["thermostats"]["Home"]
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()
+    assert "thermostats" not in public
+
+
+def test_thermostat_settings_static_wiring():
+    settings = " ".join((PI_DIR / "static/settings.js").read_text(encoding="utf-8").split())
+    page = " ".join((PI_DIR / "templates/settings.html").read_text(encoding="utf-8").split())
+    for text in (
+        'fetch("/api/thermostats")',
+        "thermostatStatusText",
+        "current setpoint",
+        "schedule setback such as Work",
+        "Save settings to apply",
+        '["heating", "heat"]',
+        '["cooling", "cool"]',
+        "seasonal.winter_heating_setpoint_c",
+        "seasonal.summer_cooling_setpoint_c",
+        "setInterval(loadThermostats, 60000)",
+        "renderThermostats();",
+    ):
+        assert text in settings
+    assert "heating_threshold_c" not in settings
+    assert "cooling_threshold_c" not in settings
+    assert "settings.js', v=7" in page

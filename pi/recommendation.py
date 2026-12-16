@@ -267,9 +267,9 @@ class NodeAverage:
     def add(self, temp_c, humidity, ts=None):
         # Skip dead-sensor readings (NaN) so one bad reading doesn't ruin the average
         # the node is still alive, just blind
-        if temp_c is None or humidity is None:
+        if temp_c is None or math.isnan(temp_c):
             return
-        if math.isnan(temp_c) or math.isnan(humidity):
+        if humidity is not None and math.isnan(humidity):
             return
         if ts is None:
             ts = time.monotonic()
@@ -283,33 +283,27 @@ class NodeAverage:
             self.readings.popleft()
         if not self.readings:
             return None
-        n = len(self.readings)
-        temp = sum(r[1] for r in self.readings) / n
-        hum = sum(r[2] for r in self.readings) / n
-        return temp, hum, dew_point(temp, hum)
-
+        temp = sum(r[1] for r in self.readings) / len(self.readings)
+        # Ecobee remotes are temperature-only (#65). Humidity and dew
+        # point come only from readings that actually reported it.
+        humid = [r for r in self.readings if r[2] is not None]
+        if not humid:
+            return temp, None, None
+        hum = sum(r[2] for r in humid) / len(humid)
+        humid_temp = sum(r[1] for r in humid) / len(humid)
+        return temp, hum, dew_point(humid_temp, hum)
 
 class Recommender:
-    """OPEN/CLOSED verdict from indoor vs outdoor averages.
-
-    State latches: OPEN locks in at >= open_margin cooler and holds
-    until the margin drops below hold_margin. The dew-point gate is
-    evaluated every cycle: outdoor dew point must stay at least
-    dewpoint_margin below indoor dew point, or the verdict closes.
-    """
+    """Fresh indoor and outdoor averages for seasonal.py."""
 
     def __init__(self, config=None):
         cfg = (config or {}).get("recommendation", {})
-        self.open_margin = cfg.get("open_margin_c", 2.0)
-        self.hold_margin = cfg.get("hold_margin_c", 1.0)
-        self.dewpoint_margin = cfg.get("dewpoint_margin_c", 1.0)
         self.window = cfg.get("average_readings", 3)
         dq = (config or {}).get("data_quality", {})
         self.max_age_seconds = dq.get("max_age_minutes", 15) * 60
         self.indoor = {}
         self.outdoor = {}
         self._node_type = {}  # node_id -> "indoor" / "outdoor" (from location type)
-        self.state = "CLOSED"  # initial state
 
     def _group(self, node_id, location_type=None):
         # Group by the location's type (issue #63): a node's name no
@@ -359,7 +353,7 @@ class Recommender:
     def _zone_average(self, group, hidden=frozenset(), now=None):
         """Average over all nodes in a zone (indoor or outdoor),
         skipping nodes the user removed."""
-        temps, hums = [], []
+        temps, humid = [], []
         for node_id, avg in group.items():
             if node_id in hidden:
                 continue
@@ -367,12 +361,27 @@ class Recommender:
             if a is None:
                 continue
             temps.append(a[0])
-            hums.append(a[1])
+            if a[1] is not None:
+                humid.append(a)
         if not temps:
             return None
-        temps = sum(temps) / len(temps)
-        hums = sum(hums) / len(hums)
-        return temps, hums, dew_point(temps, hums)
+        temp = sum(temps) / len(temps)
+        if not humid:
+            return temp, None, None
+        # Dew point uses the humidity-bearing ESP32 nodes' own
+        # temperature, never a temperature diluted by ecobee rooms
+        # that reported no humidity (#65).
+        humid_temp = sum(a[0] for a in humid) / len(humid)
+        hum = sum(a[1] for a in humid) / len(humid)
+        return temp, hum, dew_point(humid_temp, hum)
+
+    def averages(self, hidden=frozenset(), now=None):
+        """(indoor, outdoor), each (temp_c, humidity, dewpoint_c)
+        or None when that side has no fresh readings (issue #65)."""
+        return (
+            self._zone_average(self.indoor, hidden, now=now),
+            self._zone_average(self.outdoor, hidden, now=now),
+        )
 
     def node_averages(self, hidden=frozenset(), now=None):
         """{node_id: temp_c} for nodes with a fresh average.
@@ -406,78 +415,3 @@ class Recommender:
                 )
         return out
 
-    def recommend(self, hidden=frozenset(), now=None):
-        """Return (state, reasons): the verdict and why, in plain words."""
-        indoor = self._zone_average(self.indoor, hidden, now=now)
-        outdoor = self._zone_average(self.outdoor, hidden, now=now)
-        if indoor is None:
-            was_open = self.state == "OPEN"
-            self.state = "CLOSED"
-            if was_open:
-                return "CLOSED", ["closing: no fresh indoor readings"]
-            return "CLOSED", ["no fresh indoor readings — staying closed"]
-        if outdoor is None:
-            was_open = self.state == "OPEN"
-            self.state = "CLOSED"
-            if was_open:
-                return "CLOSED", ["closing: no fresh outdoor readings"]
-            return "CLOSED", ["no fresh outdoor readings — staying closed"]
-        indoor_temp, indoor_hum, indoor_dp = indoor
-        outdoor_temp, outdoor_hum, outdoor_dp = outdoor
-        margin = indoor_temp - outdoor_temp
-        reasons = []
-        if margin >= 0:
-            reasons.append(
-                f"outdoor {outdoor_temp:.1f}C is {margin:.1f}C cooler "
-                f"than indoor {indoor_temp:.1f}C"
-            )
-        else:
-            reasons.append(
-                f"outdoor {outdoor_temp:.1f}C is {-margin:.1f}C warmer "
-                f"than indoor {indoor_temp:.1f}C"
-            )
-        # A missing dew point fails the gate closed — never open on
-        # conditions you cannot verify.
-        dp_ok = (indoor_dp is not None and outdoor_dp is not None
-                and outdoor_dp <= indoor_dp - self.dewpoint_margin)
-        if indoor_dp is None or outdoor_dp is None:
-            reasons.append("dew point unavailable (missing humidity)")
-        elif dp_ok:
-            reasons.append(
-                f"outdoor dew point {outdoor_dp:.1f}C is below "
-                f"indoor {indoor_dp:.1f}C"
-            )
-        else:
-            reasons.append(
-                f"outdoor dew point {outdoor_dp:.1f}C is above "
-                f"indoor {indoor_dp:.1f}C "
-                f"(needs <= {indoor_dp - self.dewpoint_margin:.1f}C)"
-            )
-        if self.state == "OPEN":
-            if margin < self.hold_margin or not dp_ok:
-                self.state = "CLOSED"
-                if margin < self.hold_margin:
-                    reasons.append(
-                        f"closing: margin {margin:.1f}C below "
-                        f"hold {self.hold_margin:.1f}C"
-                    )
-                else:
-                    reasons.append("closing: dew point gate failed")
-            else:
-                reasons.append(
-                    f"staying open: margin {margin:.1f}C above "
-                    f"hold {self.hold_margin:.1f}C"
-                )
-        else:  # CLOSED
-            if margin >= self.open_margin and dp_ok:
-                self.state = "OPEN"
-                reasons.append(
-                    f"opening: margin {margin:.1f}C meets "
-                    f"open {self.open_margin:.1f}C"
-                )
-            elif margin < self.open_margin:
-                reasons.append(
-                    f"staying closed: margin {margin:.1f}C below "
-                    f"open {self.open_margin:.1f}C"
-                )
-        return self.state, reasons

@@ -241,9 +241,17 @@ def admin():
 # Editable setting ranges (issue #60 Phase 3). Temperatures are
 # Celsius differences, as stored.
 SETTING_RANGES = {
-    "recommendation.open_margin_c": (0, 10),
-    "recommendation.hold_margin_c": (0, 10),
-    "recommendation.dewpoint_margin_c": (0, 10),
+    "seasonal.forecast_winter_high_c": (-20, 60),
+    "seasonal.forecast_summer_high_c": (-20, 60),
+    "seasonal.forecast_summer_low_c": (-20, 60),
+    "seasonal.open_difference_c": (0, 25 / 9),
+    "seasonal.winter_heating_setpoint_c": (0, 40),
+    "seasonal.winter_comfort_high_c": (0, 40),
+    "seasonal.summer_cooling_setpoint_c": (0, 40),
+    "seasonal.summer_comfort_low_c": (0, 40),
+    "seasonal.cooling_dewpoint_difference_c": (-50 / 9, 50 / 9),
+    "seasonal.warming_dewpoint_high_c": (-20, 35),
+    "seasonal.rain_chance_limit": (0, 100),
     "data_quality.suspect_indoor_c": (0.1, 30),
     "data_quality.suspect_outdoor_c": (0.1, 30),
     "data_quality.suspect_nws_c": (0.1, 30),
@@ -256,6 +264,10 @@ SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
     "ntfy.quiet_start",
     "ntfy.quiet_end",
+}
+SETTING_CHOICES = {
+    "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
+    "seasonal.overriding_thermostat": ("Home", "Hall"),
 }
 
 
@@ -281,6 +293,13 @@ def system_settings():
         if not isinstance(data["ntfy.enabled"], bool):
             return jsonify({"ok": False,
                             "error": "notifications enabled must be true or false"}), 400
+        if not isinstance(data["seasonal.use_thermostat_mode"], bool):
+            return jsonify({"ok": False,
+                            "error": "use thermostat mode must be true or false"}), 400
+        for key, choices in SETTING_CHOICES.items():
+            if data[key] not in choices:
+                return jsonify({"ok": False,
+                                "error": f"{key} must be one of {', '.join(choices)}"}), 400
         for key, (low, high) in SETTING_RANGES.items():
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -294,13 +313,75 @@ def system_settings():
                                 "error": f"{key} must be between {low} and {high}"}), 400
             if key in SETTING_INTEGERS:
                 data[key] = int(value)
-        if data["recommendation.hold_margin_c"] > data["recommendation.open_margin_c"]:
-            return jsonify({"ok": False,
-                            "error": "hold margin cannot be larger than open margin"}), 400
+        seasonal_rules = (
+            (data["seasonal.forecast_winter_high_c"]
+            < data["seasonal.forecast_summer_high_c"],
+            "Forecast Winter High Below must be below Forecast Summer High"),
+            (data["seasonal.forecast_summer_low_c"]
+            < data["seasonal.forecast_summer_high_c"],
+            "Forecast Summer Low Above must be below Forecast Summer High"),
+            (data["seasonal.winter_heating_setpoint_c"]
+            < data["seasonal.winter_comfort_high_c"],
+            "Winter Heating Setpoint must be below Winter Comfort High"),
+            (data["seasonal.summer_cooling_setpoint_c"]
+            > data["seasonal.summer_comfort_low_c"],
+            "Summer Cooling Setpoint must be above Summer Comfort Low"),
+        )
+        for valid, error in seasonal_rules:
+            if not valid:
+                return jsonify({"ok": False, "error": error}), 400
         db.set_settings(data)
         return jsonify({"ok": True, "settings": db.get_settings()})
     finally:
         db.close()
+
+@app.route("/api/thermostats")
+@require_admin(api=True)
+def thermostat_status():
+    """Fresh Home/Hall status for Settings (issue #65).
+
+    Admin-only and deliberately narrower than the database row:
+    mode, running state, current temperature, current setpoint,
+    humidity, and update time. HomeKit's target is the current
+    setpoint -- proved against the ecobee app on 2026-12-15, when
+    Home Work was 63 F and Hall Work was 62 F. The heating and
+    cooling thresholds did not match Hall's current setpoint, so
+    they are not returned and cannot become a suggestion by
+    accident. Missing, malformed, or over-15-minute-old status is
+    unavailable, matching season selection.
+    """
+    db = Database(DB_PATH)
+    try:
+        rows = db.get_thermostat_statuses()
+    finally:
+        db.close()
+    now = datetime.now(timezone.utc)
+    thermostats = {}
+    for alias in ("Home", "Hall"):
+        row = rows.get(alias) or {}
+        try:
+            updated = datetime.fromisoformat(row["updated_at"])
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            updated = None
+        if updated is None or now - updated > timedelta(minutes=15):
+            thermostats[alias] = {
+                "alias": alias, "available": False,
+                "updated_at": row.get("updated_at"),
+            }
+            continue
+        thermostats[alias] = {
+            "alias": alias,
+            "available": True,
+            "mode": row.get("mode"),
+            "running": row.get("running"),
+            "current_temp_c": row.get("current_temp_c"),
+            "target_temp_c": row.get("target_temp_c"),
+            "humidity": row.get("humidity"),
+            "updated_at": row.get("updated_at"),
+        }
+    return jsonify({"ok": True, "thermostats": thermostats})
 
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
@@ -340,7 +421,7 @@ def logout():
 @app.route("/api/view")
 def api_view():
     """Trimmed public status for the view page (issue #58).
-
+        trimmed seasonal details
     Only what the view page displays: verdict, reasons, and each
     location's latest temperature and Relative Humidity (RH). No
     Media Access Control (MAC) addresses, firmware versions,
@@ -350,6 +431,14 @@ def api_view():
     db = Database(DB_PATH)
     try:
         verdict, reasons = db.get_latest_recommendation()
+        details = db.get_latest_recommendation_details()
+        seasonal = {
+            key: details.get(key)
+            for key in (
+                "season", "season_label", "season_reason", "direction",
+                "predicted_windows",
+            )
+        }
         sensors = [
             {
                 "slug": s["slug"],
@@ -362,7 +451,7 @@ def api_view():
             for s in db.get_location_sensors()
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
-                        "sensors": sensors})
+                        "seasonal": seasonal, "sensors": sensors})
     finally:
         db.close()
 
@@ -421,6 +510,7 @@ def api_status():
         sensors = db.get_location_sensors()
         unassigned = db.get_unassigned_devices()
         verdict, reasons = db.get_latest_recommendation()
+        seasonal = db.get_latest_recommendation_details()
         alerts = db.get_nws_alerts()
         node_status = db.get_node_status()
         pending_node_updates = db.get_pending_node_updates()
@@ -448,7 +538,7 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
         )
     finally:
         db.close()
@@ -552,6 +642,9 @@ def update_node(node_id):
     if node_id == "indoor0":
         return jsonify({"ok": False,
                         "error": "gateway uses /api/gateway/update"}), 400
+    if node_id.startswith("ecobee-"):
+        return jsonify({"ok": False,
+                        "error": "ecobee nodes have no ESP32 firmware"}), 400
     manifest = load_manifest()
     if manifest is None:
         return jsonify({"ok": False, "error": "no firmware published"}), 503
@@ -634,12 +727,15 @@ def remove_device(mac):
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # The gateway tracks nodes by node_id — find this device's
-        # current node_id from its latest reading.
-        row = db.conn.execute(
-            "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
-            (mac,),
-        ).fetchone()
+        # The gateway tracks ESP32 nodes by node_id. Ecobee nodes
+        # never went through it, so removing one is database-only
+        # and cannot fail on a bogus gateway command (issue #65).
+        row = None
+        if not (device.get("sensor_type") or "").startswith("ecobee"):
+            row = db.conn.execute(
+                "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
+                (mac,),
+            ).fetchone()
         if row is not None:
             payload = json.dumps({"forget": row[0]})
             try:
@@ -769,8 +865,13 @@ def device_settings():
         if loc is None:
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 404
-        if db.get_device(mac) is None:
+        device = db.get_device(mac)
+        if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
+        # Synthetic ecobee nodes have no gateway LED (issue #65).
+        # Force this here too, not only by hiding the modal field.
+        if (device.get("sensor_type") or "").startswith("ecobee"):
+            number = None
         ok, err = db.set_display_number(mac, number)
         if not ok:
             return jsonify({"ok": False, "error": err}), 409
