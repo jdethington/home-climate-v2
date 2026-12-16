@@ -449,6 +449,10 @@ def api_view():
                 "ts": s["ts"],
             }
             for s in db.get_location_sensors()
+            # La Crosse storage is not a Current sensor (#68). The
+            # view page averages this list in JavaScript, so cards
+            # wait for Module 3's source-labelled display.
+            if not (s["node_id"] or "").startswith("lacrosse-")
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
                         "seasonal": seasonal, "sensors": sensors})
@@ -473,7 +477,7 @@ def api_view_history():
     db = Database(DB_PATH)
     try:
         location = db.get_location_by_slug(slug)
-        if location is None:
+        if location is None or slug.startswith("lacrosse-"):
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 400
         rows = db.get_history(location["id"], hours)
@@ -507,8 +511,12 @@ def api_averages():
 def api_status():
     db = Database(DB_PATH)
     try:
-        sensors = db.get_location_sensors()
-        unassigned = db.get_unassigned_devices()
+        # Hidden until Module 3 (#68): existing cards would treat
+        # cloud nodes as ESP32s and count them in admin health.
+        sensors = [s for s in db.get_location_sensors()
+                if not (s["node_id"] or "").startswith("lacrosse-")]
+        unassigned = [d for d in db.get_unassigned_devices()
+                    if not (d["mac"] or "").startswith("lacrosse:")]
         verdict, reasons = db.get_latest_recommendation()
         seasonal = db.get_latest_recommendation_details()
         alerts = db.get_nws_alerts()
@@ -642,9 +650,9 @@ def update_node(node_id):
     if node_id == "indoor0":
         return jsonify({"ok": False,
                         "error": "gateway uses /api/gateway/update"}), 400
-    if node_id.startswith("ecobee-"):
+    if node_id.startswith(("ecobee-", "lacrosse-")):
         return jsonify({"ok": False,
-                        "error": "ecobee nodes have no ESP32 firmware"}), 400
+                        "error": "synthetic nodes have no ESP32 firmware"}), 400
     manifest = load_manifest()
     if manifest is None:
         return jsonify({"ok": False, "error": "no firmware published"}), 503
@@ -727,11 +735,12 @@ def remove_device(mac):
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # The gateway tracks ESP32 nodes by node_id. Ecobee nodes
-        # never went through it, so removing one is database-only
-        # and cannot fail on a bogus gateway command (issue #65).
+        # The gateway tracks ESP32 nodes by node_id. Ecobee and
+        # La Crosse nodes never went through it, so removing one is
+        # database-only and cannot fail on a bogus gateway command.
         row = None
-        if not (device.get("sensor_type") or "").startswith("ecobee"):
+        if not (device.get("sensor_type") or "").startswith(
+                ("ecobee", "lacrosse")):
             row = db.conn.execute(
                 "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
                 (mac,),
@@ -868,9 +877,10 @@ def device_settings():
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # Synthetic ecobee nodes have no gateway LED (issue #65).
+        # Synthetic ecobee/La Crosse nodes have no gateway LED.
         # Force this here too, not only by hiding the modal field.
-        if (device.get("sensor_type") or "").startswith("ecobee"):
+        if (device.get("sensor_type") or "").startswith(
+                ("ecobee", "lacrosse")):
             number = None
         ok, err = db.set_display_number(mac, number)
         if not ok:

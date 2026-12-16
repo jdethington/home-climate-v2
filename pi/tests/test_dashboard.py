@@ -287,7 +287,9 @@ def test_export_csv_download(monkeypatch, tmp_path):
     assert "attachment" in resp.headers["Content-Disposition"]
     assert "homeclimate-raw-all-" in resp.headers["Content-Disposition"]
     lines = resp.data.decode().strip().splitlines()
-    assert lines[0] == "ts,node_id,location,temp_c,humidity,batt_v,fw_version,battery_percent"
+    assert lines[0] == ("ts,node_id,location,temp_c,humidity,batt_v,"
+                        "fw_version,battery_percent,pressure_mbar,"
+                        "wind_speed_kmh,wind_heading_deg,rain_value,rain_unit")
     assert any(",indoor1,desk,21.0,45.0,,1.1.13" in line for line in lines)
     assert any(",outdoor1,back_porch,15.0,30.0,,1.1.13" in line
                for line in lines)
@@ -784,3 +786,52 @@ def test_thermostat_settings_static_wiring():
     assert "heating_threshold_c" not in settings
     assert "cooling_threshold_c" not in settings
     assert "settings.js', v=7" in page
+
+
+def test_lacrosse_synthetic_guards_and_private_id_absent(
+        monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    definition = next(x for x in SENSORS if x.key == "backyard-fence")
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([LaCrosseSensor(
+        definition, "fake-private-fence", "LTV-WSDTH04",
+        (LaCrosseReading(datetime.now(timezone.utc), temp_c=20.0,
+                         humidity=27.0, wind_speed_kmh=6.6),))])
+    db.close()
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS)
+    assert b"fake-private" not in public.data
+    login(client)
+    status = client.get("/api/status", environ_base=LAN)
+    assert b"fake-private" not in status.data
+    assert b"lacrosse-backyard-fence" not in public.data
+    assert b"lacrosse-backyard-fence" not in status.data
+    assert client.get(
+        "/api/view/history?location=lacrosse-backyard-fence",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS).status_code == 400
+    sensor = {"device_mac": "lacrosse:backyard-fence",
+              "slug": "lacrosse-backyard-fence"}
+    assert client.post("/api/update/lacrosse-backyard-fence",
+                       environ_base=LAN).status_code == 400
+    resp = client.post("/api/device/settings", json={
+        "mac": sensor["device_mac"], "slug": sensor["slug"],
+        "location_type": "outdoor", "zone_role": None,
+        "temp_offset_c": 0.0, "display_number": 3,
+    }, environ_base=LAN)
+    assert resp.status_code == 200
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("MQTT")))
+    assert client.post("/api/remove/lacrosse:backyard-fence",
+                       environ_base=LAN).status_code == 200
+    db = Database(dashboard.DB_PATH)
+    device = db.get_device("lacrosse:backyard-fence")
+    assert (device["display_number"], device["active"]) == (None, 0)
+    db.close()
+

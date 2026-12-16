@@ -6,6 +6,7 @@ import sqlite3
 from database import Database, MIGRATIONS, NODE_LOCATION
 from datetime import datetime, timedelta, timezone
 from ecobee import EcobeeReading, RemoteSensor
+from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
 
 
 def make_v6_db(path, readings):
@@ -73,7 +74,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 16
+    assert db.version == 17
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -99,7 +100,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 17
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -143,7 +144,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 17
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -358,7 +359,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 16
+    assert db.version == 17
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -399,12 +400,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 17
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 17
     db.close()
 
 
@@ -924,5 +925,188 @@ def test_location_card_falls_back_after_newer_node_moves(tmp_path):
     card = next(s for s in db.get_location_sensors()
                 if s["slug"] == "backdoor")
     assert (card["node_id"], card["temp_c"]) == ("indoor1", 20.0)
+    db.close()
+
+# --- La Crosse nodes and weather storage (issue #68, Module 2A) ---
+
+def _lacrosse(key, readings=(), cloud_id=None, model="Fake Model"):
+    definition = next(x for x in SENSORS if x.key == key)
+    return LaCrosseSensor(definition, cloud_id or f"fake-private-{key}",
+                          model, tuple(readings))
+
+
+def _lc_time(minutes=0):
+    return (datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            + timedelta(minutes=minutes))
+
+
+def test_lacrosse_first_sight_stale_nodes_and_private_identity(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    assert db.record_lacrosse_sensors(
+        [_lacrosse(x.key) for x in SENSORS]) == 0
+    rows = db.conn.execute(
+        """SELECT l.display_name, l.type, l.zone_role, d.mac,
+                d.display_number, d.fw_version
+            FROM devices d JOIN locations l ON l.id = d.location_id
+            WHERE d.mac LIKE 'lacrosse:%' ORDER BY d.mac""").fetchall()
+    assert {(r[0], r[1], r[2]) for r in rows} == {
+        ("Jacob Desk", "indoor", "zone1"),
+        ("Back Porch Weather", "outdoor", None),
+        ("Kitchen Weather", "indoor", "zone1"),
+        ("Backyard Fence", "outdoor", None),
+        ("Backyard Rain", "other", None)}
+    assert all(r[3].startswith("lacrosse:") and r[4] is None
+               and r[5] is None for r in rows)
+    assert db.get_display_mapping() == []
+    assert "fake-private" not in str((
+        db.get_locations(), db.get_unassigned_devices(),
+        [db.get_device(f"lacrosse:{x.key}") for x in SENSORS]))
+    db.close()
+
+
+def test_lacrosse_overlap_merges_partial_fields_once(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time(-10)
+    first = [LaCrosseReading(base + timedelta(seconds=40 * i),
+                             wind_speed_kmh=float(i)) for i in range(22)]
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", first)]) == 22
+    overlap = [
+        LaCrosseReading(base, temp_c=20.0, humidity=27.0,
+                        wind_speed_kmh=99.0, wind_heading_deg=321.0),
+        LaCrosseReading(base + timedelta(minutes=15), temp_c=21.0),
+    ]
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", overlap)]) == 1
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", overlap)]) == 0
+    rows = db.conn.execute(
+        """SELECT temp_c, humidity, wind_speed_kmh, wind_heading_deg
+            FROM readings WHERE node_id = 'lacrosse-backyard-fence'
+            ORDER BY ts""").fetchall()
+    assert len(rows) == 23
+    # Missing fields filled; the stored wind speed was not overwritten.
+    assert rows[0] == (20.0, 27.0, 0.0, 321.0)
+    db.close()
+
+
+def test_lacrosse_weather_rain_history_export_and_aggregate(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            now, temp_c=18.4, humidity=33.0, pressure_mbar=978.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            now, rain_value=2.54, rain_unit="millimeters")]),
+    ])
+    kitchen = db.get_location_by_slug("lacrosse-kitchen-weather")
+    assert db.get_history(kitchen["id"], 24)[0]["pressure_mbar"] == 978.0
+    rain = db.get_location_by_slug("lacrosse-backyard-rain")
+    row = db.get_history(rain["id"], 24)[0]
+    assert (row["temp_c"], row["rain_value"], row["rain_unit"]) == (
+        None, 2.54, "millimeters")
+    exported = list(db.export_rows(
+        "raw", "lacrosse-backyard-rain",
+        now.date().isoformat(), now.date().isoformat()))
+    assert exported[0][-2:] == (2.54, "millimeters")
+    assert "fake-private" not in str(exported)
+    assert db.aggregate_hourly(now.strftime("%Y-%m-%dT%H:00:00")) == 1
+    db.close()
+
+
+def test_lacrosse_stays_out_of_current_average_and_health(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _bucket_start(datetime.now(timezone.utc))
+    _add_reading(db, "indoor1",
+                 (base + timedelta(minutes=1)).isoformat(timespec="seconds"),
+                 20.0, 2, humidity=40.0)
+    db.record_lacrosse_sensors([
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            base + timedelta(minutes=2), temp_c=30.0, humidity=90.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            base + timedelta(minutes=2), rain_value=1.0,
+            rain_unit="millimeters")]),
+    ])
+    series = db.get_average_series(8)
+    assert len(series) == 1
+    assert (series[0]["indoor_temp_c"], series[0]["indoor_humidity"]) == (
+        20.0, 40.0)
+    assert set(db.get_last_seen()) == {"indoor1"}
+    db.close()
+
+
+def test_lacrosse_dashboard_edits_offset_and_unassigned_stand(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_lacrosse_sensors([_lacrosse("kitchen-weather")])
+    db.rename_location("lacrosse-kitchen-weather", "Kitchen Display")
+    db.set_location_type("lacrosse-kitchen-weather", "other")
+    db.set_zone("lacrosse-kitchen-weather", "zone2")
+    db.set_temp_offset("lacrosse:kitchen-weather", 0.5)
+    db.record_lacrosse_sensors([_lacrosse(
+        "kitchen-weather", [LaCrosseReading(_lc_time(), temp_c=20.0)],
+        cloud_id="fake-private-replacement")])
+    loc = db.get_location_by_slug("lacrosse-kitchen-weather")
+    assert (loc["display_name"], loc["type"], loc["zone_role"]) == (
+        "Kitchen Display", "other", "zone2")
+    assert db.conn.execute("SELECT temp_c FROM readings").fetchone() == (20.5,)
+    db.assign_device("lacrosse:kitchen-weather", None)
+    db.record_lacrosse_sensors([_lacrosse(
+        "kitchen-weather",
+        [LaCrosseReading(_lc_time(5), temp_c=21.0)])])
+    assert db.get_device("lacrosse:kitchen-weather")["location_id"] is None
+    assert db.conn.execute(
+        "SELECT location_id FROM readings ORDER BY ts DESC LIMIT 1"
+    ).fetchone() == (None,)
+    db.close()
+
+
+def test_lacrosse_remove_is_durable_and_forget_recreates(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_lacrosse_sensors([_lacrosse(
+        "backyard-fence", [LaCrosseReading(_lc_time(), temp_c=20.0)])])
+    db.retire_device("lacrosse:backyard-fence")
+    assert db.record_lacrosse_sensors([_lacrosse(
+        "backyard-fence",
+        [LaCrosseReading(_lc_time(5), temp_c=21.0)])]) == 0
+    assert db.get_device("lacrosse:backyard-fence")["active"] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0] == 1
+    db.forget_device("lacrosse:backyard-fence")
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence")])
+    device = db.get_device("lacrosse:backyard-fence")
+    assert device["active"] == 1
+    assert device["location_id"] == db.get_location_by_slug(
+        "lacrosse-backyard-fence")["id"]
+    db.close()
+
+
+def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
+    path = str(tmp_path / "t.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_version (version INTEGER)")
+    for version in sorted(MIGRATIONS):
+        if version > 16:
+            break
+        steps = MIGRATIONS[version]
+        if callable(steps):
+            steps(conn)
+        else:
+            for sql in steps:
+                conn.execute(sql)
+    conn.execute("INSERT INTO schema_version (version) VALUES (16)")
+    conn.execute(
+        """INSERT INTO readings
+            (node_id, ts, temp_c, humidity, location_id)
+            VALUES ('indoor1', '2026-12-16T20:00:00+00:00',
+                    20.0, 40.0, 2)""")
+    conn.commit()
+    conn.close()
+    db = Database(path)
+    assert db.version == 17
+    assert db.conn.execute(
+        """SELECT node_id, temp_c, pressure_mbar, rain_unit
+            FROM readings""").fetchall() == [
+                ("indoor1", 20.0, None, None)]
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM lacrosse_identities").fetchone()[0] == 0
     db.close()
 
