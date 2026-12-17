@@ -156,7 +156,14 @@ function renderView(data) {
     const fresh = (data.lacrosse_sensors || []).find(
       (s) => s.slug === modalSensor.slug,
     );
-    if (fresh) showLaCrosseModal(fresh);
+    if (fresh) {
+      modalSensor = fresh;
+      document.getElementById("modalTitle").textContent =
+        fresh.display_name + " — last 24 hours";
+      document.getElementById("modalInfo").innerHTML =
+        lacrosseDetailRows(fresh);
+      renderModalChart();
+    }
   }
 }
 
@@ -250,6 +257,14 @@ document.getElementById("chartToggle").addEventListener("click", (e) => {
     .querySelectorAll("#chartToggle button")
     .forEach((b) => b.classList.toggle("active", b === btn));
   rerenderCharts();
+
+  if (modalSensor && !lacrosse(modalSensor))
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      modalRows,
+      false,
+      chartMode === "temp" ? "temp_c" : "humidity",
+    );
   renderModalChart();
 });
 
@@ -262,6 +277,7 @@ let modalSensor = null;
 let modalHours = null;
 let modalRows = null;
 let modalChart = null;
+let modalMetric = null;
 
 const isMobile = () => window.matchMedia("(max-width: 640px)").matches;
 
@@ -317,11 +333,40 @@ function modalDatasets(temp) {
 function renderModalChart() {
   if (!modalRows) return;
   if (modalChart) modalChart.destroy();
-  // A temperature-only ecobee remote has no humidity line to show,
-  // so its modal stays on temperature even in humidity mode (#65).
-  const temp =
-    chartMode === "temp" ||
-    (modalSensor && modalRows.every((r) => r.humidity === null));
+  modalChart = null;
+  const toggle = document.getElementById("modalMetricToggle");
+  const empty = document.getElementById("modalGraphEmpty");
+  const canvas = document.getElementById("modalChart");
+  if (modalSensor) {
+    // Every individual sensor gets the selector, with only the
+    // metrics that have points. Battery stays admin-only, so it
+    // is never a candidate here. No points at all shows the
+    // empty note instead of a blank chart.
+    const fields = sensorMetricFields(modalSensor, modalRows, false);
+    if (!fields.includes(modalMetric))
+      modalMetric = sensorDefaultMetric(
+        modalSensor,
+        modalRows,
+        false,
+        chartMode === "temp" ? "temp_c" : "humidity",
+      );
+    toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
+    toggle.hidden = !fields.length;
+    empty.hidden = fields.length > 0;
+    canvas.hidden = !fields.length;
+    if (fields.length)
+      modalChart = renderSensorChart(
+        "modalChart",
+        modalSensor,
+        modalRows,
+        modalMetric,
+      );
+    return;
+  }
+  toggle.hidden = true;
+  empty.hidden = true;
+  canvas.hidden = false;
+  const temp = chartMode === "temp";
   modalChart = new Chart(document.getElementById("modalChart"), {
     type: "line",
     data: {
@@ -339,20 +384,31 @@ function renderModalChart() {
   });
 }
 
-function showLaCrosseModal(sensor) {
+async function showLaCrosseModal(sensor) {
   modalSensor = sensor;
+  modalHours = null;
   modalRows = null;
-  document.getElementById("modalTitle").textContent = sensor.display_name;
-  document.getElementById("modalChart").hidden = true;
+  modalMetric = sensorDefaultMetric(sensor, null, false);
+  document.getElementById("modalTitle").textContent =
+    sensor.display_name + " — last 24 hours";
   document.getElementById("modalInfo").innerHTML = lacrosseDetailRows(sensor);
   document.getElementById("sensorModal").hidden = false;
+  modalRows = await (
+    await fetch(`/api/view/history?location=${sensor.slug}&hours=24`)
+  ).json();
+  renderModalChart();
 }
 
 async function openSensorModal(sensor) {
-  // History/charts are Module 3B; do not call the blocked route.
   if (isLaCrosse(sensor)) return showLaCrosseModal(sensor);
   modalSensor = sensor;
   modalHours = null;
+  modalMetric = sensorDefaultMetric(
+    sensor,
+    null,
+    false,
+    chartMode === "temp" ? "temp_c" : "humidity",
+  );
   document.getElementById("modalChart").hidden = false;
   document.getElementById("modalInfo").innerHTML = "";
   document.getElementById("modalTitle").textContent =
@@ -366,8 +422,10 @@ async function openSensorModal(sensor) {
 
 function openAveragesModal(hours) {
   modalSensor = null;
+  modalMetric = null;
   modalHours = hours;
   modalRows = lastAverages[hours] || [];
+  document.getElementById("modalInfo").innerHTML = "";
   document.getElementById("modalTitle").textContent =
     `Average indoor vs outdoor — last ${hours} hours`;
   document.getElementById("sensorModal").hidden = false;
@@ -379,11 +437,20 @@ function closeSensorModal() {
   modalSensor = null;
   modalHours = null;
   modalRows = null;
+  modalMetric = null;
 }
+
+document.getElementById("modalMetricToggle").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || !modalSensor) return;
+  modalMetric = btn.dataset.metric;
+  renderModalChart();
+});
 
 document
   .getElementById("modalClose")
   .addEventListener("click", closeSensorModal);
+
 document.getElementById("sensorModal").addEventListener("click", (e) => {
   if (e.target.id === "sensorModal") closeSensorModal();
 });

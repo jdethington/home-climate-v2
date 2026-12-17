@@ -6,11 +6,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Home Climate</title>
     <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=12) }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=13) }}">
     <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
-    <script defer src="{{ url_for('static', filename='lacrosse.js', v=2) }}"></script>
-    <script defer src="{{ url_for('static', filename='view.js', v=4) }}"></script>
+    <script defer src="{{ url_for('static', filename='lacrosse.js', v=4) }}"></script>
+    <script defer src="{{ url_for('static', filename='view.js', v=6) }}"></script>
 
 </head>
 
@@ -83,6 +83,10 @@
                 <button id="modalClose" aria-label="Close">✕</button>
             </div>
             <div id="modalInfo"></div>
+            <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>
+            <p class="phase-note" id="modalGraphEmpty" hidden>
+                No readings in the last 24 hours yet.
+            </p>
             <canvas id="modalChart"></canvas>
         </div>
     </div>

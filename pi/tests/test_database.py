@@ -1146,3 +1146,167 @@ def test_lacrosse_cards_per_field_latest_and_no_readings(tmp_path):
         x["sensor_key"] for x in db.get_lacrosse_sensors(SENSORS)}
     db.close()
 
+
+def test_lacrosse_history_partial_rows_gap_and_empty(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(now - timedelta(hours=3), temp_c=20.0,
+                            humidity=27.0),
+            LaCrosseReading(now, wind_speed_kmh=6.6,
+                            wind_heading_deg=321.0),
+        ]),
+    ])
+    desk = db.get_location_by_slug("lacrosse-jacob-desk")
+    assert db.get_lacrosse_history(desk["id"], 24) == []
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    rows = db.get_lacrosse_history(fence["id"], 24)
+    assert len(rows) == 3
+    assert rows[0]["temp_c"] == 20.0
+    assert rows[0]["wind_speed_kmh"] is None
+    # All-null marker breaks the line across the three-hour gap.
+    assert all(rows[1][field] is None for field in (
+        "temp_c", "humidity", "pressure_mbar", "wind_speed_kmh",
+        "wind_speed_avg_kmh", "wind_gust_kmh",
+        "wind_heading_deg", "rain_value", "rain_unit"))
+    assert rows[2]["temp_c"] is None
+    assert rows[2]["wind_heading_deg"] == 321.0
+    # One actual wind sample: average and gust are that sample.
+    assert rows[2]["wind_speed_avg_kmh"] == 6.6
+    assert rows[2]["wind_gust_kmh"] == 6.6    
+    db.close()
+
+
+def test_lacrosse_history_downsample_averages_only_wind_speed(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time(-10)
+    readings = [
+        LaCrosseReading(
+            base + timedelta(seconds=10 * i),
+            wind_speed_kmh=float(i),
+            wind_heading_deg=float(i * 10),
+            rain_value=float(i), rain_unit="millimeters")
+        for i in range(30)
+    ]
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence", readings)])
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    rows = db.get_lacrosse_history(fence["id"], 24, max_points=3)
+    assert 1 <= len(rows) <= 3
+    # Heading and rain keep the last raw value, never an average.
+    assert rows[-1]["wind_heading_deg"] == 290.0
+    assert rows[-1]["rain_value"] == 29.0
+    assert rows[-1]["rain_unit"] == "millimeters"
+    # Wind speed is the exception: the forced wide chart bucket
+    # combines samples 0..29, so its average is their mean
+    # (weighted by sample count) and its gust is their maximum.
+    assert rows[-1]["wind_speed_avg_kmh"] == pytest.approx(14.5)
+    assert rows[-1]["wind_gust_kmh"] == 29.0
+    db.close()
+
+
+def test_lacrosse_history_wind_average_and_gust_per_10_minutes(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time().replace(minute=0, second=0, microsecond=0)
+    readings = [
+        LaCrosseReading(base + timedelta(seconds=offset),
+                        wind_speed_kmh=speed)
+        for offset, speed in ((0, 5.0), (10, 20.0), (20, 7.0),
+                              (1200, 9.0), (1210, 9.0))
+    ]
+    # Middle 10-minute bucket has a partial row but no wind
+    # sample, and the last bucket ends with a partial row.
+    readings.append(LaCrosseReading(
+        base + timedelta(seconds=600), temp_c=20.0))
+    readings.append(LaCrosseReading(
+        base + timedelta(seconds=1220), temp_c=20.0))
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence", readings)])
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    # Un-downsampled: one average/gust pair per 10-minute bucket
+    # with wind samples, on that bucket's last wind sample, null
+    # everywhere else -- including the no-wind middle bucket, so
+    # no value is invented for it. The average is the mean of
+    # the bucket's actual samples, not the last or maximum.
+    rows = db.get_lacrosse_history(fence["id"], 1)
+    assert [row["wind_speed_avg_kmh"] for row in rows] == [
+        None, None, pytest.approx(32.0 / 3), None,
+        None, 9.0, None]
+    assert [row["wind_gust_kmh"] for row in rows] == [
+        None, None, 20.0, None, None, 9.0, None]
+    assert rows[2]["wind_speed_kmh"] == 7.0
+    # Forced into one chart row, the averages combine weighted
+    # by sample count (mean of all five samples) and the
+    # strongest gust survives; raw speed stays the last sample.
+    rows = db.get_lacrosse_history(fence["id"], 1, max_points=1)
+    assert len(rows) == 1
+    assert rows[0]["wind_speed_kmh"] == 9.0
+    assert rows[0]["wind_speed_avg_kmh"] == pytest.approx(10.0)
+    assert rows[0]["wind_gust_kmh"] == 20.0
+    db.close()
+
+
+def test_lacrosse_history_downsample_keeps_wind_average_and_gust(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time(-180).replace(minute=0, second=0, microsecond=0)
+    readings = []
+    for i in range(1080):
+        # One distinct maximum per 10-minute bucket, at +60s.
+        speed = 20.0 + i // 60 if i % 60 == 6 else 5.0
+        readings.append(LaCrosseReading(
+            base + timedelta(seconds=10 * i), wind_speed_kmh=speed))
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence", readings)])
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    # 36 hours downsamples to 200-second chart buckets nested
+    # inside the 10-minute wind buckets, so all 18 average/gust
+    # pairs survive exactly once instead of merging or
+    # vanishing. Each bucket has 59 samples at 5.0 plus its
+    # maximum, so the average stays far below the gust.
+    rows = db.get_lacrosse_history(fence["id"], 36)
+    assert len(rows) <= 720
+    assert [row["wind_speed_avg_kmh"] for row in rows
+            if row["wind_speed_avg_kmh"] is not None] == (
+                pytest.approx([(59 * 5.0 + 20.0 + k) / 60
+                            for k in range(18)]))
+    assert [row["wind_gust_kmh"] for row in rows
+            if row["wind_gust_kmh"] is not None] == [
+                20.0 + k for k in range(18)]
+    db.close()
+
+
+def test_history_metrics_availability_and_battery_history(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = datetime.now(timezone.utc)
+    recent = now.isoformat(timespec="seconds")
+    older = (now - timedelta(hours=25)).isoformat(timespec="seconds")
+    db.conn.execute(
+        """INSERT INTO readings
+           (node_id, ts, temp_c, humidity, batt_v, battery_percent,
+            location_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ("indoor1", recent, 20.0, None, 3.7, None, 2))
+    db.conn.execute(
+        """INSERT INTO readings
+           (node_id, ts, temp_c, humidity, batt_v, battery_percent,
+            location_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ("indoor1", older, 19.0, 40.0, None, 90.0, 2))
+    db.conn.commit()
+    # Humidity and battery percent exist, but only outside the
+    # 24-hour graph window, so they are not offered.
+    assert db.get_history_metrics(
+        2, ("temp_c", "humidity", "batt_v", "battery_percent")) == [
+            "temp_c", "batt_v"]
+    rows = db.get_history(2, 24)
+    assert rows[0]["batt_v"] == 3.7
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),
+        _lacrosse("kitchen-weather", [
+            LaCrosseReading(_lc_time(), pressure_mbar=978.0)]),
+    ])
+    cards = {x["sensor_key"]: x
+             for x in db.get_lacrosse_sensors(SENSORS)}
+    assert cards["jacob-desk"]["history_metrics"] == []
+    assert cards["kitchen-weather"]["history_metrics"] == [
+        "pressure_mbar"]
+    db.close()

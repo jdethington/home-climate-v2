@@ -7,6 +7,8 @@ let nodeView = localStorage.getItem("homeclimate-nodeview") || "rows";
 let lastStatus = null;
 let modalSensor = null;
 let modalChart = null;
+let modalRows = null;
+let modalMetric = null;
 let assignMac = null;
 const pendingUpdates = new Set();
 const otaPollers = {};
@@ -697,8 +699,11 @@ function fillModalInfo(s) {
   document.getElementById("firmwareNote").hidden = isEcobee(s) || isLaCrosse(s);
   document.getElementById("fieldOffsetRow").hidden =
     isLaCrosse(s) && !s.fields.includes("temp_c");
-  // La Crosse history/charts are Module 3B.
-  document.getElementById("modalGraphBtn").hidden = isLaCrosse(s);
+  // No graph information in the last 24 hours, no graph button.
+  // history_metrics is the backend availability check, so a stale
+  // sensor with history still gets the button.
+  document.getElementById("modalGraphBtn").hidden = !(s.history_metrics || [])
+    .length;
   const updateBtn = document.getElementById("modalUpdate");
 
   if (updateBtn) {
@@ -724,6 +729,8 @@ async function openNodeModal(s) {
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
   fillModalInfo(s);
+  modalRows = null;
+  modalMetric = sensorDefaultMetric(s, null, true);
   document.getElementById("nodeModal").hidden = false;
   document.getElementById("modalGraph").hidden = true;
   const graphBtn = document.getElementById("modalGraphBtn");
@@ -734,43 +741,36 @@ async function openNodeModal(s) {
   }
 }
 
+function renderModalChart() {
+  if (!modalSensor || !modalRows) return;
+  const toggle = document.getElementById("modalMetricToggle");
+  const empty = document.getElementById("modalGraphEmpty");
+  const canvas = document.getElementById("modalChart");
+  if (modalChart) {
+    modalChart.destroy();
+    modalChart = null;
+  }
+  const fields = sensorMetricFields(modalSensor, modalRows, true);
+  if (!fields.includes(modalMetric))
+    modalMetric = sensorDefaultMetric(modalSensor, modalRows, true);
+  toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
+  toggle.hidden = !fields.length;
+  empty.hidden = fields.length > 0;
+  canvas.hidden = !fields.length;
+  if (fields.length)
+    modalChart = renderSensorChart(
+      "modalChart",
+      modalSensor,
+      modalRows,
+      modalMetric,
+    );
+}
+
 async function loadModalChart(s) {
-  const rows = await (
+  modalRows = await (
     await fetch(`/api/history?node_id=${s.node_id}&hours=24`)
   ).json();
-  if (modalChart) modalChart.destroy();
-  Chart.defaults.color = "#94a3b8";
-  Chart.defaults.borderColor = "#334155";
-  modalChart = new Chart(document.getElementById("modalChart"), {
-    type: "line",
-    data: {
-      labels: rows.map((r) => fmtTime(r.ts)),
-      datasets: [
-        {
-          label: s.display_name + " " + unitLabel(),
-          data: rows.map((r) => convertTemp(r.temp_c)),
-          borderColor: s.type === "indoor" ? "#38bdf8" : "#f59e0b",
-          backgroundColor:
-            s.type === "indoor"
-              ? "rgba(56,189,248,0.12)"
-              : "rgba(245,158,11,0.10)",
-          fill: true,
-          tension: 0.35,
-          pointRadius: 0,
-          borderWidth: 2,
-          spanGaps: true,
-        },
-      ],
-    },
-    options: {
-      responsive: true,
-      interaction: { mode: "index", intersect: false },
-      scales: {
-        x: { ticks: { maxTicksLimit: 8 } },
-        y: { title: { display: true, text: unitLabel() } },
-      },
-    },
-  });
+  renderModalChart();
 }
 
 document
@@ -780,12 +780,21 @@ document
     const hidden = graphEl.hidden;
     graphEl.hidden = !hidden;
     e.target.textContent = hidden ? "Hide 24h graph" : "Show 24h graph";
-    if (hidden && modalSensor && !modalChart) await loadModalChart(modalSensor);
+    if (hidden && modalSensor && !modalRows) await loadModalChart(modalSensor);
   });
+
+document.getElementById("modalMetricToggle").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || !modalSensor) return;
+  modalMetric = btn.dataset.metric;
+  renderModalChart();
+});
 
 function closeNodeModal() {
   document.getElementById("nodeModal").hidden = true;
   modalSensor = null;
+  modalRows = null;
+  modalMetric = null;
 }
 
 async function requestUpdate(s) {
@@ -894,6 +903,8 @@ document.getElementById("unitSwitch").addEventListener("change", (e) => {
   localStorage.setItem("homeclimate-unit", unit);
   applyUnitUI();
   if (lastStatus) renderStatus(lastStatus);
+  if (modalSensor && modalRows && !document.getElementById("modalGraph").hidden)
+    renderModalChart();
 });
 
 document.getElementById("nodeViewToggle").addEventListener("click", (e) => {

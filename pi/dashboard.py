@@ -276,6 +276,7 @@ SETTING_CHOICES = {
 def settings_page():
     return render_template("settings.html")
 
+
 @app.route("/api/settings", methods=["GET", "POST"])
 @require_admin(api=True)
 def system_settings():
@@ -335,6 +336,7 @@ def system_settings():
     finally:
         db.close()
 
+
 @app.route("/api/thermostats")
 @require_admin(api=True)
 def thermostat_status():
@@ -383,6 +385,7 @@ def thermostat_status():
         }
     return jsonify({"ok": True, "thermostats": thermostats})
 
+
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
 def login():
@@ -410,6 +413,7 @@ def login():
             error = "Wrong password."
     return render_template("login.html", error=error,
                         disabled=not DASHBOARD_PASSWORD_HASH), status
+
 
 @app.route("/logout")
 @lan_only
@@ -447,6 +451,9 @@ def api_view():
                 "temp_c": s["temp_c"],
                 "humidity": s["humidity"],
                 "ts": s["ts"],
+                # Battery history stays admin-only.
+                "history_metrics": [ metric for metric in s["history_metrics"] 
+                                    if metric in ("temp_c", "humidity")],
             }
             for s in db.get_location_sensors()
             # La Crosse is not a Current sensor (#68). The view
@@ -464,6 +471,7 @@ def api_view():
             "wind_speed_kmh", "wind_speed_kmh_ts",
             "wind_heading_deg", "wind_heading_deg_ts",
             "rain_value", "rain_unit", "rain_value_ts",
+            "history_metrics",
         )
         lacrosse_sensors = [
             {key: s[key] for key in public_keys}
@@ -480,8 +488,12 @@ def api_view():
 @app.route("/api/view/history")
 def api_view_history():
     """24h history for one location, for the view page card modal
-    (issue #60). Public like /api/view: timestamps, temperature,
-    humidity only. Location is a slug from /api/view."""
+    (issue #60). Public like /api/view. Current locations return
+    timestamps, temperature, and humidity only. The four public
+    La Crosse cards (#68, Module 3B) also return their weather
+    fields through an explicit allowlist; Backyard Rain and any
+    Other/none cloud card stay admin-only. Location is a slug
+    from /api/view."""
     slug = request.args.get("location", "")
     try:
         hours = int(request.args.get("hours", 24))
@@ -494,9 +506,32 @@ def api_view_history():
     db = Database(DB_PATH)
     try:
         location = db.get_location_by_slug(slug)
-        if location is None or slug.startswith("lacrosse-"):
+        if slug.startswith("lacrosse-"):
+            card = next(
+                (s for s in db.get_lacrosse_sensors(LACROSSE_SENSORS)
+                 if s["slug"] == slug), None)
+            
+            if (location is None or card is None
+                    or card["sensor_key"] == "backyard-rain"
+                    or card["type"] not in ("indoor", "outdoor")):
+                return jsonify({"ok": False,
+                                "error": f"unknown location: {slug}"}), 400
+            
+            keys = ("ts",) + tuple(card["fields"])
+
+            if "wind_speed_kmh" in card["fields"]:
+                keys += ("wind_speed_avg_kmh", "wind_gust_kmh")
+
+            if "rain_value" in card["fields"]:
+                keys += ("rain_unit",)
+
+            rows = db.get_lacrosse_history(location["id"], hours)
+            return jsonify([{key: r[key] for key in keys} for r in rows])
+        
+        if location is None:
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 400
+        
         rows = db.get_history(location["id"], hours)
         return jsonify([
             {"ts": r["ts"], "temp_c": r["temp_c"],
@@ -581,9 +616,29 @@ def api_status():
 @require_admin(api=True)
 def history():
     node_id = request.args.get("node_id")
-    hours = int(request.args.get("hours", 24))
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "hours must be an integer"}), 400
     db = Database(DB_PATH)
     try:
+        if (node_id or "").startswith("lacrosse-"):
+            # La Crosse weather fields live only in raw readings
+            # (#68, Module 3B), so cloud history is 1-72h and
+            # source-separated. All five sensors are allowed here,
+            # including admin-only Backyard Rain. A sensor with no
+            # readings yet returns an empty list, not an error.
+            if not 1 <= hours <= 72:
+                return jsonify({"ok": False,
+                                "error": "hours must be 1-72"}), 400
+            location = db.get_location_by_slug(node_id)
+            if location is None:
+                return jsonify([])
+            return jsonify(db.get_lacrosse_history(location["id"], hours))
+        if hours < 1:
+            return jsonify({"ok": False,
+                            "error": "hours must be at least 1"}), 400
         # Aggregates are per location, not per node: map the node to
         # its location from its latest reading, then let get_history
         # pick the table by range (raw <= 72h, hourly <= 90d, daily
@@ -597,7 +652,6 @@ def history():
 
 
 EXPORT_RAW_MAX_DAYS = 366
-
 
 @app.route("/api/export")
 @require_admin(api=True)

@@ -36,3 +36,6 @@ pi/nan_state.json
 pi/backups/
 
 pi/suspect_state.json
+
+make-preview.py
+check-preview.py

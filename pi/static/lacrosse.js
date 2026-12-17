@@ -140,3 +140,220 @@ function lacrosseDetailRows(s) {
       in the current averages or recommendation.</p>`
   );
 }
+
+// --- History charts (issue #68, Module 3B) ---
+// One metric at a time: temperature, pressure, wind, heading, and
+// rain do not share a scale, and a metric selector keeps the modal
+// readable on a phone. The °F/°C toggle keeps switching pressure
+// and wind units with it, matching the cards.
+const SENSOR_METRICS = {
+  temp_c: { label: "Temperature", short: "Temp" },
+  humidity: { label: "Humidity", short: "Humidity" },
+  pressure_mbar: { label: "Pressure", short: "Pressure" },
+  wind_speed_kmh: { label: "Wind speed (10-min avg)", short: "Wind" },
+  wind_heading_deg: { label: "Wind direction", short: "Direction" },
+  rain_value: { label: "Rain", short: "Rain" },
+  batt_v: { label: "Battery voltage", short: "Battery V" },
+  battery_percent: { label: "Battery", short: "Battery %" },
+};
+
+const COMPASS_POINTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW", "N"];
+
+function sensorMetricUnit(sensor, rows, metric) {
+  if (metric === "temp_c") return unitLabel();
+  if (metric === "humidity") return "% RH";
+  if (metric === "pressure_mbar") return unit === "F" ? "inHg" : "mbar";
+  if (metric === "wind_speed_kmh") return unit === "F" ? "mph" : "km/h";
+  if (metric === "wind_heading_deg") return "°";
+  if (metric === "batt_v") return "V";
+  if (metric === "battery_percent") return "%";
+  const row = rows.find((r) => r.rain_unit);
+  // Raw reported unit only; rain semantics are still unproved.
+  return (row && row.rain_unit) || sensor.rain_unit || "raw";
+}
+
+function sensorMetricValue(metric, value) {
+  if (value === null || value === undefined) return null;
+  if (metric === "temp_c") return convertTemp(value);
+  if (metric === "pressure_mbar" && unit === "F")
+    return value * 0.029529983071445;
+  if (
+    (metric === "wind_speed_kmh" ||
+      metric === "wind_speed_avg_kmh" ||
+      metric === "wind_gust_kmh") &&
+    unit === "F"
+  )
+    return value * 0.621371192237334;
+  return value;
+}
+
+function sensorHistoryHasMetric(rows, metric) {
+  return rows.some((r) => r[metric] !== null && r[metric] !== undefined);
+}
+
+// Only metrics with points in the last 24 hours get a selector
+// button. history_metrics comes from the backend availability
+// check; rows are checked again so a metric that aged out since
+// the status load is not offered either. Battery is admin-only.
+function sensorMetricFields(sensor, rows, includeBattery) {
+  const candidates = isLaCrosse(sensor)
+    ? sensor.fields
+    : [
+        "temp_c",
+        "humidity",
+        ...(includeBattery ? ["batt_v", "battery_percent"] : []),
+      ];
+  const available = sensor.history_metrics || candidates;
+  return candidates.filter(
+    (field) =>
+      available.includes(field) &&
+      (!rows || sensorHistoryHasMetric(rows, field)),
+  );
+}
+
+function sensorDefaultMetric(sensor, rows, includeBattery, preferred) {
+  const fields = sensorMetricFields(sensor, rows, includeBattery);
+  if (preferred && fields.includes(preferred)) return preferred;
+  return fields.includes("temp_c") ? "temp_c" : fields[0] || null;
+}
+
+function sensorMetricButtons(fields, selected) {
+  return fields
+    .map(
+      (field) =>
+        `<button data-metric="${field}" class="${
+          field === selected ? "active" : ""
+        }">${SENSOR_METRICS[field].short}</button>`,
+    )
+    .join("");
+}
+
+function renderSensorChart(canvasId, sensor, rows, metric) {
+  const meta = SENSOR_METRICS[metric];
+  const unitText = sensorMetricUnit(sensor, rows, metric);
+  const indoor = sensor.type === "indoor";
+  const direction = metric === "wind_heading_deg";
+  const wind = metric === "wind_speed_kmh";
+  // Wind plots only the backend's 10-minute average/gust pairs,
+  // like the La Crosse app: plotting every raw sample made the
+  // line spike 0-to-peak between samples. A missing 10-minute
+  // bucket gets an inserted null so the line breaks instead of
+  // connecting across a no-wind gap.
+  let chartRows = rows;
+  if (wind) {
+    chartRows = [];
+    let previousBucket = null;
+    for (const row of rows) {
+      if (
+        row.wind_speed_avg_kmh === null ||
+        row.wind_speed_avg_kmh === undefined
+      )
+        continue;
+      const bucket = Math.floor(Date.parse(row.ts) / 600000);
+      if (previousBucket !== null && bucket > previousBucket + 1)
+        chartRows.push({
+          ts: row.ts,
+          wind_speed_avg_kmh: null,
+          wind_gust_kmh: null,
+        });
+      chartRows.push(row);
+      previousBucket = bucket;
+    }
+  }
+  const datasets = [
+    {
+      label: `${sensor.display_name} ${meta.label} ${unitText}`,
+      data: chartRows.map((r) =>
+        sensorMetricValue(
+          wind ? "wind_speed_avg_kmh" : metric,
+          wind ? r.wind_speed_avg_kmh : r[metric],
+        ),
+      ),
+      borderColor: indoor ? "#38bdf8" : "#f59e0b",
+      backgroundColor: indoor
+        ? "rgba(56,189,248,0.12)"
+        : "rgba(245,158,11,0.10)",
+      fill: !wind,
+      // Heading wraps at 360 and rain is raw, so neither gets
+      // a smoothed curve. Nulls break every line: partial rows
+      // and server gap markers must not invent values.
+      tension: direction || metric === "rain_value" ? 0 : 0.35,
+      pointRadius: 0,
+      borderWidth: 2,
+      spanGaps: false,
+    },
+  ];
+
+  if (
+    wind &&
+    chartRows.some(
+      (r) => r.wind_gust_kmh !== null && r.wind_gust_kmh !== undefined,
+    )
+  ) {
+    // Gust is the maximum raw wind-speed sample in the same
+    // 10-minute bucket as the average line point; it is not a
+    // separate La Crosse measurement. Draw every marker as an
+    // unconnected pink dot, including zero and equal-to-average
+    // markers: suppressing those hid the dots before. Radius 3
+    // matches the app's sparse dots without a heavy zero row.
+    datasets.push({
+      label: `Gust (10-min max) ${unitText}`,
+      data: chartRows.map((r) =>
+        r.wind_gust_kmh !== null && r.wind_gust_kmh !== undefined
+          ? sensorMetricValue("wind_gust_kmh", r.wind_gust_kmh)
+          : null,
+      ),
+      borderColor: "#fb7185",
+      backgroundColor: "#fb7185",
+      fill: false,
+      showLine: false,
+      pointRadius: 3,
+      pointHoverRadius: 5,
+      spanGaps: false,
+    });
+  }
+
+  Chart.defaults.color = "#94a3b8";
+  Chart.defaults.borderColor = "#334155";
+  return new Chart(document.getElementById(canvasId), {
+    type: "line",
+    data: {
+      labels: chartRows.map((r) => fmtTime(r.ts)),
+      datasets,
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              if (wind && ctx.parsed.y !== null)
+                return `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}`;
+              if (!direction || ctx.parsed.y === null)
+                return `${ctx.dataset.label}: ${ctx.formattedValue}`;
+              const point = COMPASS_POINTS[Math.round(ctx.parsed.y / 45) % 8];
+              return `${ctx.dataset.label}: ${ctx.parsed.y}° ${point}`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: { ticks: { maxTicksLimit: 8 } },
+        y: {
+          title: { display: true, text: unitText },
+          // Hard cap, not suggested: direction must stay 0-360
+          // with compass ticks instead of stretching to 400.
+          min: direction || wind ? 0 : undefined,
+          max: direction ? 360 : undefined,
+          ticks: direction
+            ? {
+                stepSize: 45,
+                callback: (value) => COMPASS_POINTS[value / 45] || "",
+              }
+            : {},
+        },
+      },
+    },
+  });
+}

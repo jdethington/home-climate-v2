@@ -310,6 +310,19 @@ h1 {
   font-weight: 600;
 }
 
+/* La Crosse metric selector (#68): four metrics must wrap on a
+   phone instead of widening the modal. */
+.metric-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 100%;
+  margin: 0.6rem auto;
+}
+.metric-toggle[hidden] {
+  display: none;
+}
+
 .chart-card {
   min-width: 0;
 }
