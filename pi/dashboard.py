@@ -31,9 +31,9 @@ from werkzeug.security import check_password_hash
 from database import Database, EXPORT_COLUMNS, SETTING_DEFAULTS
 from paho.mqtt import publish as mqtt_publish
 
-
 from healthcheck import load_state, acknowledge_episode, save_state, load_nan_state, format_nan_duration, parse_ts
 from config import ConfigError, load_config
+from lacrosse import SENSORS as LACROSSE_SENSORS
 
 
 app = Flask(__name__)
@@ -422,12 +422,12 @@ def logout():
 def api_view():
     """Trimmed public status for the view page (issue #58).
         trimmed seasonal details
-    Only what the view page displays: verdict, reasons, and each
-    location's latest temperature and Relative Humidity (RH). No
-    Media Access Control (MAC) addresses, firmware versions,
-    device management, or health state -- those stay behind admin
-    in /api/status.
-    """
+        Only what the view page displays: verdict, reasons, and each
+        location's latest temperature and Relative Humidity (RH). No
+        Media Access Control (MAC) addresses, firmware versions,
+        device management, or health state -- those stay behind admin
+        in /api/status.
+        """
     db = Database(DB_PATH)
     try:
         verdict, reasons = db.get_latest_recommendation()
@@ -449,13 +449,30 @@ def api_view():
                 "ts": s["ts"],
             }
             for s in db.get_location_sensors()
-            # La Crosse storage is not a Current sensor (#68). The
-            # view page averages this list in JavaScript, so cards
-            # wait for Module 3's source-labelled display.
+            # La Crosse is not a Current sensor (#68). The view
+            # page averages this list, so cloud cards stay separate.
             if not (s["node_id"] or "").startswith("lacrosse-")
         ]
+        # Separate, source-labelled cloud cards (#68): never an
+        # input to the averages above. Other/none stays admin-only,
+        # like the ecobee thermostats. Explicit allowlist, so no
+        # synthetic ID, model, zone, or offset can leak by accident.
+        public_keys = (
+            "source", "slug", "display_name", "type", "fields", "ts",
+            "temp_c", "temp_c_ts", "humidity", "humidity_ts",
+            "pressure_mbar", "pressure_mbar_ts",
+            "wind_speed_kmh", "wind_speed_kmh_ts",
+            "wind_heading_deg", "wind_heading_deg_ts",
+            "rain_value", "rain_unit", "rain_value_ts",
+        )
+        lacrosse_sensors = [
+            {key: s[key] for key in public_keys}
+            for s in db.get_lacrosse_sensors(LACROSSE_SENSORS)
+            if s["type"] in ("indoor", "outdoor")
+        ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
-                        "seasonal": seasonal, "sensors": sensors})
+                        "seasonal": seasonal, "sensors": sensors,
+                        "lacrosse_sensors": lacrosse_sensors})
     finally:
         db.close()
 
@@ -511,12 +528,15 @@ def api_averages():
 def api_status():
     db = Database(DB_PATH)
     try:
-        # Hidden until Module 3 (#68): existing cards would treat
-        # cloud nodes as ESP32s and count them in admin health.
+        # Current sensors only here (#68): this list feeds admin
+        # health and firmware. Cloud cards are separate below.
+        # Active-unassigned La Crosse has no normal UI path and
+        # stays hidden rather than looking assignable.
         sensors = [s for s in db.get_location_sensors()
                 if not (s["node_id"] or "").startswith("lacrosse-")]
         unassigned = [d for d in db.get_unassigned_devices()
                     if not (d["mac"] or "").startswith("lacrosse:")]
+        lacrosse_sensors = db.get_lacrosse_sensors(LACROSSE_SENSORS)
         verdict, reasons = db.get_latest_recommendation()
         seasonal = db.get_latest_recommendation_details()
         alerts = db.get_nws_alerts()
@@ -546,7 +566,12 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, 
+             "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, 
+             "node_status": node_status, "pending_node_updates": pending_node_updates, 
+             "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, 
+             "new_devices": new_devices, "health": health_state, "suspects": suspects, 
+             "stuck_sensors": stuck_sensors, "lacrosse_sensors": lacrosse_sensors}
         )
     finally:
         db.close()

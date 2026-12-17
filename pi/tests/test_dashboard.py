@@ -9,6 +9,7 @@ setting REMOTE_ADDR and headers per request; they assert gating
 behavior only, never database contents.
 """
 
+from importlib.resources import files
 import json
 import sys
 from pathlib import Path
@@ -91,7 +92,7 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
                       headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     data = resp.get_json()
-    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors"}
+    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors", "lacrosse_sensors"}
     assert data["recommendation"] == "OPEN"
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
@@ -710,7 +711,7 @@ def test_ecobee_dashboard_static_guards():
     admin = " ".join((PI_DIR / "static/admin.js").read_text(encoding="utf-8").split())
     view = " ".join((PI_DIR / "static/view.js").read_text(encoding="utf-8").split())
     page = " ".join((PI_DIR / "templates/index.html").read_text(encoding="utf-8").split())
-    for text in ("const isEcobee", "isEcobee(s) || !s.fw_version",
+    for text in ("const isEcobee", "isEcobee(s) || isLaCrosse(s)",
                  "fieldDisplayNumberRow", "fieldIntervalRow",
                  "firmwareNote", "hardwareRows", "batteryRow(s)",
                  "humidityRow(s)", "isEcobeeRemote", "battery_percent"):
@@ -720,7 +721,7 @@ def test_ecobee_dashboard_static_guards():
     for text in ('id="fieldDisplayNumberRow"', 'id="fieldIntervalRow"',
                  'id="firmwareNote"'):
         assert text in page
-    assert "admin.js', v=12" in page
+    assert "admin.js', v=14" in page
 
 
 def test_thermostat_status_admin_fresh_stale_and_target_only(
@@ -810,8 +811,14 @@ def test_lacrosse_synthetic_guards_and_private_id_absent(
     login(client)
     status = client.get("/api/status", environ_base=LAN)
     assert b"fake-private" not in status.data
-    assert b"lacrosse-backyard-fence" not in public.data
-    assert b"lacrosse-backyard-fence" not in status.data
+    assert "lacrosse-backyard-fence" not in {
+        x["slug"] for x in public.get_json()["sensors"]}
+    assert "lacrosse-backyard-fence" in {
+        x["slug"] for x in public.get_json()["lacrosse_sensors"]}
+    assert "lacrosse-backyard-fence" not in {
+        x["slug"] for x in status.get_json()["sensors"]}
+    assert "lacrosse-backyard-fence" in {
+        x["slug"] for x in status.get_json()["lacrosse_sensors"]}
     assert client.get(
         "/api/view/history?location=lacrosse-backyard-fence",
         environ_base=TUNNEL, headers=TUNNEL_HEADERS).status_code == 400
@@ -834,4 +841,71 @@ def test_lacrosse_synthetic_guards_and_private_id_absent(
     device = db.get_device("lacrosse:backyard-fence")
     assert (device["display_number"], device["active"]) == (None, 0)
     db.close()
+
+
+def test_lacrosse_cards_public_trimmed_rain_admin_only(
+        monkeypatch, tmp_path):
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseSensor
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([
+        LaCrosseSensor(x, f"fake-private-{x.key}", "Fake Model", ())
+        for x in SENSORS])
+    db.close()
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS)
+    cards = public.get_json()["lacrosse_sensors"]
+    assert {x["slug"] for x in cards} == {
+        "lacrosse-jacob-desk", "lacrosse-back-porch-weather",
+        "lacrosse-kitchen-weather", "lacrosse-backyard-fence"}
+    assert all(x["ts"] is None for x in cards)
+    for card in cards:
+        assert set(card) == {
+            "source", "slug", "display_name", "type", "fields", "ts",
+            "temp_c", "temp_c_ts", "humidity", "humidity_ts",
+            "pressure_mbar", "pressure_mbar_ts", "wind_speed_kmh",
+            "wind_speed_kmh_ts", "wind_heading_deg",
+            "wind_heading_deg_ts", "rain_value", "rain_unit",
+            "rain_value_ts"}
+    assert b"fake-private" not in public.data
+    assert b"device_mac" not in public.data
+    login(client)
+    status = client.get("/api/status", environ_base=LAN).get_json()
+    assert len(status["lacrosse_sensors"]) == 5
+    assert "lacrosse-backyard-rain" in {
+        x["slug"] for x in status["lacrosse_sensors"]}
+    assert not any(x["slug"].startswith("lacrosse-")
+                   for x in status["sensors"])
+
+
+def test_lacrosse_dashboard_static_wiring():
+    files = {
+        name: " ".join((PI_DIR / path).read_text(
+            encoding="utf-8").split())
+        for name, path in {
+            "lacrosse": "static/lacrosse.js", "admin": "static/admin.js",
+            "view": "static/view.js", "index": "templates/index.html",
+            "page": "templates/view.html",
+        }.items()
+    }
+    for text in ("lacrossePrimaryTs", "lacrosseCardRows",
+                "lacrosseDetailRows", "pressureText", "windSpeedText",
+                "headingText", "lacrosseSensorText", "Weather display",
+                "Temp/humidity", "Not included"):
+        assert text in files["lacrosse"]
+    for text in ("displaySensors", "fieldOffsetRow", "modalGraphBtn",
+                "lacrosseSensorText"):
+        assert text in files["admin"]
+    assert "showLaCrosseModal" in files["view"]
+    assert "renderAverages(data.sensors" in files["view"]
+    assert "seasonal.js', v=1" in files["index"]
+    assert "seasonal.js', v=1" in files["page"]
+    assert "lacrosse.js', v=2" in files["index"]
+    assert "lacrosse.js', v=2" in files["page"]
+    assert "admin.js', v=14" in files["index"]
+    assert "view.js', v=4" in files["page"]
+    assert 'id="modalInfo"' in files["page"]
 

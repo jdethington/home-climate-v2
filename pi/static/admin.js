@@ -21,8 +21,10 @@ const convertTemp = (c) =>
 const toDisplay = (c) => (c === null ? "—" : convertTemp(c).toFixed(1));
 const fmtTime = (ts) =>
   new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-const isStale = (s) =>
-  !s.ts || Date.now() - new Date(s.ts).getTime() > STALE_MS;
+const isStale = (s) => {
+  const ts = isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts;
+  return !ts || Date.now() - new Date(ts).getTime() > STALE_MS;
+};
 
 function fmtAge(ts) {
   if (!ts) return "never";
@@ -109,7 +111,7 @@ function humidityRow(s) {
 // forward; the gateway can install any different version, including a
 // downgrade to a known-good binary (issue #57).
 function updateTarget(s, data) {
-  if (isEcobee(s) || !s.fw_version) return null; // ecobee nodes have no ESP32 firmware
+  if (isEcobee(s) || isLaCrosse(s) || !s.fw_version) return null;
   const latest =
     s.node_id === "indoor0"
       ? data.latest_gateway_fw_version
@@ -145,7 +147,9 @@ function sensorState(s, data) {
 function metaLine(s, data) {
   const parts = [s.node_id];
   if (s.node_id === "indoor0") parts.push("gateway");
-  if (isEcobee(s)) {
+  if (isLaCrosse(s)) {
+    parts.push(lacrosseSensorText(s));
+  } else if (isEcobee(s)) {
     parts.push(s.sensor_type || "ecobee");
     if (batteryText(s)) parts.push(batteryText(s));
   } else {
@@ -169,8 +173,8 @@ function nodeRow(s, data) {
             <div class="node-name"></div>
             <div class="node-meta"></div>
         </div>
-        <div class="node-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
-        <div class="node-seen">${fmtAge(s.ts)}</div>
+        <div class="node-temp">${isLaCrosse(s) ? lacrossePrimaryText(s) : toDisplay(s.temp_c) + " " + unitLabel()}</div>
+        <div class="node-seen">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</div>
         <button class="btn-ghost">⚙ Settings</button>`;
   row.querySelector(".node-name").textContent = s.display_name;
   row.querySelector(".node-meta").textContent = metaLine(s, data);
@@ -194,13 +198,19 @@ function nodeCard(s, data) {
         ? "Zone 2"
         : "—";
   const identity = s.node_id + (s.node_id === "indoor0" ? " · gateway" : "");
-  const hardwareRows = isEcobee(s)
-    ? `<div class="row"><span class="label">Sensor</span>
-          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+  const hardwareRows = isLaCrosse(s)
+    ? `${lacrosseCardRows(s)}
+      <div class="row"><span class="label">Sensor</span>
+          <span class="val">${escapeHtml(lacrosseSensorText(s))}</span></div>
+      <div class="row"><span class="label">Zone</span>
+          <span class="val">${zone}</span></div>`
+    : isEcobee(s)
+      ? `<div class="row"><span class="label">Sensor</span>
+                <span class="val">${s.sensor_type || "ecobee"}</span></div>
       ${batteryRow(s)}
       <div class="row"><span class="label">Zone</span>
           <span class="val">${zone}</span></div>`
-    : `<div class="row"><span class="label">Dew point</span>
+      : `<div class="row"><span class="label">Dew point</span>
           <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
       <div class="row"><span class="label">Battery</span>
           <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
@@ -214,15 +224,19 @@ function nodeCard(s, data) {
           <h2></h2>
       </div>
       <div class="node-meta">${identity}</div>
-      <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
+      <div class="big-temp">${isLaCrosse(s) ? lacrossePrimaryText(s) : toDisplay(s.temp_c) + " " + unitLabel()}</div>
       ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
       ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
-      ${humidityRow(s)}
+      ${isLaCrosse(s) ? "" : humidityRow(s)}
       ${hardwareRows}
-      <div class="row"><span class="label">Temp offset</span>
-          <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
+      ${
+        isLaCrosse(s) && !s.fields.includes("temp_c")
+          ? ""
+          : `<div class="row"><span class="label">Temp offset</span>
+          <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>`
+      }
       <div class="row"><span class="label">Last seen</span>
-          <span class="val">${fmtAge(s.ts)}</span></div>`;
+          <span class="val">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</span></div>`;
   card.querySelector("h2").textContent = s.display_name;
   card.addEventListener("click", () => openNodeModal(s));
   return card;
@@ -561,12 +575,17 @@ function renderStatus(data) {
   });
   renderAlerts(data);
   renderHealth(data);
+  // Health above stays Current-only; display cloud cards by place.
+  const displaySensors = [
+    ...(data.sensors || []),
+    ...(data.lacrosse_sensors || []),
+  ];
   for (const type of ["indoor", "outdoor", "other"]) {
     const rowsEl = document.getElementById("rows-" + type);
     const cardsEl = document.getElementById("cards-" + type);
     rowsEl.innerHTML = "";
     cardsEl.innerHTML = "";
-    (data.sensors || [])
+    displaySensors
       .filter((s) =>
         type === "other"
           ? !["indoor", "outdoor"].includes(s.type)
@@ -582,12 +601,12 @@ function renderStatus(data) {
         cardsEl.appendChild(nodeCard(s, data));
       });
   }
-  document.getElementById("otherSection").hidden = !(data.sensors || []).some(
+  document.getElementById("otherSection").hidden = !displaySensors.some(
     (s) => !["indoor", "outdoor"].includes(s.type),
   );
   renderNewDevices(data);
   if (modalSensor) {
-    const fresh = (data.sensors || []).find((s) => s.slug === modalSensor.slug);
+    const fresh = displaySensors.find((s) => s.slug === modalSensor.slug);
     if (fresh) fillModalInfo(fresh);
   }
 }
@@ -647,11 +666,15 @@ function fillModalInfo(s) {
   } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
 
   const dew = dewPointC(s.temp_c, s.humidity);
-  const hardwareRows = isEcobee(s)
+  const hardwareRows = isLaCrosse(s)
     ? `<div class="row"><span class="label">Sensor</span>
-          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+        <span class="val">${escapeHtml(lacrosseSensorText(s))}</span></div>
+    ${lacrosseDetailRows(s)}`
+    : isEcobee(s)
+      ? `<div class="row"><span class="label">Sensor</span>
+              <span class="val">${s.sensor_type || "ecobee"}</span></div>
       ${batteryRow(s)}`
-    : `<div class="row"><span class="label">Dew point</span>
+      : `<div class="row"><span class="label">Dew point</span>
           <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
       <div class="row"><span class="label">Battery</span>
           <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
@@ -659,17 +682,23 @@ function fillModalInfo(s) {
           <span class="val">${fwHtml}</span></div>`;
 
   document.getElementById("modalInfo").innerHTML = `
-      <div class="row"><span class="label">${isEcobee(s) ? "ID" : "MAC"}</span>
+      <div class="row"><span class="label">${isEcobee(s) || isLaCrosse(s) ? "ID" : "MAC"}</span>
           <span class="val">${s.device_mac || "—"}</span></div>
       <div class="row"><span class="label">Node</span>
           <span class="val">${s.device_name || s.node_id}</span></div>
-      ${humidityRow(s)}
+      ${isLaCrosse(s) ? "" : humidityRow(s)}
       ${hardwareRows}
       <div class="row"><span class="label">Last seen</span>
-          <span class="val">${fmtAge(s.ts)}</span></div>`;
-  document.getElementById("fieldDisplayNumberRow").hidden = isEcobee(s);
-  document.getElementById("fieldIntervalRow").hidden = isEcobee(s);
-  document.getElementById("firmwareNote").hidden = isEcobee(s);
+          <span class="val">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</span></div>`;
+  document.getElementById("fieldDisplayNumberRow").hidden =
+    isEcobee(s) || isLaCrosse(s);
+  document.getElementById("fieldIntervalRow").hidden =
+    isEcobee(s) || isLaCrosse(s);
+  document.getElementById("firmwareNote").hidden = isEcobee(s) || isLaCrosse(s);
+  document.getElementById("fieldOffsetRow").hidden =
+    isLaCrosse(s) && !s.fields.includes("temp_c");
+  // La Crosse history/charts are Module 3B.
+  document.getElementById("modalGraphBtn").hidden = isLaCrosse(s);
   const updateBtn = document.getElementById("modalUpdate");
 
   if (updateBtn) {
@@ -823,10 +852,12 @@ function waitForOta(nodeId, targetVersion) {
   }, 10 * 1000);
 }
 
-async function removeDevice(mac, label, btn, ecobee = false) {
-  const question = ecobee
-    ? `Remove ${label} from the dashboard? Its history stays, polling will not recreate its card, and thermostat status still updates.`
-    : `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`;
+async function removeDevice(mac, label, btn, ecobee = false, lacrosse = false) {
+  const question = lacrosse
+    ? `Remove ${label} from the dashboard? Its history stays, and polling will not recreate its card.`
+    : ecobee
+      ? `Remove ${label} from the dashboard? Its history stays, polling will not recreate its card, and thermostat status still updates.`
+      : `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`;
   if (!confirm(question)) return;
   if (btn) btn.disabled = true;
   try {
@@ -946,7 +977,7 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
         zone_role: document.getElementById("fieldZone").value || null,
         temp_offset_c: unit === "F" ? (offsetShown * 5) / 9 : offsetShown,
         display_number:
-          isEcobee(modalSensor) || numberRaw === ""
+          isEcobee(modalSensor) || isLaCrosse(modalSensor) || numberRaw === ""
             ? null
             : parseInt(numberRaw, 10),
       }),
@@ -964,9 +995,10 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
 
 document.getElementById("modalForget").addEventListener("click", async (e) => {
   if (!modalSensor) return;
-  const question = isEcobee(modalSensor)
-    ? `Forget ${modalSensor.display_name} entirely? Its history stays, and the next poll recreates it at its own location.`
-    : `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`;
+  const question =
+    isEcobee(modalSensor) || isLaCrosse(modalSensor)
+      ? `Forget ${modalSensor.display_name} entirely? Its history stays, and the next poll recreates it at its own location.`
+      : `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`;
   if (!confirm(question)) return;
   e.target.disabled = true;
   try {
@@ -991,6 +1023,7 @@ document.getElementById("modalRemove").addEventListener("click", (e) => {
       modalSensor.display_name,
       e.target,
       isEcobee(modalSensor),
+      isLaCrosse(modalSensor),
     );
   }
 });

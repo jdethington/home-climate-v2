@@ -1055,6 +1055,76 @@ class Database:
             for r in rows
         ]
 
+    def get_lacrosse_sensors(self, definitions):
+        """Active assigned La Crosse cards, latest value per field (#68).
+
+        Separate from get_location_sensors() on purpose: that getter
+        requires a reading, takes one whole newest row, and feeds
+        Current averages and admin health. This one includes the
+        no-reading desk and rain sensors, and a fresh wind-only row
+        cannot erase or falsely freshen an older temperature because
+        every field keeps its own timestamp. ``definitions`` are the
+        plain lacrosse.SENSORS values passed in by the dashboard, so
+        database.py still does not import lacrosse.py. Only each
+        sensor's expected fields are queried. The private identity
+        table is never selected; device_mac is synthetic.
+        """
+        columns = {
+            "Temperature": "temp_c", "Humidity": "humidity",
+            "BarometricPressure": "pressure_mbar",
+            "WindSpeed": "wind_speed_kmh",
+            "WindHeading": "wind_heading_deg", "Rain": "rain_value",
+        }
+        sensors = []
+        for definition in definitions:
+            device_id = f"lacrosse:{definition.key}"
+            row = self.conn.execute(
+                """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
+                        d.display_name, d.sensor_type, d.temp_offset_c
+                    FROM devices d
+                    INNER JOIN locations l ON l.id = d.location_id
+                    WHERE d.mac = ? AND d.active = 1""",
+                (device_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            fields = [columns[name] for name in definition.fields]
+            sensor = {
+                "source": "lacrosse", "sensor_key": definition.key,
+                "fields": fields, "location_id": row[0], "slug": row[1],
+                "display_name": row[2], "type": row[3], "zone_role": row[4],
+                "node_id": f"lacrosse-{definition.key}",
+                "device_mac": device_id, "device_name": row[5],
+                "sensor_type": row[6],
+                "temp_offset_c": row[7] if row[7] is not None else 0.0,
+                "display_number": None, "batt_v": None,
+                "fw_version": None, "battery_percent": None, "ts": None,
+                "rain_unit": None,
+            }
+            for column in columns.values():
+                sensor[column] = None
+                sensor[column + "_ts"] = None
+            for column in fields:
+                # Column names come only from the whitelist above.
+                extra = ", rain_unit" if column == "rain_value" else ""
+                latest = self.conn.execute(
+                    f"""SELECT {column}, ts{extra} FROM readings
+                        WHERE device_id = ? AND location_id = ?
+                            AND {column} IS NOT NULL
+                        ORDER BY ts DESC LIMIT 1""",
+                    (device_id, row[0]),
+                ).fetchone()
+                if latest:
+                    sensor[column] = latest[0]
+                    sensor[column + "_ts"] = latest[1]
+                    if column == "rain_value":
+                        sensor["rain_unit"] = latest[2]
+            stamps = [sensor[c + "_ts"] for c in fields
+                    if sensor[c + "_ts"]]
+            sensor["ts"] = max(stamps) if stamps else None
+            sensors.append(sensor)
+        return sensors
+
     def get_unassigned_devices(self):
         """Active devices with no location, with their latest reading (issue #63, Module 5).
 

@@ -1110,3 +1110,39 @@ def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
         "SELECT COUNT(*) FROM lacrosse_identities").fetchone()[0] == 0
     db.close()
 
+
+def test_lacrosse_cards_per_field_latest_and_no_readings(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    old = _lc_time(-60)
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse(x.key) for x in SENSORS
+        if x.key not in ("backyard-fence", "kitchen-weather",
+                         "backyard-rain")])
+    db.record_lacrosse_sensors([
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(old, temp_c=20.0, humidity=27.0),
+            LaCrosseReading(now, wind_speed_kmh=6.6,
+                            wind_heading_deg=321.0)]),
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            now, temp_c=18.4, humidity=33.0, pressure_mbar=978.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            now, rain_value=2.54, rain_unit="millimeters")]),
+    ])
+    cards = {x["sensor_key"]: x for x in db.get_lacrosse_sensors(SENSORS)}
+    assert set(cards) == {x.key for x in SENSORS}
+    assert cards["jacob-desk"]["ts"] is None
+    fence = cards["backyard-fence"]
+    assert fence["temp_c"] == 20.0
+    assert fence["temp_c_ts"] < fence["wind_speed_kmh_ts"]
+    assert fence["ts"] == fence["wind_speed_kmh_ts"]
+    assert cards["kitchen-weather"]["pressure_mbar"] == 978.0
+    rain = cards["backyard-rain"]
+    assert (rain["rain_value"], rain["rain_unit"], rain["temp_c"]) == (
+        2.54, "millimeters", None)
+    assert "fake-private" not in str(cards)
+    db.retire_device("lacrosse:backyard-fence")
+    assert "backyard-fence" not in {
+        x["sensor_key"] for x in db.get_lacrosse_sensors(SENSORS)}
+    db.close()
+

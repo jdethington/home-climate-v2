@@ -9,7 +9,8 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=12) }}">
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
-  <script defer src="{{ url_for('static', filename='admin.js', v=12) }}"></script>
+  <script defer src="{{ url_for('static', filename='lacrosse.js', v=2) }}"></script>
+  <script defer src="{{ url_for('static', filename='admin.js', v=14) }}"></script>
 </head>
 
 <body>
@@ -141,7 +142,7 @@
             <option value="">None</option>
           </select>
         </label>
-        <label>Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
+        <label id="fieldOffsetRow">Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
         <label id="fieldDisplayNumberRow">Display number (LED) <input id="fieldDisplayNumber"
             inputmode="numeric"></label>
         <label id="fieldIntervalRow">Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric"

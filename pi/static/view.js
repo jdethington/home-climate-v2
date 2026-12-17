@@ -32,8 +32,11 @@ function fmtAge(ts) {
   return "> 1 day ago";
 }
 
-const isStale = (s) =>
-  !s.ts || Date.now() - new Date(s.ts).getTime() > STALE_MS;
+const isStale = (s) => {
+  // La Crosse staleness follows its primary value, not any field.
+  const ts = isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts;
+  return !ts || Date.now() - new Date(ts).getTime() > STALE_MS;
+};
 
 // Reasons arrive in Celsius. In °F mode, convert the numbers —
 // absolute temperatures (13.4C -> 56.1F) and differences (10.8C
@@ -89,7 +92,16 @@ function renderAverages(sensors) {
 function sensorCard(s) {
   const card = document.createElement("div");
   card.className = "card" + (isStale(s) ? " stale" : "");
-  card.innerHTML = `
+  if (isLaCrosse(s)) {
+    card.innerHTML = `
+          <h2></h2>
+          <div class="node-meta">La Crosse</div>
+          <div class="big-temp">${lacrossePrimaryText(s)}</div>
+          ${lacrosseCardRows(s)}
+          <div class="row"><span class="label">Last seen</span>
+              <span class="val">${fmtAge(lacrossePrimaryTs(s))}</span></div>`;
+  } else {
+    card.innerHTML = `
         <h2></h2>
         <div class="big-temp">${
           s.temp_c === null
@@ -102,6 +114,7 @@ function sensorCard(s) {
             }</span></div>
         <div class="row"><span class="label">Last seen</span>
             <span class="val">${fmtAge(s.ts)}</span></div>`;
+  }
   card.querySelector("h2").textContent = s.display_name;
   card.addEventListener("click", () => openSensorModal(s));
   return card;
@@ -137,7 +150,14 @@ function renderView(data) {
     reasonsEl.appendChild(li);
   });
   renderAverages(data.sensors || []);
-  renderCards(data.sensors || []);
+  // Display together by place; averages above stay Current-only.
+  renderCards([...(data.sensors || []), ...(data.lacrosse_sensors || [])]);
+  if (modalSensor && isLaCrosse(modalSensor)) {
+    const fresh = (data.lacrosse_sensors || []).find(
+      (s) => s.slug === modalSensor.slug,
+    );
+    if (fresh) showLaCrosseModal(fresh);
+  }
 }
 
 async function loadView() {
@@ -319,9 +339,22 @@ function renderModalChart() {
   });
 }
 
+function showLaCrosseModal(sensor) {
+  modalSensor = sensor;
+  modalRows = null;
+  document.getElementById("modalTitle").textContent = sensor.display_name;
+  document.getElementById("modalChart").hidden = true;
+  document.getElementById("modalInfo").innerHTML = lacrosseDetailRows(sensor);
+  document.getElementById("sensorModal").hidden = false;
+}
+
 async function openSensorModal(sensor) {
+  // History/charts are Module 3B; do not call the blocked route.
+  if (isLaCrosse(sensor)) return showLaCrosseModal(sensor);
   modalSensor = sensor;
   modalHours = null;
+  document.getElementById("modalChart").hidden = false;
+  document.getElementById("modalInfo").innerHTML = "";
   document.getElementById("modalTitle").textContent =
     sensor.display_name + " — last 24 hours";
   document.getElementById("sensorModal").hidden = false;
