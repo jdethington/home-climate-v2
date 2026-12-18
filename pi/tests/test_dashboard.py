@@ -920,6 +920,7 @@ def test_lacrosse_dashboard_static_wiring():
                 "runGraphPreload", "loadGraphAvailability",
                 "loadGraphHistory", "removeFromGraphPreloadQueue",
                 "cachedGraphAvailability", "cachedGraphHistory",
+                "preloadSensorGraphRanges",
                 'metric === "battery_percent"',
                 "batteryVoltage", "usbVoltage", "? 3.0", "? 4.2", "? 5.5"):
         assert text in files["lacrosse"]
@@ -936,7 +937,7 @@ def test_lacrosse_dashboard_static_wiring():
                 "/api/history/metrics?location=",
                 "queueGraphPreload(visibleGraphSensors",
                 "Loading graph…", "Could not load graph.",
-                "modalGraphStatus"):
+                "modalGraphStatus", "keepMetricToggle"):
         assert text in files["admin"]
     assert "previousBucket" not in files["lacrosse"]
     assert "e.target.textContent = updateModalGraphLabels" not in files["admin"]
@@ -945,7 +946,8 @@ def test_lacrosse_dashboard_static_wiring():
     for text in ("graphOptions", "/api/view/history/metrics?location=",
                 "queueGraphPreload(visibleGraphSensors",
                 "graphPreloadReady", "Loading graph…",
-                "Could not load graph.", "chart-${hours}h-status"):
+                "Could not load graph.", "chart-${hours}h-status",
+                "keepMetricToggle"):
         assert text in files["view"]
     assert "modalMetricToggle" in files["view"]
     assert "modalRangeToggle" in files["view"]

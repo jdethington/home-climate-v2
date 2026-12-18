@@ -350,6 +350,11 @@ h1 {
   margin-top: 0;
 }
 
+.segmented[aria-busy="true"] {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
 footer {
   text-align: center;
   margin-top: 1.5rem;

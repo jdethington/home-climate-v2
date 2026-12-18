@@ -858,6 +858,7 @@ function renderModalChart() {
     );
   toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
   toggle.hidden = !fields.length;
+  toggle.setAttribute("aria-busy", "false");
   rangeToggle.innerHTML = sensorRangeButtons(modalHours);
   rangeToggle.hidden = false;
   empty.textContent = `No readings in the ${historyRange(modalHours).title} yet.`;
@@ -873,12 +874,16 @@ function renderModalChart() {
     );
 }
 
-function showModalGraphStatus(message) {
+function showModalGraphStatus(message, keepMetricToggle = false) {
   const empty = document.getElementById("modalGraphEmpty");
   empty.textContent = message;
   empty.hidden = false;
   document.getElementById("modalChart").hidden = true;
-  document.getElementById("modalMetricToggle").hidden = true;
+  const metricToggle = document.getElementById("modalMetricToggle");
+  // Range changes keep the metric row in place (disabled while
+  // loading) instead of collapsing it until the graph returns.
+  metricToggle.hidden = !keepMetricToggle || !metricToggle.innerHTML;
+  metricToggle.setAttribute("aria-busy", keepMetricToggle ? "true" : "false");
   const rangeToggle = document.getElementById("modalRangeToggle");
   rangeToggle.innerHTML = sensorRangeButtons(modalHours);
   rangeToggle.hidden = false;
@@ -887,8 +892,9 @@ function showModalGraphStatus(message) {
 async function loadModalChart(s) {
   const request = ++modalGraphRequest;
   const hours = modalHours;
+  const keepMetricToggle = Boolean(modalChart || modalRows);
   modalRows = null;
-  showModalGraphStatus("Loading graph…");
+  showModalGraphStatus("Loading graph…", keepMetricToggle);
   try {
     await loadGraphAvailability(s, graphOptions, true);
     if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, s))
@@ -909,10 +915,13 @@ async function loadModalChart(s) {
       return;
     modalRows = rows;
     renderModalChart();
+    preloadSensorGraphRanges(modalSensor, graphOptions, hours).catch(
+      console.error,
+    );
   } catch (error) {
     console.error(error);
     if (request === modalGraphRequest && sameGraphSensor(modalSensor, s))
-      showModalGraphStatus("Could not load graph.");
+      showModalGraphStatus("Could not load graph.", keepMetricToggle);
   }
 }
 

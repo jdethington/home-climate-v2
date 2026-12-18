@@ -317,6 +317,23 @@ async function loadGraphHistory(sensor, hours, options, priority = false) {
   return promise;
 }
 
+async function preloadSensorGraphRanges(sensor, options, currentHours) {
+  // Opening one modal earns that sensor's other ranges in the
+  // background, after its visible graph renders. This is much
+  // cheaper than preloading every range for every sensor, and
+  // range clicks share these in-flight requests through cache.
+  for (const hours of [24, 168, 720]) {
+    if (hours === currentHours) continue;
+    if (!sensorMetricFields(sensor, null, options.includeBattery, hours).length)
+      continue;
+    try {
+      await loadGraphHistory(sensor, hours, options);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+}
+
 function queueGraphPreload(sensors, options) {
   const queued = new Set(
     graphPreloadQueue.map((item) => graphSensorKey(item.sensor)),

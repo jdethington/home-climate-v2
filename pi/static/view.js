@@ -413,6 +413,7 @@ function renderModalChart() {
       );
     toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
     toggle.hidden = !fields.length;
+    toggle.setAttribute("aria-busy", "false");
     rangeToggle.innerHTML = sensorRangeButtons(modalHours);
     rangeToggle.hidden = false;
     empty.textContent = `No readings in the ${historyRange(modalHours).title} yet.`;
@@ -454,12 +455,16 @@ function renderModalChart() {
   });
 }
 
-function showModalGraphStatus(message) {
+function showModalGraphStatus(message, keepMetricToggle = false) {
   const empty = document.getElementById("modalGraphEmpty");
   empty.textContent = message;
   empty.hidden = false;
   document.getElementById("modalChart").hidden = true;
-  document.getElementById("modalMetricToggle").hidden = true;
+  const metricToggle = document.getElementById("modalMetricToggle");
+  // Range changes keep the metric row in place (disabled while
+  // loading) instead of collapsing it until the graph returns.
+  metricToggle.hidden = !keepMetricToggle || !metricToggle.innerHTML;
+  metricToggle.setAttribute("aria-busy", keepMetricToggle ? "true" : "false");
   const rangeToggle = document.getElementById("modalRangeToggle");
   rangeToggle.innerHTML = sensorRangeButtons(modalHours || 24);
   rangeToggle.hidden = false;
@@ -468,7 +473,7 @@ function showModalGraphStatus(message) {
 async function loadSensorModalChart(sensor, chooseInitial = false) {
   const request = ++modalGraphRequest;
   modalRows = null;
-  showModalGraphStatus("Loading graph…");
+  showModalGraphStatus("Loading graph…", !chooseInitial);
   try {
     // Clicking jumps the preload queue; an identical in-flight
     // preload request is shared through the cache promise.
@@ -490,7 +495,7 @@ async function loadSensorModalChart(sensor, chooseInitial = false) {
     );
     document.getElementById("modalTitle").textContent =
       modalSensor.display_name + " — " + historyRange(modalHours).title;
-    showModalGraphStatus("Loading graph…");
+    showModalGraphStatus("Loading graph…", !chooseInitial);
     const rows = await loadGraphHistory(
       modalSensor,
       modalHours,
@@ -501,10 +506,14 @@ async function loadSensorModalChart(sensor, chooseInitial = false) {
       return;
     modalRows = rows;
     renderModalChart();
+    if (chooseInitial)
+      preloadSensorGraphRanges(modalSensor, graphOptions, modalHours).catch(
+        console.error,
+      );
   } catch (error) {
     console.error(error);
     if (request === modalGraphRequest && sameGraphSensor(modalSensor, sensor))
-      showModalGraphStatus("Could not load graph.");
+      showModalGraphStatus("Could not load graph.", !chooseInitial);
   }
 }
 
