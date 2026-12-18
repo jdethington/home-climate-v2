@@ -683,9 +683,8 @@ class Database:
         for hours in ranges:
             for field in fields:
                 selects.append(
-                    "MAX(CASE WHEN datetime(ts) >= "
-                    f"datetime('now', ?) "
-                    "AND datetime(ts) <= datetime('now') "
+                    "MAX(CASE WHEN ts >= "
+                    "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?) "
                     f"AND {field} IS NOT NULL "
                     "THEN 1 ELSE 0 END)")
                 params.append(f"-{hours} hours")
@@ -695,10 +694,19 @@ class Database:
             where_params.append(node_prefix + "%")
         else:
             node_clause = " AND node_id NOT LIKE 'lacrosse-%'"
+        # Bound the scan to the widest range in WHERE, not only
+        # inside each CASE: without this, every status poll scans
+        # the location's entire history on the Pi. The stored
+        # timestamp format compares correctly as text and lets
+        # SQLite use the (location_id, ts) index.
         row = self.conn.execute(
             f"""SELECT {", ".join(selects)} FROM readings
-                WHERE location_id = ?{node_clause}""",
-            params + where_params,
+                WHERE location_id = ?{node_clause}
+                AND ts >= strftime(
+                    '%Y-%m-%dT%H:%M:%S+00:00', 'now', ?)
+                AND ts <= strftime(
+                    '%Y-%m-%dT%H:%M:%S+00:00', 'now')""",
+            params + where_params + [f"-{max(ranges)} hours"],
         ).fetchone()
         index = 0
         for hours in ranges:
@@ -739,8 +747,8 @@ class Database:
                     rain_value, rain_unit, batt_v,
                     battery_percent FROM readings
                 WHERE location_id = ? AND {node_clause}
-                    AND datetime(ts) >= datetime('now', ?)
-                    AND datetime(ts) <= datetime('now')
+                    AND ts >= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?)
+                    AND ts <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
                 ORDER BY ts""",
             (location_id, f"-{hours} hours"),
         ).fetchall()
