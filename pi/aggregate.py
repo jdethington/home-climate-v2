@@ -51,8 +51,10 @@ def run_daily(db, now=None):
     day = yesterday(now)
     rows = db.aggregate_daily(day)
     pruned = db.prune_readings()
+    snapshots = db.prune_comparison_snapshots()
     print(f"Aggregated day {day}: {rows} location rows.")
     print(f"Pruned {pruned} raw readings older than 5 years.")
+    print(f"Pruned {snapshots} comparison snapshots older than 5 years.")
     return rows, pruned
 
 

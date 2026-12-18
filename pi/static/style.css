@@ -310,6 +310,19 @@ h1 {
   font-weight: 600;
 }
 
+/* La Crosse metric selector (#68): four metrics must wrap on a
+   phone instead of widening the modal. */
+.metric-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 100%;
+  margin: 0.6rem auto;
+}
+.metric-toggle[hidden] {
+  display: none;
+}
+
 .chart-card {
   min-width: 0;
 }
@@ -317,6 +330,29 @@ h1 {
 .chart-card canvas {
   max-width: 100%;
   max-height: 260px;
+}
+
+/* Hybrid graph loading (#68, Module 3E): status text occupies
+   the graph area until data arrives, and the admin Show Graph
+   row keeps its height while availability preloads. */
+.graph-status {
+  min-height: 1.25rem;
+}
+
+.graph-button-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+}
+
+.graph-button-row .phase-note {
+  margin-top: 0;
+}
+
+.segmented[aria-busy="true"] {
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 footer {
@@ -947,4 +983,75 @@ select:disabled {
 .stats .stat:nth-child(even) .setting-name::after {
   left: auto;
   right: 0;
+}
+
+/* Comparisons page (#68, Module 5): admin-only, mobile-first.
+   Latest verdicts stack on a phone and sit side by side when
+   there is room; controls wrap instead of widening the page. */
+.comparison-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+.comparison-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  flex: 1 1 220px;
+}
+.comparison-controls select {
+  width: 100%;
+}
+.comparison-controls .phase-note {
+  flex-basis: 100%;
+  margin-top: 0;
+}
+.comparison-latest {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+}
+.comparison-side {
+  border-width: 2px;
+}
+.comparison-side.open {
+  border-color: var(--open);
+}
+.comparison-side.closed {
+  border-color: var(--closed);
+}
+.comparison-verdict {
+  font-size: 1.8rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  margin-bottom: 0.5rem;
+}
+.comparison-side.open .comparison-verdict {
+  color: var(--open);
+}
+.comparison-side.closed .comparison-verdict {
+  color: var(--closed);
+}
+.comparison-disagreements {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.comparison-disagreement h3 {
+  font-size: 0.95rem;
+  margin-bottom: 0.4rem;
+}
+.comparison-disagreement p {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+@media (min-width: 720px) {
+  .comparison-latest {
+    grid-template-columns: 1fr 1fr;
+  }
 }

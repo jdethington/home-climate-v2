@@ -1,0 +1,6 @@
+# Optional, Pi-only La Crosse View cloud reader (issue #68).
+# Keep this out of requirements.txt and requirements-dev.txt:
+# the unofficial library pulls in aiohttp, pydantic, and
+# aiozoneinfo that Windows, Continuous Integration (CI), and the
+# dashboard do not need. lacrosse.py imports it only when reading.
+lacrosse-view==1.1.2

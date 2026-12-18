@@ -5,11 +5,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Home Climate Admin</title>
-  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=12) }}">
+  <link rel="icon" href="{{ static_url('favicon.svg') }}">
+  <link rel="stylesheet" href="{{ static_url('style.css') }}">
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
-  <script defer src="{{ url_for('static', filename='admin.js', v=12) }}"></script>
+  <script defer src="{{ static_url('seasonal.js') }}"></script>
+  <script defer src="{{ static_url('lacrosse.js') }}"></script>
+  <script defer src="{{ static_url('admin.js') }}"></script>
 </head>
 
 <body>
@@ -25,6 +26,7 @@
           <span id="labelF">°F</span>
         </label>
         <button class="pill" id="exportBtn">Export data</button>
+        <a class="pill" href="/comparisons">Comparisons</a>
         <a class="pill" href="/settings">Settings</a>
         <a class="pill" href="/">View page</a>
         <a class="pill" href="/logout">Log out</a>
@@ -116,13 +118,19 @@
   <div class="modal-backdrop" id="nodeModal" hidden>
     <div class="modal card">
       <div class="modal-head">
-        <h2 id="modalTitle">Node settings</h2>
+        <h2 id="modalTitle">Node Settings</h2>
         <button id="modalClose" aria-label="Close">✕</button>
       </div>
-      <div>
-        <button class="btn-ghost" id="modalGraphBtn">Show 24h graph</button>
+      <div class="graph-button-row">
+        <button class="btn-ghost" id="modalGraphBtn" hidden>Show Graph</button>
+        <span class="phase-note" id="modalGraphStatus"></span>
       </div>
       <div id="modalGraph" hidden>
+        <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>
+        <div class="segmented metric-toggle" id="modalRangeToggle" hidden></div>
+        <p class="phase-note" id="modalGraphEmpty" hidden>
+          No readings in this range yet.
+        </p>
         <canvas id="modalChart"></canvas>
       </div>
       <form class="settings-form" id="settingsForm">
@@ -141,7 +149,7 @@
             <option value="">None</option>
           </select>
         </label>
-        <label>Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
+        <label id="fieldOffsetRow">Temperature offset <input id="fieldOffset" inputmode="decimal"></label>
         <label id="fieldDisplayNumberRow">Display number (LED) <input id="fieldDisplayNumber"
             inputmode="numeric"></label>
         <label id="fieldIntervalRow">Reading interval (minutes) <input id="fieldInterval" disabled inputmode="numeric"

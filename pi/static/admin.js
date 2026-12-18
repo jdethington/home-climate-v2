@@ -7,6 +7,10 @@ let nodeView = localStorage.getItem("homeclimate-nodeview") || "rows";
 let lastStatus = null;
 let modalSensor = null;
 let modalChart = null;
+let modalRows = null;
+let modalMetric = null;
+let modalHours = 24;
+let modalGraphRequest = 0;
 let assignMac = null;
 const pendingUpdates = new Set();
 const otaPollers = {};
@@ -14,6 +18,17 @@ const OTA_FRESH_MS = 10 * 60 * 1000;
 const STALE_MS = 15 * 60 * 1000;
 const STATUS_INTERVAL_MS = 5.1 * 60 * 1000;
 let statusTimer = null;
+let visibleGraphSensors = [];
+
+// Admin graph endpoints (#68, Module 3E). Availability is keyed
+// by stable slug; history keeps its existing node_id route.
+const graphOptions = {
+  includeBattery: true,
+  availabilityUrl: (sensor) =>
+    `/api/history/metrics?location=${encodeURIComponent(sensor.slug)}`,
+  historyUrl: (sensor, hours) =>
+    `/api/history?node_id=${encodeURIComponent(sensor.node_id)}&hours=${hours}`,
+};
 
 const unitLabel = () => (unit === "F" ? "°F" : "°C");
 const convertTemp = (c) =>
@@ -21,8 +36,10 @@ const convertTemp = (c) =>
 const toDisplay = (c) => (c === null ? "—" : convertTemp(c).toFixed(1));
 const fmtTime = (ts) =>
   new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-const isStale = (s) =>
-  !s.ts || Date.now() - new Date(s.ts).getTime() > STALE_MS;
+const isStale = (s) => {
+  const ts = isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts;
+  return !ts || Date.now() - new Date(ts).getTime() > STALE_MS;
+};
 
 function fmtAge(ts) {
   if (!ts) return "never";
@@ -109,7 +126,7 @@ function humidityRow(s) {
 // forward; the gateway can install any different version, including a
 // downgrade to a known-good binary (issue #57).
 function updateTarget(s, data) {
-  if (isEcobee(s) || !s.fw_version) return null; // ecobee nodes have no ESP32 firmware
+  if (isEcobee(s) || isLaCrosse(s) || !s.fw_version) return null;
   const latest =
     s.node_id === "indoor0"
       ? data.latest_gateway_fw_version
@@ -145,7 +162,9 @@ function sensorState(s, data) {
 function metaLine(s, data) {
   const parts = [s.node_id];
   if (s.node_id === "indoor0") parts.push("gateway");
-  if (isEcobee(s)) {
+  if (isLaCrosse(s)) {
+    parts.push(lacrosseSensorText(s));
+  } else if (isEcobee(s)) {
     parts.push(s.sensor_type || "ecobee");
     if (batteryText(s)) parts.push(batteryText(s));
   } else {
@@ -169,8 +188,8 @@ function nodeRow(s, data) {
             <div class="node-name"></div>
             <div class="node-meta"></div>
         </div>
-        <div class="node-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
-        <div class="node-seen">${fmtAge(s.ts)}</div>
+        <div class="node-temp">${isLaCrosse(s) ? lacrossePrimaryText(s) : toDisplay(s.temp_c) + " " + unitLabel()}</div>
+        <div class="node-seen">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</div>
         <button class="btn-ghost">⚙ Settings</button>`;
   row.querySelector(".node-name").textContent = s.display_name;
   row.querySelector(".node-meta").textContent = metaLine(s, data);
@@ -194,13 +213,19 @@ function nodeCard(s, data) {
         ? "Zone 2"
         : "—";
   const identity = s.node_id + (s.node_id === "indoor0" ? " · gateway" : "");
-  const hardwareRows = isEcobee(s)
-    ? `<div class="row"><span class="label">Sensor</span>
-          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+  const hardwareRows = isLaCrosse(s)
+    ? `${lacrosseCardRows(s)}
+      <div class="row"><span class="label">Sensor</span>
+          <span class="val">${escapeHtml(lacrosseSensorText(s))}</span></div>
+      <div class="row"><span class="label">Zone</span>
+          <span class="val">${zone}</span></div>`
+    : isEcobee(s)
+      ? `<div class="row"><span class="label">Sensor</span>
+                <span class="val">${s.sensor_type || "ecobee"}</span></div>
       ${batteryRow(s)}
       <div class="row"><span class="label">Zone</span>
           <span class="val">${zone}</span></div>`
-    : `<div class="row"><span class="label">Dew point</span>
+      : `<div class="row"><span class="label">Dew point</span>
           <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
       <div class="row"><span class="label">Battery</span>
           <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
@@ -214,15 +239,19 @@ function nodeCard(s, data) {
           <h2></h2>
       </div>
       <div class="node-meta">${identity}</div>
-      <div class="big-temp">${toDisplay(s.temp_c)} ${unitLabel()}</div>
+      <div class="big-temp">${isLaCrosse(s) ? lacrossePrimaryText(s) : toDisplay(s.temp_c) + " " + unitLabel()}</div>
       ${suspect ? `<div class="suspect"><strong>Suspect sensor:</strong> ${convertReason(suspect)}</div>` : ""}
       ${stuck ? `<div class="suspect"><strong>Sensor stuck:</strong> no reading for ${stuck}</div>` : ""}
-      ${humidityRow(s)}
+      ${isLaCrosse(s) ? "" : humidityRow(s)}
       ${hardwareRows}
-      <div class="row"><span class="label">Temp offset</span>
-          <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>
+      ${
+        isLaCrosse(s) && !s.fields.includes("temp_c")
+          ? ""
+          : `<div class="row"><span class="label">Temp offset</span>
+          <span class="val">${offset.toFixed(1)} ${unitLabel()}</span></div>`
+      }
       <div class="row"><span class="label">Last seen</span>
-          <span class="val">${fmtAge(s.ts)}</span></div>`;
+          <span class="val">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</span></div>`;
   card.querySelector("h2").textContent = s.display_name;
   card.addEventListener("click", () => openNodeModal(s));
   return card;
@@ -561,12 +590,18 @@ function renderStatus(data) {
   });
   renderAlerts(data);
   renderHealth(data);
+  // Health above stays Current-only; display cloud cards by place.
+  const displaySensors = [
+    ...(data.sensors || []),
+    ...(data.lacrosse_sensors || []),
+  ];
+  visibleGraphSensors = [];
   for (const type of ["indoor", "outdoor", "other"]) {
     const rowsEl = document.getElementById("rows-" + type);
     const cardsEl = document.getElementById("cards-" + type);
     rowsEl.innerHTML = "";
     cardsEl.innerHTML = "";
-    (data.sensors || [])
+    const ordered = displaySensors
       .filter((s) =>
         type === "other"
           ? !["indoor", "outdoor"].includes(s.type)
@@ -576,20 +611,36 @@ function renderStatus(data) {
         (a, b) =>
           isStale(a) - isStale(b) ||
           a.display_name.localeCompare(b.display_name),
-      )
-      .forEach((s) => {
-        rowsEl.appendChild(nodeRow(s, data));
-        cardsEl.appendChild(nodeCard(s, data));
-      });
+      );
+    ordered.forEach((s) => {
+      rowsEl.appendChild(nodeRow(s, data));
+      cardsEl.appendChild(nodeCard(s, data));
+    });
+    visibleGraphSensors.push(...ordered);
   }
-  document.getElementById("otherSection").hidden = !(data.sensors || []).some(
+  document.getElementById("otherSection").hidden = !displaySensors.some(
     (s) => !["indoor", "outdoor"].includes(s.type),
   );
   renderNewDevices(data);
   if (modalSensor) {
-    const fresh = (data.sensors || []).find((s) => s.slug === modalSensor.slug);
-    if (fresh) fillModalInfo(fresh);
+    const fresh = displaySensors.find(
+      (s) =>
+        s.slug === modalSensor.slug &&
+        isLaCrosse(s) === isLaCrosse(modalSensor),
+    );
+    if (fresh) {
+      // Status refreshes update card/settings info without
+      // disturbing an open or loading graph.
+      if (modalSensor.history_metrics_by_range)
+        applyGraphAvailability(fresh, {
+          history_metrics: modalSensor.history_metrics,
+          history_metrics_by_range: modalSensor.history_metrics_by_range,
+        });
+      fillModalInfo(fresh);
+    }
   }
+  // Health/cards are rendered; graph preload starts after paint.
+  queueGraphPreload(visibleGraphSensors, graphOptions);
 }
 
 async function loadStatus() {
@@ -647,11 +698,15 @@ function fillModalInfo(s) {
   } else fwHtml = s.fw_version + (isGateway ? " (gateway)" : " — up to date");
 
   const dew = dewPointC(s.temp_c, s.humidity);
-  const hardwareRows = isEcobee(s)
+  const hardwareRows = isLaCrosse(s)
     ? `<div class="row"><span class="label">Sensor</span>
-          <span class="val">${s.sensor_type || "ecobee"}</span></div>
+        <span class="val">${escapeHtml(lacrosseSensorText(s))}</span></div>
+    ${lacrosseDetailRows(s)}`
+    : isEcobee(s)
+      ? `<div class="row"><span class="label">Sensor</span>
+              <span class="val">${s.sensor_type || "ecobee"}</span></div>
       ${batteryRow(s)}`
-    : `<div class="row"><span class="label">Dew point</span>
+      : `<div class="row"><span class="label">Dew point</span>
           <span class="val">${dew === null ? "—" : toDisplay(dew) + " " + unitLabel()}</span></div>
       <div class="row"><span class="label">Battery</span>
           <span class="val">${s.batt_v === null ? "—" : s.batt_v.toFixed(2) + " V"}</span></div>
@@ -659,17 +714,36 @@ function fillModalInfo(s) {
           <span class="val">${fwHtml}</span></div>`;
 
   document.getElementById("modalInfo").innerHTML = `
-      <div class="row"><span class="label">${isEcobee(s) ? "ID" : "MAC"}</span>
+      <div class="row"><span class="label">${isEcobee(s) || isLaCrosse(s) ? "ID" : "MAC"}</span>
           <span class="val">${s.device_mac || "—"}</span></div>
       <div class="row"><span class="label">Node</span>
           <span class="val">${s.device_name || s.node_id}</span></div>
-      ${humidityRow(s)}
+      ${isLaCrosse(s) ? "" : humidityRow(s)}
       ${hardwareRows}
       <div class="row"><span class="label">Last seen</span>
-          <span class="val">${fmtAge(s.ts)}</span></div>`;
-  document.getElementById("fieldDisplayNumberRow").hidden = isEcobee(s);
-  document.getElementById("fieldIntervalRow").hidden = isEcobee(s);
-  document.getElementById("firmwareNote").hidden = isEcobee(s);
+          <span class="val">${fmtAge(isLaCrosse(s) ? lacrossePrimaryTs(s) : s.ts)}</span></div>`;
+  document.getElementById("fieldDisplayNumberRow").hidden =
+    isEcobee(s) || isLaCrosse(s);
+  document.getElementById("fieldIntervalRow").hidden =
+    isEcobee(s) || isLaCrosse(s);
+  document.getElementById("firmwareNote").hidden = isEcobee(s) || isLaCrosse(s);
+  document.getElementById("fieldOffsetRow").hidden =
+    isLaCrosse(s) && !s.fields.includes("temp_c");
+  // Show Graph is normally known from background preload. If
+  // this card was opened first, keep the row's reserved height
+  // and fill the button in when availability arrives. No graph
+  // information in the last 30 days means no button at all.
+  cachedGraphAvailability(s);
+  const graphBtn = document.getElementById("modalGraphBtn");
+  const graphStatus = document.getElementById("modalGraphStatus");
+  if (!s.history_metrics_by_range) {
+    graphBtn.hidden = true;
+    graphStatus.textContent = "";
+  } else {
+    graphBtn.hidden = !sensorHistoryMetrics(s, 720).length;
+    graphStatus.textContent = "";
+  }
+
   const updateBtn = document.getElementById("modalUpdate");
 
   if (updateBtn) {
@@ -694,54 +768,160 @@ async function openNodeModal(s) {
   ).toFixed(1);
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
+  cachedGraphAvailability(s);
+  modalHours = s.history_metrics_by_range
+    ? sensorInitialHistoryHours(s, true)
+    : 24;
   fillModalInfo(s);
+  modalRows = null;
+  modalMetric = sensorDefaultMetric(s, null, true, null, modalHours);
   document.getElementById("nodeModal").hidden = false;
   document.getElementById("modalGraph").hidden = true;
-  const graphBtn = document.getElementById("modalGraphBtn");
-  graphBtn.textContent = "Show 24h graph";
+  updateModalGraphLabels(false);
   if (modalChart) {
     modalChart.destroy();
     modalChart = null;
   }
+  if (!s.history_metrics_by_range) {
+    // Opening jumps the preload queue without blocking settings.
+    loadGraphAvailability(s, graphOptions, true)
+      .then(() => {
+        if (!sameGraphSensor(modalSensor, s)) return;
+        applyGraphAvailability(modalSensor, {
+          history_metrics: s.history_metrics,
+          history_metrics_by_range: s.history_metrics_by_range,
+        });
+        modalHours = sensorInitialHistoryHours(modalSensor, true);
+        modalMetric = sensorDefaultMetric(
+          modalSensor,
+          null,
+          true,
+          modalMetric,
+          modalHours,
+        );
+        fillModalInfo(modalSensor);
+        updateModalGraphLabels(!document.getElementById("modalGraph").hidden);
+        if (sensorHistoryMetrics(modalSensor, modalHours).length) {
+          loadGraphHistory(modalSensor, modalHours, graphOptions, true)
+            .then(() =>
+              preloadSensorGraphRanges(modalSensor, graphOptions, modalHours),
+            )
+            .catch(console.error);
+        }
+      })
+      .catch((error) => {
+        console.error(error);
+        if (sameGraphSensor(modalSensor, s))
+          document.getElementById("modalGraphStatus").textContent =
+            "Could not load graph availability.";
+      });
+  } else if (sensorHistoryMetrics(s, modalHours).length) {
+    // Modal opened with availability already cached: default
+    // history first, then the other ranges in background.
+    loadGraphHistory(s, modalHours, graphOptions, true)
+      .then(() => preloadSensorGraphRanges(s, graphOptions, modalHours))
+      .catch(console.error);
+  }
+}
+
+function updateModalGraphLabels(graphVisible) {
+  const range = historyRange(modalHours);
+  document.getElementById("modalGraphBtn").textContent = graphVisible
+    ? "Hide Graph"
+    : "Show Graph";
+  if (modalSensor)
+    document.getElementById("modalTitle").textContent =
+      modalSensor.display_name +
+      " settings" +
+      (graphVisible ? ` — ${range.title}` : "");
+}
+
+function renderModalChart() {
+  if (!modalSensor || !modalRows) return;
+  const toggle = document.getElementById("modalMetricToggle");
+  const rangeToggle = document.getElementById("modalRangeToggle");
+  const empty = document.getElementById("modalGraphEmpty");
+  const canvas = document.getElementById("modalChart");
+  if (modalChart) {
+    modalChart.destroy();
+    modalChart = null;
+  }
+  const fields = sensorMetricFields(modalSensor, modalRows, true, modalHours);
+  if (!fields.includes(modalMetric))
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      modalRows,
+      true,
+      modalMetric,
+      modalHours,
+    );
+  toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
+  toggle.hidden = !fields.length;
+  toggle.setAttribute("aria-busy", "false");
+  rangeToggle.innerHTML = sensorRangeButtons(modalHours);
+  rangeToggle.hidden = false;
+  empty.textContent = `No readings in the ${historyRange(modalHours).title} yet.`;
+  empty.hidden = fields.length > 0;
+  canvas.hidden = !fields.length;
+  if (fields.length)
+    modalChart = renderSensorChart(
+      "modalChart",
+      modalSensor,
+      modalRows,
+      modalMetric,
+      modalHours,
+    );
+}
+
+function showModalGraphStatus(message, keepMetricToggle = false) {
+  const empty = document.getElementById("modalGraphEmpty");
+  empty.textContent = message;
+  empty.hidden = false;
+  document.getElementById("modalChart").hidden = true;
+  const metricToggle = document.getElementById("modalMetricToggle");
+  // Range changes keep the metric row in place (disabled while
+  // loading) instead of collapsing it until the graph returns.
+  metricToggle.hidden = !keepMetricToggle || !metricToggle.innerHTML;
+  metricToggle.setAttribute("aria-busy", keepMetricToggle ? "true" : "false");
+  const rangeToggle = document.getElementById("modalRangeToggle");
+  rangeToggle.innerHTML = sensorRangeButtons(modalHours);
+  rangeToggle.hidden = false;
 }
 
 async function loadModalChart(s) {
-  const rows = await (
-    await fetch(`/api/history?node_id=${s.node_id}&hours=24`)
-  ).json();
-  if (modalChart) modalChart.destroy();
-  Chart.defaults.color = "#94a3b8";
-  Chart.defaults.borderColor = "#334155";
-  modalChart = new Chart(document.getElementById("modalChart"), {
-    type: "line",
-    data: {
-      labels: rows.map((r) => fmtTime(r.ts)),
-      datasets: [
-        {
-          label: s.display_name + " " + unitLabel(),
-          data: rows.map((r) => convertTemp(r.temp_c)),
-          borderColor: s.type === "indoor" ? "#38bdf8" : "#f59e0b",
-          backgroundColor:
-            s.type === "indoor"
-              ? "rgba(56,189,248,0.12)"
-              : "rgba(245,158,11,0.10)",
-          fill: true,
-          tension: 0.35,
-          pointRadius: 0,
-          borderWidth: 2,
-          spanGaps: true,
-        },
-      ],
-    },
-    options: {
-      responsive: true,
-      interaction: { mode: "index", intersect: false },
-      scales: {
-        x: { ticks: { maxTicksLimit: 8 } },
-        y: { title: { display: true, text: unitLabel() } },
-      },
-    },
-  });
+  const request = ++modalGraphRequest;
+  const hours = modalHours;
+  const keepMetricToggle = Boolean(modalChart || modalRows);
+  modalRows = null;
+  showModalGraphStatus("Loading graph…", keepMetricToggle);
+  try {
+    await loadGraphAvailability(s, graphOptions, true);
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, s))
+      return;
+    applyGraphAvailability(modalSensor, {
+      history_metrics: s.history_metrics,
+      history_metrics_by_range: s.history_metrics_by_range,
+    });
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      null,
+      true,
+      modalMetric,
+      hours,
+    );
+    const rows = await loadGraphHistory(s, hours, graphOptions, true);
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, s))
+      return;
+    modalRows = rows;
+    renderModalChart();
+    preloadSensorGraphRanges(modalSensor, graphOptions, hours).catch(
+      console.error,
+    );
+  } catch (error) {
+    console.error(error);
+    if (request === modalGraphRequest && sameGraphSensor(modalSensor, s))
+      showModalGraphStatus("Could not load graph.", keepMetricToggle);
+  }
 }
 
 document
@@ -750,13 +930,42 @@ document
     const graphEl = document.getElementById("modalGraph");
     const hidden = graphEl.hidden;
     graphEl.hidden = !hidden;
-    e.target.textContent = hidden ? "Hide 24h graph" : "Show 24h graph";
-    if (hidden && modalSensor && !modalChart) await loadModalChart(modalSensor);
+    updateModalGraphLabels(hidden);
+    if (hidden && modalSensor) {
+      const cached = cachedGraphHistory(modalSensor, modalHours);
+      if (cached && !modalRows) {
+        modalRows = cached;
+        renderModalChart();
+      } else if (!modalRows) {
+        await loadModalChart(modalSensor);
+      }
+    }
   });
+
+document
+  .getElementById("modalRangeToggle")
+  .addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn || !modalSensor) return;
+    modalHours = Number(btn.dataset.hours);
+    updateModalGraphLabels(true);
+    await loadModalChart(modalSensor);
+  });
+
+document.getElementById("modalMetricToggle").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || !modalSensor) return;
+  modalMetric = btn.dataset.metric;
+  renderModalChart();
+});
 
 function closeNodeModal() {
   document.getElementById("nodeModal").hidden = true;
   modalSensor = null;
+  modalRows = null;
+  modalMetric = null;
+  modalGraphRequest++;
+  modalHours = 24;
 }
 
 async function requestUpdate(s) {
@@ -823,10 +1032,12 @@ function waitForOta(nodeId, targetVersion) {
   }, 10 * 1000);
 }
 
-async function removeDevice(mac, label, btn, ecobee = false) {
-  const question = ecobee
-    ? `Remove ${label} from the dashboard? Its history stays, polling will not recreate its card, and thermostat status still updates.`
-    : `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`;
+async function removeDevice(mac, label, btn, ecobee = false, lacrosse = false) {
+  const question = lacrosse
+    ? `Remove ${label} from the dashboard? Its history stays, and polling will not recreate its card.`
+    : ecobee
+      ? `Remove ${label} from the dashboard? Its history stays, polling will not recreate its card, and thermostat status still updates.`
+      : `Remove ${label} from the dashboard and LED tracking? Its readings stay logged, and it comes back unassigned if it reports again.`;
   if (!confirm(question)) return;
   if (btn) btn.disabled = true;
   try {
@@ -863,6 +1074,8 @@ document.getElementById("unitSwitch").addEventListener("change", (e) => {
   localStorage.setItem("homeclimate-unit", unit);
   applyUnitUI();
   if (lastStatus) renderStatus(lastStatus);
+  if (modalSensor && modalRows && !document.getElementById("modalGraph").hidden)
+    renderModalChart();
 });
 
 document.getElementById("nodeViewToggle").addEventListener("click", (e) => {
@@ -946,7 +1159,7 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
         zone_role: document.getElementById("fieldZone").value || null,
         temp_offset_c: unit === "F" ? (offsetShown * 5) / 9 : offsetShown,
         display_number:
-          isEcobee(modalSensor) || numberRaw === ""
+          isEcobee(modalSensor) || isLaCrosse(modalSensor) || numberRaw === ""
             ? null
             : parseInt(numberRaw, 10),
       }),
@@ -964,9 +1177,10 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
 
 document.getElementById("modalForget").addEventListener("click", async (e) => {
   if (!modalSensor) return;
-  const question = isEcobee(modalSensor)
-    ? `Forget ${modalSensor.display_name} entirely? Its history stays, and the next poll recreates it at its own location.`
-    : `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`;
+  const question =
+    isEcobee(modalSensor) || isLaCrosse(modalSensor)
+      ? `Forget ${modalSensor.display_name} entirely? Its history stays, and the next poll recreates it at its own location.`
+      : `Forget ${modalSensor.display_name} entirely? Its identity is deleted; readings stay logged, and if it reports again it comes back as a brand-new unassigned device.`;
   if (!confirm(question)) return;
   e.target.disabled = true;
   try {
@@ -991,6 +1205,7 @@ document.getElementById("modalRemove").addEventListener("click", (e) => {
       modalSensor.display_name,
       e.target,
       isEcobee(modalSensor),
+      isLaCrosse(modalSensor),
     );
   }
 });
@@ -998,6 +1213,7 @@ document.getElementById("modalRemove").addEventListener("click", (e) => {
 document
   .getElementById("assignClose")
   .addEventListener("click", closeAssignModal);
+
 document.getElementById("assignModal").addEventListener("click", (e) => {
   if (e.target.id === "assignModal") closeAssignModal();
 });
@@ -1037,9 +1253,11 @@ document.getElementById("assignForm").addEventListener("submit", async (e) => {
 document.getElementById("exportBtn").addEventListener("click", () => {
   document.getElementById("exportModal").hidden = false;
 });
+
 document.getElementById("exportClose").addEventListener("click", () => {
   document.getElementById("exportModal").hidden = true;
 });
+
 document.getElementById("exportModal").addEventListener("click", (e) => {
   if (e.target.id === "exportModal") e.target.hidden = true;
 });

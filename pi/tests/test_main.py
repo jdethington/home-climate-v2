@@ -4,13 +4,15 @@ import json
 from datetime import datetime, timedelta, timezone
 import queue
 import threading
+from pathlib import Path
 
 import main
 from database import Database
 from ecobee import EcobeeReading, RemoteSensor
+from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
 from nws_forecast import Forecast, ForecastPeriod
 from recommendation import Recommender, SuspectDetector, dew_point
-from seasonal import SeasonalSettings, fahrenheit_c
+from seasonal import Decision, SeasonalSettings, fahrenheit_c
 
 
 class FakeMsg:
@@ -267,10 +269,16 @@ def test_ecobee_wakeup_recalculates_in_callback(tmp_path, monkeypatch):
         "last_suspects": {}, "ntfy": {"enabled": False},
     }
     seen = []
+    def fake_evaluation(data, hidden):
+        seen.append(data["thermostats"])
+        return {
+            "decision": Decision("CLOSED", None, ["test"]),
+            "details": {},
+            "now": datetime.now(timezone.utc),
+        }
+    monkeypatch.setattr(main, "seasonal_evaluation", fake_evaluation)
     monkeypatch.setattr(
-        main, "seasonal_recommendation",
-        lambda data, hidden: (seen.append(data["thermostats"])
-                              or ("CLOSED", ["test"], {})))
+        main, "record_comparison_snapshots", lambda data, evaluation: 0)
     monkeypatch.setattr(main, "get_forecast_temp_c", lambda: None)
     published = []
 
@@ -282,5 +290,194 @@ def test_ecobee_wakeup_recalculates_in_callback(tmp_path, monkeypatch):
                     FakeMsg({}, topic=main.ECOBEE_READY_TOPIC))
     assert seen == [{"Home": "fresh"}]
     assert "homeclimate/recommendation" in published
+    userdata["db"].close()
+
+
+# --- La Crosse poller (issue #68, Module 2B) ---
+
+LACROSSE_ENVIRON = {"LACROSSE_VIEW_EMAIL": "fake@example.com",
+                    "LACROSSE_VIEW_PASSWORD": "fake-password"}
+
+
+def _lacrosse_sensors():
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    by_key = {x.key: x for x in SENSORS}
+    return (
+        LaCrosseSensor(by_key["jacob-desk"], "fake-private-desk",
+                       "Weather Station Display", ()),
+        LaCrosseSensor(by_key["backyard-fence"], "fake-private-fence",
+                       "LTV-WSDTH04", (
+                           LaCrosseReading(now, temp_c=20.0, humidity=27.0,
+                                           wind_speed_kmh=6.6),
+                           LaCrosseReading(now + timedelta(minutes=1),
+                                           wind_speed_kmh=7.2),
+                       )),
+    )
+
+
+def test_lacrosse_poll_stores_counts_and_overlap_once(tmp_path, capsys):
+    db = Database(str(tmp_path / "test.db"))
+    sensors = _lacrosse_sensors()
+    assert main.poll_lacrosse_once(db, reader=lambda: sensors) == 2
+    # The same overlapping 15-minute window inserts nothing twice.
+    assert main.poll_lacrosse_once(db, reader=lambda: sensors) == 0
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM devices WHERE mac LIKE 'lacrosse:%'"
+    ).fetchone()[0] == 2
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings WHERE node_id LIKE 'lacrosse-%'"
+    ).fetchone()[0] == 2
+    out = capsys.readouterr().out
+    assert "2 sensor(s), 2 reading(s), 2 new timestamp(s)" in out
+    assert "fake-private" not in out
+    db.close()
+
+
+def test_lacrosse_poll_unavailable_stores_nothing(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    assert main.poll_lacrosse_once(db, reader=lambda: None) is None
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM devices WHERE mac LIKE 'lacrosse:%'"
+    ).fetchone()[0] == 0
+    db.close()
+
+
+def test_lacrosse_poller_missing_credentials_disabled_once(tmp_path, capsys):
+    def never():
+        raise AssertionError("reader must not run without credentials")
+
+    path = tmp_path / "test.db"
+    main.lacrosse_poller(str(path), threading.Event(),
+                         reader=never, environ={})
+    assert capsys.readouterr().out == "lacrosse: disabled, credentials not set\n"
+    assert not path.exists()
+
+
+def test_lacrosse_poller_immediate_failure_then_recovery(tmp_path, monkeypatch):
+    # Store only: no recommendation, MQTT wake-up, or alert path.
+    monkeypatch.setattr(
+        main, "publish_recommendation",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("recommendation")))
+    calls = []
+
+    def reader():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("cloud down")
+        return _lacrosse_sensors()
+
+    class Stop:
+        def __init__(self):
+            self.waits = []
+
+        def is_set(self):
+            return len(self.waits) >= 2
+
+        def wait(self, seconds):
+            self.waits.append(seconds)
+
+    stop = Stop()
+    main.lacrosse_poller(str(tmp_path / "test.db"), stop, reader=reader,
+                         environ=LACROSSE_ENVIRON)
+    assert len(calls) == 2  # immediate first poll, failure kept the loop
+    assert len(stop.waits) == 2
+    assert all(290 < wait <= 300 for wait in stop.waits)
+    db = Database(str(tmp_path / "test.db"))
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM readings WHERE node_id LIKE 'lacrosse-%'"
+    ).fetchone()[0] == 2
+    db.close()
+
+
+def test_lacrosse_poller_is_started_without_a_client():
+    source = "".join(Path(main.__file__).read_text(encoding="utf-8").split())
+    assert "LACROSSE_POLL_SECONDS=300" in source
+    assert "target=lacrosse_poller" in source
+    assert 'args=(config["database"]["path"],stop_event)' in source
+
+
+def test_comparison_snapshot_uses_lacrosse_without_changing_official(
+        tmp_path):
+    userdata = seasonal_userdata(tmp_path, indoor_f=65, outdoor_f=65.5)
+    by_key = {x.key: x for x in SENSORS}
+    userdata["db"].record_lacrosse_sensors([
+        LaCrosseSensor(
+            by_key["kitchen-weather"], "fake-private-kitchen", "Fake",
+            (LaCrosseReading(
+                SEASONAL_NOW, temp_c=fahrenheit_c(65), humidity=30.0),)),
+        LaCrosseSensor(
+            by_key["backyard-fence"], "fake-private-fence", "Fake",
+            (LaCrosseReading(
+                SEASONAL_NOW, temp_c=fahrenheit_c(75), humidity=30.0,
+                wind_speed_kmh=100.0),)),
+        LaCrosseSensor(
+            by_key["backyard-rain"], "fake-private-rain", "Fake",
+            (LaCrosseReading(
+                SEASONAL_NOW, rain_value=99.0,
+                rain_unit="millimeters"),)),
+    ])
+    evaluation = main.seasonal_evaluation(
+        userdata, set(), now=SEASONAL_NOW,
+        forecast=seasonal_forecast())
+    # Current outdoor is only 0.5F warmer, below the open
+    # difference. Adding the fence makes candidate outdoor much
+    # warmer; wind and rain are not verdict inputs.
+    assert evaluation["decision"].state == "CLOSED"
+    assert main.record_comparison_snapshots(userdata, evaluation) == 1
+    assert main.record_comparison_snapshots(userdata, evaluation) == 0
+    snapshots = userdata["db"].get_comparison_snapshots(
+        "current-vs-lacrosse-v1")
+    assert len(snapshots) == 1
+    assert snapshots[0]["baseline_state"] == "CLOSED"
+    assert snapshots[0]["candidate_state"] == "OPEN"
+    assert snapshots[0]["baseline_outdoor_sensor_count"] == 1
+    assert snapshots[0]["candidate_outdoor_sensor_count"] == 2
+    assert "fake-private" not in str(snapshots)
+    # Snapshot work never writes the official verdict or flips.
+    assert userdata["db"].get_latest_recommendation() == ("CLOSED", [])
+    assert userdata["db"].conn.execute(
+        "SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    userdata["db"].close()
+
+
+def test_comparison_snapshot_failure_does_not_block_official_publish(
+        tmp_path, monkeypatch):
+    userdata = seasonal_userdata(tmp_path)
+    userdata.update({
+        "detector": SuspectDetector(),
+        "last_verdict": "CLOSED",
+        "last_suspects": {},
+        "ntfy": {"enabled": False},
+    })
+    def current_forecast(now):
+        return Forecast(
+            periods=tuple(
+                ForecastPeriod(
+                    now + timedelta(hours=index),
+                    now + timedelta(hours=index + 1),
+                    fahrenheit_c(45 if index == 0 else 65),
+                    fahrenheit_c(40),
+                    0.0,
+                )
+                for index in range(72)
+            ),
+            fetched_at=now,
+        )
+    monkeypatch.setattr(main, "get_forecast", current_forecast)
+    monkeypatch.setattr(main, "get_forecast_temp_c", lambda: None)
+    monkeypatch.setattr(
+        main, "record_comparison_snapshots",
+        lambda data, evaluation: (_ for _ in ()).throw(
+            RuntimeError("snapshot down")))
+    published = []
+
+    class Client:
+        def publish(self, topic, payload, retain=False):
+            published.append(topic)
+
+    verdict, _ = main.publish_recommendation(Client(), userdata)
+    assert verdict == "OPEN"
+    assert "homeclimate/recommendation" in published
+    assert userdata["db"].get_latest_recommendation()[0] == "OPEN"
     userdata["db"].close()
 

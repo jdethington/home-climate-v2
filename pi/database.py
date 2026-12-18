@@ -1,6 +1,7 @@
 """SQLite storage (issue #11): readings, events, latest_recommendation,
 nws_alerts, node_status, paired_devices, hidden_nodes, locations, devices,
-thermostat_status. WAL mode.
+thermostat_status, lacrosse_identities, comparison snapshots.
+WAL mode.
 
 The database file itself is gitignored (*.db in .gitignore) — only the
 schema (this file) lives in the repo. Timestamps are stamped here at
@@ -8,10 +9,11 @@ ingestion, in UTC ISO format: never trust a deep-sleep node's clock
 (the nodes do not even send one).
 """
 
+import json
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-import json
 
 # Seed data for migration 7 (#63). The five locations (D5) and the
 # gateway device. The three ESP-NOW node devices are NOT seeded here —
@@ -32,7 +34,9 @@ LOCATIONS_SEED = [
 # order.
 EXPORT_COLUMNS = {
     "raw": ["ts", "node_id", "location", "temp_c", "humidity",
-            "batt_v", "fw_version", "battery_percent"],
+            "batt_v", "fw_version", "battery_percent",
+            "pressure_mbar", "wind_speed_kmh", "wind_heading_deg",
+            "rain_value", "rain_unit"],
     "hourly": ["hour", "location", "temp_avg", "temp_min", "temp_max",
                "humidity_avg", "sample_count"],
     "daily": ["date", "location", "temp_avg", "temp_high", "temp_low",
@@ -63,6 +67,10 @@ GATEWAY_MAC = "04:B2:47:97:E4:34"
 # the zone of the thermostat it is paired with (issue #65); this is
 # only the first-sight default, so a later dashboard change stands.
 ECOBEE_ZONES = {"Home": "zone1", "Hall": "zone2"}
+
+# Individual-sensor graph ranges (#68, Module 3C): hours -> bucket
+# width in seconds. The counts are exact: 144, 168, and 120.
+HISTORY_BUCKET_SECONDS = {24: 600, 168: 3600, 720: 21600}
 
 # Editable system settings (issue #60 Phase 3): dotted key ->
 # default. Seeded from config.yaml, stored as JSON, applied live.
@@ -190,6 +198,39 @@ def _migrate_10(conn):
     cols = [r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()]
     if "temp_offset_c" not in cols:
         conn.execute("ALTER TABLE devices ADD COLUMN temp_offset_c REAL")
+
+def _migrate_17(conn):
+    # La Crosse weather fields (issue #68). They live on the ordinary
+    # reading row so history and raw export keep one timestamped
+    # record per sensor, including partial-field timestamps and rain
+    # rows with no temperature. Rain keeps the cloud's raw value and
+    # reported unit; its unit was still unproved when this was built.
+    # A function migration, so a partial run can be repeated safely.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(readings)")}
+    for name, kind in (("pressure_mbar", "REAL"),
+                       ("wind_speed_kmh", "REAL"),
+                       ("wind_heading_deg", "REAL"),
+                       ("rain_value", "REAL"),
+                       ("rain_unit", "TEXT")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE readings ADD COLUMN {name} {kind}")
+    # Private cloud identity, deliberately apart from devices:
+    # devices.mac is returned by admin getters, so La Crosse devices
+    # use synthetic lacrosse:<key> IDs there. No getter, export, or
+    # log selects this table.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS lacrosse_identities (
+            sensor_key TEXT PRIMARY KEY,
+            cloud_device_id TEXT NOT NULL UNIQUE
+        )"""
+    )
+    # Overlapping cloud polls must not duplicate a timestamp.
+    # Partial, because old ESP32 history is not promised unique.
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_lacrosse_ts
+            ON readings (device_id, ts)
+            WHERE device_id LIKE 'lacrosse:%'"""
+    )
 
 # Migrations run in order on every startup; each one only runs if the
 # stored version is below its number, so re-running is safe.
@@ -363,12 +404,82 @@ MIGRATIONS = {
             humidity REAL
         )""",
     ],
+
     16: [
         # Ecobee remotes report battery percentage, not voltage
         # (issue #65). Keep it out of batt_v so ESP32 voltage and
         # HomeKit percentage can never be averaged or displayed as
         # the same measurement.
         "ALTER TABLE readings ADD COLUMN battery_percent REAL",
+    ],
+
+    17: _migrate_17,
+
+    18: [
+        # Hybrid dashboard loading (#68, Module 3D): latest-card
+        # lookups must not scan a device's or location's history
+        # when it moved, was unassigned, or has no legacy rows.
+        """CREATE INDEX IF NOT EXISTS
+            idx_readings_device_location_ts
+            ON readings (device_id, location_id, ts)""",
+        """CREATE INDEX IF NOT EXISTS
+            idx_readings_legacy_location_ts
+            ON readings (location_id, ts)
+            WHERE device_id IS NULL""",
+    ],
+
+    19: [
+        # Reusable recommendation comparisons (#68, Module 4).
+        # Definitions are code-owned; this table preserves their
+        # labels beside history. Changed rules get a new ID, so
+        # an existing ID is never redefined by a later release.
+        """CREATE TABLE IF NOT EXISTS comparison_definitions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            baseline_label TEXT NOT NULL,
+            candidate_label TEXT NOT NULL,
+            candidate_kind TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        # One row per comparison per five-minute bucket. Reasons
+        # and averages are stored, not recomputed, because the
+        # Comparisons page must explain disagreements as they
+        # were judged then, even after settings change.
+        """CREATE TABLE IF NOT EXISTS comparison_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comparison_id TEXT NOT NULL
+                REFERENCES comparison_definitions(id),
+            ts TEXT NOT NULL,
+            bucket_ts TEXT NOT NULL,
+            season TEXT,
+            baseline_state TEXT NOT NULL,
+            baseline_direction TEXT,
+            baseline_reasons TEXT NOT NULL,
+            candidate_state TEXT NOT NULL,
+            candidate_direction TEXT,
+            candidate_reasons TEXT NOT NULL,
+            baseline_indoor_temp_c REAL,
+            baseline_indoor_humidity REAL,
+            baseline_indoor_dewpoint_c REAL,
+            baseline_indoor_sensor_count INTEGER NOT NULL,
+            baseline_outdoor_temp_c REAL,
+            baseline_outdoor_humidity REAL,
+            baseline_outdoor_dewpoint_c REAL,
+            baseline_outdoor_sensor_count INTEGER NOT NULL,
+            candidate_indoor_temp_c REAL,
+            candidate_indoor_humidity REAL,
+            candidate_indoor_dewpoint_c REAL,
+            candidate_indoor_sensor_count INTEGER NOT NULL,
+            candidate_outdoor_temp_c REAL,
+            candidate_outdoor_humidity REAL,
+            candidate_outdoor_dewpoint_c REAL,
+            candidate_outdoor_sensor_count INTEGER NOT NULL,
+            UNIQUE (comparison_id, bucket_ts)
+        )""",
+        """CREATE INDEX IF NOT EXISTS
+            idx_comparison_snapshots_id_ts
+            ON comparison_snapshots (comparison_id, ts)""",
     ],
 
 }
@@ -497,6 +608,181 @@ class Database:
             return "CLOSED", []
         return row[0], json.loads(row[1])
 
+    def ensure_comparison_definition(self, definition):
+        """Store a code-owned comparison definition once (#68).
+
+        INSERT OR IGNORE is intentional: changing the rules or
+        labels under an existing ID would rewrite history's
+        meaning. Changed rules must use a new comparison ID.
+        """
+        self.conn.execute(
+            """INSERT OR IGNORE INTO comparison_definitions
+                (id, title, description, baseline_label,
+                candidate_label, candidate_kind, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                definition.id,
+                definition.title,
+                definition.description,
+                definition.baseline_label,
+                definition.candidate_label,
+                definition.candidate_kind,
+                _now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def record_comparison_snapshot(self, definition, result, ts, season):
+        """Store one five-minute comparison snapshot (#68).
+
+        ``ts`` is the actual judgment time; ``bucket_ts`` is its
+        five-minute floor. The unique bucket makes repeated
+        publishes in one bucket harmless. Returns True only when
+        a row was inserted. This never writes the official
+        recommendation, events, or alerts.
+        """
+        self.ensure_comparison_definition(definition)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        ts = ts.astimezone(timezone.utc)
+        bucket = ts.replace(
+            minute=(ts.minute // 5) * 5, second=0, microsecond=0)
+
+        def zone_values(zone):
+            if zone is None:
+                return (None, None, None, 0)
+            return (
+                zone.temp_c,
+                zone.humidity,
+                zone.dewpoint_c,
+                zone.sensor_count,
+            )
+
+        values = (
+            definition.id,
+            _utc_iso(ts),
+            _utc_iso(bucket),
+            season,
+            result.baseline.state,
+            result.baseline.direction,
+            json.dumps(result.baseline.reasons),
+            result.candidate.state,
+            result.candidate.direction,
+            json.dumps(result.candidate.reasons),
+            *zone_values(result.baseline_indoor),
+            *zone_values(result.baseline_outdoor),
+            *zone_values(result.candidate_indoor),
+            *zone_values(result.candidate_outdoor),
+        )
+        cur = self.conn.execute(
+            """INSERT OR IGNORE INTO comparison_snapshots (
+                    comparison_id, ts, bucket_ts, season,
+                    baseline_state, baseline_direction, baseline_reasons,
+                    candidate_state, candidate_direction, candidate_reasons,
+                    baseline_indoor_temp_c, baseline_indoor_humidity,
+                    baseline_indoor_dewpoint_c,
+                    baseline_indoor_sensor_count,
+                    baseline_outdoor_temp_c, baseline_outdoor_humidity,
+                    baseline_outdoor_dewpoint_c,
+                    baseline_outdoor_sensor_count,
+                    candidate_indoor_temp_c, candidate_indoor_humidity,
+                    candidate_indoor_dewpoint_c,
+                    candidate_indoor_sensor_count,
+                    candidate_outdoor_temp_c, candidate_outdoor_humidity,
+                    candidate_outdoor_dewpoint_c,
+                    candidate_outdoor_sensor_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?)""",
+            values,
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def get_comparison_definitions(self):
+        """Stored comparison definitions, oldest first (#68)."""
+        rows = self.conn.execute(
+            """SELECT id, title, description, baseline_label,
+                    candidate_label, candidate_kind, created_at
+                FROM comparison_definitions
+                ORDER BY created_at, id"""
+        ).fetchall()
+        keys = (
+            "id", "title", "description", "baseline_label",
+            "candidate_label", "candidate_kind", "created_at",
+        )
+        return [dict(zip(keys, row)) for row in rows]
+
+    def get_comparison_snapshots(
+            self, comparison_id, since=None, until=None, limit=10000):
+        """Snapshots for the future Comparisons page (#68).
+
+        Bounded by ``limit`` so a page request cannot scan years
+        of five-minute rows by accident. Reasons return as lists;
+        every other field keeps its column name.
+        """
+        clauses = ["comparison_id = ?"]
+        params = [comparison_id]
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(_utc_iso(since))
+        if until is not None:
+            clauses.append("ts <= ?")
+            params.append(_utc_iso(until))
+        params.append(max(1, int(limit)))
+        cur = self.conn.execute(
+            f"""SELECT * FROM comparison_snapshots
+                WHERE {' AND '.join(clauses)}
+                ORDER BY ts LIMIT ?""",
+            params,
+        )
+        keys = [column[0] for column in cur.description]
+        snapshots = []
+        for row in cur.fetchall():
+            snapshot = dict(zip(keys, row))
+            for field in ("baseline_reasons", "candidate_reasons"):
+                try:
+                    snapshot[field] = json.loads(snapshot[field])
+                except (TypeError, ValueError):
+                    snapshot[field] = []
+            snapshots.append(snapshot)
+        return snapshots
+
+    def get_latest_comparison_snapshot(self, comparison_id):
+        """Newest snapshot for one comparison, or None (#68)."""
+        cur = self.conn.execute(
+            """SELECT * FROM comparison_snapshots
+                WHERE comparison_id = ?
+                ORDER BY bucket_ts DESC, ts DESC LIMIT 1""",
+            (comparison_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        keys = [column[0] for column in cur.description]
+        snapshot = dict(zip(keys, row))
+        for field in ("baseline_reasons", "candidate_reasons"):
+            try:
+                snapshot[field] = json.loads(snapshot[field])
+            except (TypeError, ValueError):
+                snapshot[field] = []
+        return snapshot
+
+    def prune_comparison_snapshots(self, years=5):
+        """Delete comparison snapshots older than ``years`` (#68).
+
+        Five-minute snapshots are small, but not free: about
+        105,000 rows per comparison per year. Five years matches
+        raw-reading retention; definitions stay forever.
+        """
+        cur = self.conn.execute(
+            """DELETE FROM comparison_snapshots
+                WHERE datetime(ts) < datetime('now', ?)""",
+            (f"-{years} years",),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
     def set_nws_alerts(self, alerts):
         self.conn.execute("DELETE FROM nws_alerts")
         self.conn.executemany(
@@ -559,9 +845,16 @@ class Database:
         self.conn.commit()
 
     def get_last_seen(self):
-        """Latest reading timestamp per node: {node_id: ts}."""
+        """Latest reading timestamp per health-checked node.
+
+        La Crosse is excluded (issue #68): its only health consumer
+        would otherwise turn a vendor-cloud outage, the long-stale
+        desk display, or rain rows with no temperature into silence
+        and Not a Number (NaN) alerts. Ecobee silence checks stay.
+        """
         rows = self.conn.execute(
-            "SELECT node_id, MAX(ts) FROM readings GROUP BY node_id"
+            """SELECT node_id, MAX(ts) FROM readings
+                WHERE node_id NOT LIKE 'lacrosse-%' GROUP BY node_id"""
         ).fetchall()
         return {node_id: ts for node_id, ts in rows}
 
@@ -576,7 +869,8 @@ class Database:
         row = self.conn.execute(
             """SELECT COUNT(*) FROM (
                 SELECT temp_c FROM readings
-                WHERE node_id = ? ORDER BY ts DESC LIMIT ?
+                WHERE node_id = ? AND node_id NOT LIKE 'lacrosse-%'
+                ORDER BY ts DESC LIMIT ?
             ) WHERE temp_c IS NULL""",
             (node_id, streak),
         ).fetchone()
@@ -592,22 +886,221 @@ class Database:
         ).fetchone()
         return row[0] if row else None
 
+    def get_history_metrics(self, location_id, fields, hours=24,
+                            node_prefix=None):
+        """Which of `fields` have a non-null value in the window.
+
+        The dashboard uses this to offer only graph metrics that
+        actually have points, and to hide the admin graph button
+        when a sensor has no graph information at all. A stale
+        sensor can still have history, so latest-value freshness
+        is not a substitute. Column names come only from the
+        whitelist below.
+        """
+        return self.get_history_metrics_by_range(
+            location_id, fields, node_prefix=node_prefix,
+            ranges=(hours,))[str(hours)]
+
+    def get_history_metrics_by_range(self, location_id, fields,
+                                    node_prefix=None,
+                                    ranges=tuple(
+                                        HISTORY_BUCKET_SECONDS)):
+        """Graph-metric availability for each supported range.
+
+        Keys are strings because the dashboard sends this mapping
+        as JSON. Current and La Crosse rows are source-separated:
+        a cloud row can never make a Current metric available,
+        and vice versa.
+        """
+        allowed = {
+            "temp_c", "humidity", "batt_v", "battery_percent",
+            "pressure_mbar", "wind_speed_kmh", "wind_heading_deg",
+            "rain_value",
+        }
+        fields = [field for field in fields if field in allowed]
+        result = {str(hours): [] for hours in ranges}
+        if not fields:
+            return result
+        if node_prefix:
+            node_clause = " AND node_id LIKE ?"
+            node_params = [node_prefix + "%"]
+        else:
+            node_clause = " AND node_id NOT LIKE 'lacrosse-%'"
+            node_params = []
+        widest = max(ranges)
+        now = datetime.now(timezone.utc)
+        cutoffs = {
+            hours: _utc_iso(now - timedelta(hours=hours))
+            for hours in ranges
+        }
+        for field in fields:
+            # One bounded index lookup per field (#68, Module 3D):
+            # walk (location_id, ts) backward from now to the
+            # newest non-null value, stopping at the widest graph
+            # range. The old aggregate examined every reading in
+            # that range for every sensor on every status poll.
+            # The stored timestamp format compares correctly as
+            # text, which is what lets SQLite use the index.
+            row = self.conn.execute(
+                f"""SELECT ts FROM readings
+                    WHERE location_id = ?{node_clause}
+                    AND {field} IS NOT NULL
+                    AND ts >= ? AND ts <= ?
+                    ORDER BY ts DESC LIMIT 1""",
+                [location_id] + node_params
+                + [cutoffs[widest], _utc_iso(now)],
+            ).fetchone()
+            if row is None:
+                continue
+            for hours in ranges:
+                if row[0] >= cutoffs[hours]:
+                    result[str(hours)].append(field)
+        return result
+
+    def _bucketed_history(self, location_id, hours, lacrosse=False):
+        """Bucketed raw history for one individual sensor.
+
+        The window is the exact last `hours`, divided into the
+        fixed buckets in HISTORY_BUCKET_SECONDS. Empty buckets
+        stay in the result as all-null rows when the sensor has
+        any reading in the window, so the chart breaks across a
+        gap and keeps the selected range's time scale. A sensor
+        with no readings in the window returns [].
+
+        Temperature, humidity, and pressure average their actual
+        samples. Wind speed averages and gust is the bucket
+        maximum. Direction is a circular/vector mean; opposing
+        headings that cancel return null instead of an invented
+        arithmetic mean. Rain and battery keep their last raw
+        value in the bucket: rain semantics are unproved, so it
+        is never summed or averaged.
+        """
+        bucket_seconds = HISTORY_BUCKET_SECONDS[hours]
+        bucket_count = hours * 3600 // bucket_seconds
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+        node_clause = (
+            "node_id LIKE 'lacrosse-%'" if lacrosse
+            else "node_id NOT LIKE 'lacrosse-%'")
+        rows = self.conn.execute(
+            f"""SELECT ts, temp_c, humidity, pressure_mbar,
+                    wind_speed_kmh, wind_heading_deg,
+                    rain_value, rain_unit, batt_v,
+                    battery_percent FROM readings
+                WHERE location_id = ? AND {node_clause}
+                    AND ts >= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?)
+                    AND ts <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+                ORDER BY ts""",
+            (location_id, f"-{hours} hours"),
+        ).fetchall()
+        if not rows:
+            return []
+
+        fields = (
+            "temp_c", "humidity", "pressure_mbar", "wind_speed_kmh",
+            "wind_heading_deg", "rain_value", "rain_unit", "batt_v",
+            "battery_percent", "wind_speed_avg_kmh", "wind_gust_kmh",
+        )
+        buckets = []
+        for index in range(bucket_count):
+            bucket = dict.fromkeys(fields)
+            bucket["ts"] = (
+                start + timedelta(seconds=index * bucket_seconds)
+            ).isoformat(timespec="seconds")
+            bucket["_sums"] = {}
+            bucket["_counts"] = {}
+            bucket["_wind_total"] = 0.0
+            bucket["_wind_count"] = 0
+            bucket["_heading_x"] = 0.0
+            bucket["_heading_y"] = 0.0
+            bucket["_heading_count"] = 0
+            buckets.append(bucket)
+
+        for row in rows:
+            stamp = datetime.fromisoformat(row[0])
+            index = int((stamp - start).total_seconds()
+                        // bucket_seconds)
+            index = min(max(index, 0), bucket_count - 1)
+            bucket = buckets[index]
+            for field, value in zip(fields[:3], row[1:4]):
+                if value is not None:
+                    bucket["_sums"][field] = (
+                        bucket["_sums"].get(field, 0.0) + value)
+                    bucket["_counts"][field] = (
+                        bucket["_counts"].get(field, 0) + 1)
+            if row[4] is not None:
+                bucket["wind_speed_kmh"] = row[4]
+                bucket["_wind_total"] += row[4]
+                bucket["_wind_count"] += 1
+                if (bucket["wind_gust_kmh"] is None
+                        or row[4] > bucket["wind_gust_kmh"]):
+                    bucket["wind_gust_kmh"] = row[4]
+            if row[5] is not None:
+                radians = math.radians(row[5])
+                bucket["_heading_x"] += math.cos(radians)
+                bucket["_heading_y"] += math.sin(radians)
+                bucket["_heading_count"] += 1
+            if row[6] is not None:
+                bucket["rain_value"] = row[6]
+                bucket["rain_unit"] = row[7]
+            if row[8] is not None:
+                bucket["batt_v"] = row[8]
+            if row[9] is not None:
+                bucket["battery_percent"] = row[9]
+
+        for bucket in buckets:
+            for field in fields[:3]:
+                if bucket["_counts"].get(field):
+                    bucket[field] = (
+                        bucket["_sums"][field]
+                        / bucket["_counts"][field])
+            if bucket["_wind_count"]:
+                bucket["wind_speed_avg_kmh"] = (
+                    bucket["_wind_total"] / bucket["_wind_count"])
+            if bucket["_heading_count"]:
+                resultant = math.hypot(
+                    bucket["_heading_x"], bucket["_heading_y"])
+                if resultant / bucket["_heading_count"] > 1e-9:
+                    heading = (
+                        math.degrees(math.atan2(
+                            bucket["_heading_y"],
+                            bucket["_heading_x"])) % 360)
+                    bucket["wind_heading_deg"] = (
+                        0.0 if heading > 360 - 1e-12 else heading)
+            for key in list(bucket):
+                if key.startswith("_"):
+                    del bucket[key]
+        return buckets
+
     def get_history(self, location_id, hours):
-        """History for one location over the last `hours` hours, picking
-        the table by range (issue #62, D6): raw readings <= 72h,
-        hourly <= 90 days (2160h), daily beyond. Raw is capped at 72h
-        by the table choice. Returns a list of dicts ordered by ts;
-        the ts is ISO with +00:00 in every branch. Hourly rows add
-        temp_min/temp_max, daily rows add temp_high/temp_low."""
+        """History for one Current location.
+
+        The dashboard's individual-sensor ranges (24, 168, and
+        720 hours, #68 Module 3C) use bucketed raw readings and
+        exclude La Crosse rows. Other ranges keep the retention
+        behavior from #62: raw <= 72h, hourly <= 90 days, daily
+        beyond.
+        """
+        if hours in HISTORY_BUCKET_SECONDS:
+            return self._bucketed_history(location_id, hours)
         if hours <= 72:
             rows = self.conn.execute(
-                """SELECT ts, temp_c, humidity FROM readings
-                WHERE location_id = ? AND datetime(ts) >= datetime('now', ?)
+                """SELECT ts, temp_c, humidity, pressure_mbar,
+                    wind_speed_kmh, wind_heading_deg,
+                    rain_value, rain_unit, batt_v,
+                    battery_percent FROM readings
+                WHERE location_id = ?
+                    AND node_id NOT LIKE 'lacrosse-%'
+                    AND datetime(ts) >= datetime('now', ?)
                 ORDER BY ts""",
                 (location_id, f"-{hours} hours"),
             ).fetchall()
             return [
-                {"ts": r[0], "temp_c": r[1], "humidity": r[2]} for r in rows
+                {"ts": r[0], "temp_c": r[1], "humidity": r[2],
+                "pressure_mbar": r[3], "wind_speed_kmh": r[4],
+                "wind_heading_deg": r[5], "rain_value": r[6],
+                "rain_unit": r[7], "batt_v": r[8],
+                "battery_percent": r[9]} for r in rows
             ]
         if hours <= 2160:
             rows = self.conn.execute(
@@ -632,6 +1125,16 @@ class Database:
             {"ts": r[0], "temp_c": r[1], "temp_high": r[2], "temp_low": r[3], "humidity": r[4]}
             for r in rows
         ]
+
+    def get_lacrosse_history(self, location_id, hours):
+        """Bucketed La Crosse history for one location (#68).
+
+        Separate from get_history() so cloud rows can never be
+        mistaken for Current history. Weather fields only exist
+        in raw readings, so this never falls back to the
+        temperature/humidity aggregates.
+        """
+        return self._bucketed_history(location_id, hours, lacrosse=True)
 
     def get_locations(self):
         """All locations as dicts, slug order (export form, #61)."""
@@ -658,7 +1161,9 @@ class Database:
             + timedelta(days=1)).strftime("%Y-%m-%d")
         if resolution == "raw":
             sql = """SELECT r.ts, r.node_id, l.slug, r.temp_c, r.humidity,
-                            r.batt_v, r.fw_version, r.battery_percent
+                            r.batt_v, r.fw_version, r.battery_percent,
+                            r.pressure_mbar, r.wind_speed_kmh,
+                            r.wind_heading_deg, r.rain_value, r.rain_unit
                     FROM readings r
                     LEFT JOIN locations l ON l.id = r.location_id
                     WHERE r.ts >= ? AND r.ts < ?"""
@@ -719,6 +1224,11 @@ class Database:
         {ts, indoor_temp_c, outdoor_temp_c, indoor_humidity,
         outdoor_humidity} ordered by bucket; ts is the bucket
         start, UTC ISO.
+
+        La Crosse is excluded (issue #68): this is the Current
+        sensors' graph, and storing a comparison input must not
+        quietly change it. The Comparisons page will query its own
+        snapshots later.
         """
         bucket_seconds = bucket_minutes * 60
         since = (datetime.now(timezone.utc)
@@ -728,7 +1238,7 @@ class Database:
                     l.type, AVG(r.temp_c), AVG(r.humidity)
             FROM readings r
             JOIN locations l ON l.id = r.location_id
-            WHERE r.ts >= ?
+            WHERE r.ts >= ? AND r.node_id NOT LIKE 'lacrosse-%'
             GROUP BY bucket, l.type
             ORDER BY bucket""",
             (bucket_seconds, bucket_seconds, since),
@@ -948,6 +1458,91 @@ class Database:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
 
+    def _latest_location_sensor(self, location, devices):
+        """Newest visible card candidate for one location.
+
+        ``location`` is (id, slug, display_name, type, zone_role)
+        and ``devices`` are active devices currently assigned
+        there. Each device is asked for its newest reading at
+        this location through the (device_id, location_id, ts)
+        index; legacy no-device readings use their partial
+        (location_id, ts) index. No grouped history scan.
+        """
+        candidates = []
+        for device in devices:
+            reading = self.conn.execute(
+                """SELECT node_id, ts, temp_c, humidity, batt_v,
+                        fw_version, battery_percent
+                    FROM readings
+                    WHERE device_id = ? AND location_id = ?
+                    ORDER BY ts DESC LIMIT 1""",
+                (device[0], location[0]),
+            ).fetchone()
+            if reading is None:
+                continue
+            candidates.append({
+                "location_id": location[0], "slug": location[1],
+                "display_name": location[2], "type": location[3],
+                "zone_role": location[4], "node_id": reading[0],
+                "device_mac": device[0], "ts": reading[1],
+                "temp_c": reading[2], "humidity": reading[3],
+                "batt_v": reading[4], "fw_version": reading[5],
+                "device_name": device[1],
+                "display_number": device[2],
+                "temp_offset_c": (
+                    device[3] if device[3] is not None else 0.0),
+                "sensor_type": device[4],
+                "battery_percent": reading[6],
+            })
+        reading = self.conn.execute(
+            """SELECT node_id, ts, temp_c, humidity, batt_v,
+                    fw_version, battery_percent
+                FROM readings
+                WHERE location_id = ? AND device_id IS NULL
+                ORDER BY ts DESC LIMIT 1""",
+            (location[0],),
+        ).fetchone()
+        if reading is not None:
+            candidates.append({
+                "location_id": location[0], "slug": location[1],
+                "display_name": location[2], "type": location[3],
+                "zone_role": location[4], "node_id": reading[0],
+                "device_mac": None, "ts": reading[1],
+                "temp_c": reading[2], "humidity": reading[3],
+                "batt_v": reading[4], "fw_version": reading[5],
+                "device_name": None, "display_number": None,
+                "temp_offset_c": 0.0, "sensor_type": None,
+                "battery_percent": reading[6],
+            })
+        if not candidates:
+            return None
+        # max() keeps the first candidate on a timestamp tie:
+        # assigned devices are ordered by MAC and precede legacy.
+        return max(candidates, key=lambda sensor: sensor["ts"])
+
+    def get_location_sensor(self, slug):
+        """One visible location card by slug, or None (#68).
+
+        Availability/history validation for one sensor must not
+        rebuild every card on the Pi.
+        """
+        location = self.conn.execute(
+            """SELECT id, slug, display_name, type, zone_role
+                FROM locations WHERE slug = ?""",
+            (slug,),
+        ).fetchone()
+        if location is None:
+            return None
+        devices = self.conn.execute(
+            """SELECT mac, display_name, display_number,
+                    temp_offset_c, sensor_type
+                FROM devices
+                WHERE active = 1 AND location_id = ?
+                ORDER BY mac""",
+            (location[0],),
+        ).fetchall()
+        return self._latest_location_sensor(location, devices)
+
     def get_location_sensors(self):
         """Latest reading per location, with location + device info (issue #63, Module 5).
 
@@ -960,40 +1555,171 @@ class Database:
         only while its device is still assigned to that location, so
         unassigning or moving a node cannot leave a stale card behind
         (issue #65). Legacy readings with no device still show.
+
+        Graph availability is deliberately not calculated here
+        (#68, Module 3D): status/view refreshes only need cards.
+        The dashboard asks for one sensor's availability through
+        get_history_metrics_by_range() when preloading/opening it.
         """
-        rows = self.conn.execute(
-            """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
-                    r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type, r.battery_percent
-                FROM readings r
-                INNER JOIN (
-                    SELECT r2.location_id, MAX(r2.ts) AS max_ts
-                    FROM readings r2
-                    LEFT JOIN devices d2 ON d2.mac = r2.device_id
-                    WHERE r2.location_id IS NOT NULL
-                        AND (r2.device_id IS NULL OR (d2.active = 1
-                        AND d2.location_id = r2.location_id))
-                    GROUP BY r2.location_id
-                        ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
-                    LEFT JOIN locations l ON l.id = r.location_id
-                    LEFT JOIN devices d ON d.mac = r.device_id
-                    WHERE r.device_id IS NULL OR (d.active = 1
-                        AND d.location_id = r.location_id)
-                    ORDER BY l.type, l.slug
-            """
+        locations = self.conn.execute(
+            """SELECT id, slug, display_name, type, zone_role
+                FROM locations ORDER BY type, slug"""
         ).fetchall()
-        return [
-            {
-                "location_id": r[0], "slug": r[1], "display_name": r[2],
-                "type": r[3], "zone_role": r[4],
-                "node_id": r[5], "device_mac": r[6], "ts": r[7],
-                "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
-                "fw_version": r[11], "device_name": r[12], "display_number": r[13],
-                "temp_offset_c": r[14] if r[14] is not None else 0.0,
-                "sensor_type": r[15], "battery_percent": r[16],
+        devices_by_location = {}
+        for device in self.conn.execute(
+            """SELECT mac, display_name, display_number,
+                    temp_offset_c, sensor_type, location_id
+                FROM devices
+                WHERE active = 1 AND location_id IS NOT NULL
+                ORDER BY mac"""
+        ).fetchall():
+            devices_by_location.setdefault(device[5], []).append(
+                device[:5])
+        sensors = []
+        for location in locations:
+            sensor = self._latest_location_sensor(
+                location, devices_by_location.get(location[0], ()))
+            if sensor is not None:
+                sensors.append(sensor)
+        return sensors
+
+    def get_lacrosse_sensors(self, definitions):
+        """Active assigned La Crosse cards, latest value per field (#68).
+
+        Separate from get_location_sensors() on purpose: that getter
+        requires a reading, takes one whole newest row, and feeds
+        Current averages and admin health. This one includes the
+        no-reading desk and rain sensors, and a fresh wind-only row
+        cannot erase or falsely freshen an older temperature because
+        every field keeps its own timestamp. ``definitions`` are the
+        plain lacrosse.SENSORS values passed in by the dashboard, so
+        database.py still does not import lacrosse.py. Only each
+        sensor's expected fields are queried. The private identity
+        table is never selected; device_mac is synthetic.
+        """
+        columns = {
+            "Temperature": "temp_c", "Humidity": "humidity",
+            "BarometricPressure": "pressure_mbar",
+            "WindSpeed": "wind_speed_kmh",
+            "WindHeading": "wind_heading_deg", "Rain": "rain_value",
+        }
+        sensors = []
+        for definition in definitions:
+            device_id = f"lacrosse:{definition.key}"
+            row = self.conn.execute(
+                """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
+                        d.display_name, d.sensor_type, d.temp_offset_c
+                    FROM devices d
+                    INNER JOIN locations l ON l.id = d.location_id
+                    WHERE d.mac = ? AND d.active = 1""",
+                (device_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            fields = [columns[name] for name in definition.fields]
+            sensor = {
+                "source": "lacrosse", "sensor_key": definition.key,
+                "fields": fields, "location_id": row[0], "slug": row[1],
+                "display_name": row[2], "type": row[3], "zone_role": row[4],
+                "node_id": f"lacrosse-{definition.key}",
+                "device_mac": device_id, "device_name": row[5],
+                "sensor_type": row[6],
+                "temp_offset_c": row[7] if row[7] is not None else 0.0,
+                "display_number": None, "batt_v": None,
+                "fw_version": None, "battery_percent": None, "ts": None,
+                "rain_unit": None,
             }
-            for r in rows
-        ]
+            for column in columns.values():
+                sensor[column] = None
+                sensor[column + "_ts"] = None
+            for column in fields:
+                # Column names come only from the whitelist above.
+                extra = ", rain_unit" if column == "rain_value" else ""
+                latest = self.conn.execute(
+                    f"""SELECT {column}, ts{extra} FROM readings
+                        WHERE device_id = ? AND location_id = ?
+                            AND {column} IS NOT NULL
+                        ORDER BY ts DESC LIMIT 1""",
+                    (device_id, row[0]),
+                ).fetchone()
+                if latest:
+                    sensor[column] = latest[0]
+                    sensor[column + "_ts"] = latest[1]
+                    if column == "rain_value":
+                        sensor["rain_unit"] = latest[2]
+            stamps = [sensor[c + "_ts"] for c in fields
+                    if sensor[c + "_ts"]]
+            sensor["ts"] = max(stamps) if stamps else None
+            # No graph availability here (#68, Module 3D): cards
+            # load first; availability is fetched per sensor.
+            sensors.append(sensor)
+        return sensors
+
+    def get_lacrosse_recommendation_samples(
+            self, definitions, now, max_age_seconds=900, window=3):
+        """Fresh La Crosse ZoneSample values by zone (#68, Module 4).
+
+        Returns ``(indoor_samples, outdoor_samples)`` using the
+        same freshness and rolling-window rules as Current nodes:
+        the last ``window`` temperature readings inside
+        ``max_age_seconds``. Humidity averages only those rows
+        that reported it, and ``humidity_temp_c`` keeps the
+        matching temperature subset for dew point.
+
+        Only active, assigned indoor/outdoor temperature/humidity
+        sensors count. Backyard Rain, Other/none, retired, and
+        unassigned sensors never enter a candidate. Dashboard
+        location type stands, so moving a sensor in the dashboard
+        moves its comparison input too. Private cloud identities
+        are never selected.
+        """
+        from recommendation import ZoneSample
+
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        cutoff = _utc_iso(now - timedelta(seconds=max_age_seconds))
+        # One minute of clock skew is harmless; a far-future cloud
+        # timestamp must not stay "fresh" for hours.
+        latest = _utc_iso(now + timedelta(minutes=1))
+        indoor, outdoor = [], []
+        for definition in definitions:
+            if not {"Temperature", "Humidity"}.issubset(definition.fields):
+                continue
+            device_id = f"lacrosse:{definition.key}"
+            row = self.conn.execute(
+                """SELECT l.id, l.type FROM devices d
+                    INNER JOIN locations l ON l.id = d.location_id
+                    WHERE d.mac = ? AND d.active = 1""",
+                (device_id,),
+            ).fetchone()
+            if row is None or row[1] not in ("indoor", "outdoor"):
+                continue
+            rows = self.conn.execute(
+                """SELECT temp_c, humidity FROM readings
+                    WHERE device_id = ? AND location_id = ?
+                        AND temp_c IS NOT NULL
+                        AND ts >= ? AND ts <= ?
+                    ORDER BY ts DESC LIMIT ?""",
+                (device_id, row[0], cutoff, latest, max(1, int(window))),
+            ).fetchall()
+            if not rows:
+                continue
+            humid = [reading for reading in rows
+                    if reading[1] is not None]
+            sample = ZoneSample(
+                key=f"lacrosse-{definition.key}",
+                temp_c=sum(reading[0] for reading in rows) / len(rows),
+                humidity=(
+                    sum(reading[1] for reading in humid) / len(humid)
+                    if humid else None
+                ),
+                humidity_temp_c=(
+                    sum(reading[0] for reading in humid) / len(humid)
+                    if humid else None
+                ),
+            )
+            (indoor if row[1] == "indoor" else outdoor).append(sample)
+        return tuple(indoor), tuple(outdoor)
 
     def get_unassigned_devices(self):
         """Active devices with no location, with their latest reading (issue #63, Module 5).
@@ -1044,6 +1770,8 @@ class Database:
             FROM devices d
             INNER JOIN locations l ON l.id = d.location_id
             WHERE d.active = 1 AND d.display_number IS NOT NULL
+                AND COALESCE(d.sensor_type, '') NOT LIKE 'ecobee%'
+                AND COALESCE(d.sensor_type, '') NOT LIKE 'lacrosse%'
             ORDER BY d.display_number"""
         ).fetchall()
         return [
@@ -1322,6 +2050,135 @@ class Database:
                 if item is not None:
                     stored.append(item)
         return stored
+
+    def record_lacrosse_sensors(self, sensors):
+        """Store one La Crosse poll; return new timestamps inserted.
+
+        ``sensors`` are lacrosse.LaCrosseSensor values; database.py
+        does not import lacrosse.py, it only reads the plain values.
+        Every known sensor is created on first sight, even with no
+        readings, so the stale desk display and offline rain sensor
+        have nodes for the dashboard to show stale later. Defaults
+        are first-sight only: dashboard name, type, zone, location,
+        active flag, and temperature offset all stand on later polls.
+
+        devices.mac is synthetic (lacrosse:<key>) because admin
+        getters return it. The private cloud ID goes only to
+        lacrosse_identities, which no getter selects. If hardware
+        is replaced or moved in the app, the current known sensor
+        wins the mapping and location history continues.
+
+        A retired (removed) sensor stores nothing, so polling can
+        never undo Remove. Forget deletes only the device, so the
+        next poll recreates it at its deterministic location, like
+        an ecobee. Display number and firmware stay NULL.
+
+        Overlapping 15-minute polls are idempotent. A timestamp is
+        inserted once; a later poll may fill fields that were NULL
+        (the fence reports often, and cloud fields need not all
+        arrive together), but never overwrites a stored value or
+        moves an old row to a new location. Rain value and unit
+        fill together. This only stores data: nothing here feeds
+        the official recommendation, suspects, or alerts.
+        """
+        inserted = 0
+        with self.conn:
+            for sensor in sensors or ():
+                definition = sensor.definition
+                device_id = f"lacrosse:{definition.key}"
+                node_id = f"lacrosse-{definition.key}"
+                row = self.conn.execute(
+                    """SELECT location_id, active, temp_offset_c
+                        FROM devices WHERE mac = ?""",
+                    (device_id,),
+                ).fetchone()
+                if row is None:
+                    location = self.get_location_by_slug(node_id)
+                    if location is None:
+                        cur = self.conn.execute(
+                            """INSERT INTO locations
+                                (slug, display_name, type, zone_role)
+                                VALUES (?, ?, ?, ?)""",
+                            (node_id, definition.display_name,
+                            definition.location_type, definition.zone),
+                        )
+                        location_id = cur.lastrowid
+                    else:
+                        location_id = location["id"]
+                    sensor_type = (f"lacrosse {sensor.model}"
+                                if sensor.model else "lacrosse")
+                    self.conn.execute(
+                        """INSERT INTO devices
+                            (mac, display_name, location_id, fw_version,
+                            sensor_type, active, display_number,
+                            temp_offset_c)
+                            VALUES (?, ?, ?, NULL, ?, 1, NULL, 0.0)""",
+                        (device_id, node_id, location_id, sensor_type),
+                    )
+                    row = (location_id, 1, 0.0)
+                location_id, active, offset = row
+                if not active:
+                    continue
+                self.conn.execute(
+                    """DELETE FROM lacrosse_identities
+                        WHERE cloud_device_id = ? AND sensor_key != ?""",
+                    (sensor.cloud_device_id, definition.key),
+                )
+                self.conn.execute(
+                    """INSERT INTO lacrosse_identities
+                        (sensor_key, cloud_device_id) VALUES (?, ?)
+                        ON CONFLICT(sensor_key) DO UPDATE SET
+                            cloud_device_id = excluded.cloud_device_id""",
+                    (definition.key, sensor.cloud_device_id),
+                )
+                if (location_id is not None
+                        and self.get_location(location_id) is None):
+                    location_id = None
+                for reading in sensor.readings:
+                    ts = _utc_iso(reading.updated_at)
+                    temp_c = (None if reading.temp_c is None else
+                            float(reading.temp_c) + float(offset or 0.0))
+                    values = (temp_c, reading.humidity,
+                            reading.pressure_mbar,
+                            reading.wind_speed_kmh,
+                            reading.wind_heading_deg,
+                            reading.rain_value, reading.rain_unit)
+                    exists = self.conn.execute(
+                        """SELECT 1 FROM readings
+                            WHERE device_id = ? AND ts = ? LIMIT 1""",
+                        (device_id, ts),
+                    ).fetchone()
+                    if exists:
+                        self.conn.execute(
+                            """UPDATE readings SET
+                                temp_c = COALESCE(temp_c, ?),
+                                humidity = COALESCE(humidity, ?),
+                                pressure_mbar = COALESCE(pressure_mbar, ?),
+                                wind_speed_kmh = COALESCE(wind_speed_kmh, ?),
+                                wind_heading_deg =
+                                    COALESCE(wind_heading_deg, ?),
+                                rain_unit = CASE WHEN rain_value IS NULL
+                                    THEN ? ELSE rain_unit END,
+                                rain_value = COALESCE(rain_value, ?)
+                                WHERE device_id = ? AND ts = ?""",
+                            (*values[:5], values[6], values[5],
+                            device_id, ts),
+                        )
+                        continue
+                    self.conn.execute(
+                        """INSERT INTO readings
+                            (node_id, ts, temp_c, humidity, batt_v,
+                            fw_version, device_id, location_id,
+                            battery_percent, pressure_mbar,
+                            wind_speed_kmh, wind_heading_deg,
+                            rain_value, rain_unit)
+                            VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, NULL,
+                                    ?, ?, ?, ?, ?)""",
+                        (node_id, ts, values[0], values[1], device_id,
+                        location_id, *values[2:]),
+                    )
+                    inserted += 1
+        return inserted
 
     def get_thermostat_statuses(self):
         """Latest ecobee status by alias: {alias: status dict}."""

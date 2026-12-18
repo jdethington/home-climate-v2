@@ -6,6 +6,7 @@ import sqlite3
 from database import Database, MIGRATIONS, NODE_LOCATION
 from datetime import datetime, timedelta, timezone
 from ecobee import EcobeeReading, RemoteSensor
+from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
 
 
 def make_v6_db(path, readings):
@@ -34,6 +35,7 @@ def make_v6_db(path, readings):
     conn.commit()
     conn.close()
 
+
 def make_v7_db(path, devices):
     """A database as it stood before migration 8: schema version 7
     with the given (mac, location_id) devices already stored."""
@@ -60,6 +62,7 @@ def make_v7_db(path, devices):
     conn.commit()
     conn.close()
 
+
 def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
     """Insert one reading with an explicit timestamp (tests need
     readings in specific hours/days, not 'now')."""
@@ -73,7 +76,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 16
+    assert db.version == 19
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -99,7 +102,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 19
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -143,7 +146,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 19
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -358,7 +361,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 16
+    assert db.version == 19
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -399,12 +402,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 19
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 16
+    assert db.version == 19
     db.close()
 
 
@@ -545,7 +548,7 @@ def test_get_location_id_for_node(tmp_path):
     db.close()
 
 
-def test_get_history_raw(tmp_path):
+def test_get_history_1day_buckets(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     now = datetime.now(timezone.utc)
     recent = (now - timedelta(hours=1)).isoformat(timespec="seconds")
@@ -553,9 +556,11 @@ def test_get_history_raw(tmp_path):
     _add_reading(db, "indoor1", recent, 20.0, 2, humidity=40.0)
     _add_reading(db, "indoor1", older, 18.0, 2)
     rows = db.get_history(2, 24)
-    assert len(rows) == 1
-    assert rows[0]["temp_c"] == 20.0
-    assert rows[0]["humidity"] == 40.0
+    assert len(rows) == 144
+    assert [row["temp_c"] for row in rows
+            if row["temp_c"] is not None] == [20.0]
+    assert [row["humidity"] for row in rows
+            if row["humidity"] is not None] == [40.0]
     assert "temp_min" not in rows[0]
     db.close()
 
@@ -568,7 +573,7 @@ def test_get_history_hourly(tmp_path):
     _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
     _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=10)).isoformat(timespec="seconds"), 22.0, 2)
     db.aggregate_hourly(hour_str)
-    rows = db.get_history(2, 168)  # 1 week -> hourly
+    rows = db.get_history(2, 336)  # non-graph range -> hourly aggregate
     assert len(rows) == 1
     assert rows[0]["temp_c"] == 21.0
     assert rows[0]["temp_min"] == 20.0
@@ -592,19 +597,20 @@ def test_get_history_daily(tmp_path):
     db.close()
 
 
-def test_get_history_raw_capped_at_72h(tmp_path):
+def test_get_history_30day_buckets_raw(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     now = datetime.now(timezone.utc)
     hour_dt = (now - timedelta(days=5)).replace(minute=0, second=0, microsecond=0)
     hour_str = hour_dt.strftime("%Y-%m-%dT%H:00:00")
     _add_reading(db, "indoor1", (hour_dt + timedelta(minutes=5)).isoformat(timespec="seconds"), 20.0, 2)
     db.aggregate_hourly(hour_str)
-    # 30 days asks for hourly, not raw — the raw reading must not
-    # appear, and the row must have the hourly shape.
+    # The 30-day graph buckets raw readings into 6-hour points;
+    # it does not use the temperature/humidity aggregate shape.
     rows = db.get_history(2, 720)
-    assert len(rows) == 1
-    assert rows[0]["temp_c"] == 20.0
-    assert "temp_min" in rows[0]
+    assert len(rows) == 120
+    assert [row["temp_c"] for row in rows
+            if row["temp_c"] is not None] == [20.0]
+    assert "temp_min" not in rows[0]
     db.close()
 
 
@@ -924,5 +930,530 @@ def test_location_card_falls_back_after_newer_node_moves(tmp_path):
     card = next(s for s in db.get_location_sensors()
                 if s["slug"] == "backdoor")
     assert (card["node_id"], card["temp_c"]) == ("indoor1", 20.0)
+    db.close()
+
+# --- La Crosse nodes and weather storage (issue #68, Module 2A) ---
+
+def _lacrosse(key, readings=(), cloud_id=None, model="Fake Model"):
+    definition = next(x for x in SENSORS if x.key == key)
+    return LaCrosseSensor(definition, cloud_id or f"fake-private-{key}",
+                          model, tuple(readings))
+
+
+def _lc_time(minutes=0):
+    return (datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            + timedelta(minutes=minutes))
+
+
+def test_lacrosse_first_sight_stale_nodes_and_private_identity(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    assert db.record_lacrosse_sensors(
+        [_lacrosse(x.key) for x in SENSORS]) == 0
+    rows = db.conn.execute(
+        """SELECT l.display_name, l.type, l.zone_role, d.mac,
+                d.display_number, d.fw_version
+            FROM devices d JOIN locations l ON l.id = d.location_id
+            WHERE d.mac LIKE 'lacrosse:%' ORDER BY d.mac""").fetchall()
+    assert {(r[0], r[1], r[2]) for r in rows} == {
+        ("Jacob Desk", "indoor", "zone1"),
+        ("Back Porch Weather", "outdoor", None),
+        ("Kitchen Weather", "indoor", "zone1"),
+        ("Backyard Fence", "outdoor", None),
+        ("Backyard Rain", "other", None)}
+    assert all(r[3].startswith("lacrosse:") and r[4] is None
+               and r[5] is None for r in rows)
+    assert db.get_display_mapping() == []
+    assert "fake-private" not in str((
+        db.get_locations(), db.get_unassigned_devices(),
+        [db.get_device(f"lacrosse:{x.key}") for x in SENSORS]))
+    db.close()
+
+
+def test_lacrosse_overlap_merges_partial_fields_once(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time(-10)
+    first = [LaCrosseReading(base + timedelta(seconds=40 * i),
+                             wind_speed_kmh=float(i)) for i in range(22)]
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", first)]) == 22
+    overlap = [
+        LaCrosseReading(base, temp_c=20.0, humidity=27.0,
+                        wind_speed_kmh=99.0, wind_heading_deg=321.0),
+        LaCrosseReading(base + timedelta(minutes=15), temp_c=21.0),
+    ]
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", overlap)]) == 1
+    assert db.record_lacrosse_sensors(
+        [_lacrosse("backyard-fence", overlap)]) == 0
+    rows = db.conn.execute(
+        """SELECT temp_c, humidity, wind_speed_kmh, wind_heading_deg
+            FROM readings WHERE node_id = 'lacrosse-backyard-fence'
+            ORDER BY ts""").fetchall()
+    assert len(rows) == 23
+    # Missing fields filled; the stored wind speed was not overwritten.
+    assert rows[0] == (20.0, 27.0, 0.0, 321.0)
+    db.close()
+
+
+def test_lacrosse_weather_rain_history_export_and_aggregate(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            now, temp_c=18.4, humidity=33.0, pressure_mbar=978.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            now, rain_value=2.54, rain_unit="millimeters")]),
+    ])
+    kitchen = db.get_location_by_slug("lacrosse-kitchen-weather")
+    # Current history never includes La Crosse rows, even at a
+    # La Crosse location; the source-separated getter does.
+    assert db.get_history(kitchen["id"], 24) == []
+    assert db.get_lacrosse_history(
+        kitchen["id"], 24)[-1]["pressure_mbar"] == 978.0
+    rain = db.get_location_by_slug("lacrosse-backyard-rain")
+    row = db.get_lacrosse_history(rain["id"], 24)[-1]
+    assert (row["temp_c"], row["rain_value"], row["rain_unit"]) == (
+        None, 2.54, "millimeters")
+    exported = list(db.export_rows(
+        "raw", "lacrosse-backyard-rain",
+        now.date().isoformat(), now.date().isoformat()))
+    assert exported[0][-2:] == (2.54, "millimeters")
+    assert "fake-private" not in str(exported)
+    assert db.aggregate_hourly(now.strftime("%Y-%m-%dT%H:00:00")) == 1
+    db.close()
+
+
+def test_lacrosse_stays_out_of_current_average_and_health(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _bucket_start(datetime.now(timezone.utc))
+    _add_reading(db, "indoor1",
+                 (base + timedelta(minutes=1)).isoformat(timespec="seconds"),
+                 20.0, 2, humidity=40.0)
+    db.record_lacrosse_sensors([
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            base + timedelta(minutes=2), temp_c=30.0, humidity=90.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            base + timedelta(minutes=2), rain_value=1.0,
+            rain_unit="millimeters")]),
+    ])
+    series = db.get_average_series(8)
+    assert len(series) == 1
+    assert (series[0]["indoor_temp_c"], series[0]["indoor_humidity"]) == (
+        20.0, 40.0)
+    assert set(db.get_last_seen()) == {"indoor1"}
+    db.close()
+
+
+def test_lacrosse_dashboard_edits_offset_and_unassigned_stand(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_lacrosse_sensors([_lacrosse("kitchen-weather")])
+    db.rename_location("lacrosse-kitchen-weather", "Kitchen Display")
+    db.set_location_type("lacrosse-kitchen-weather", "other")
+    db.set_zone("lacrosse-kitchen-weather", "zone2")
+    db.set_temp_offset("lacrosse:kitchen-weather", 0.5)
+    db.record_lacrosse_sensors([_lacrosse(
+        "kitchen-weather", [LaCrosseReading(_lc_time(), temp_c=20.0)],
+        cloud_id="fake-private-replacement")])
+    loc = db.get_location_by_slug("lacrosse-kitchen-weather")
+    assert (loc["display_name"], loc["type"], loc["zone_role"]) == (
+        "Kitchen Display", "other", "zone2")
+    assert db.conn.execute("SELECT temp_c FROM readings").fetchone() == (20.5,)
+    db.assign_device("lacrosse:kitchen-weather", None)
+    db.record_lacrosse_sensors([_lacrosse(
+        "kitchen-weather",
+        [LaCrosseReading(_lc_time(5), temp_c=21.0)])])
+    assert db.get_device("lacrosse:kitchen-weather")["location_id"] is None
+    assert db.conn.execute(
+        "SELECT location_id FROM readings ORDER BY ts DESC LIMIT 1"
+    ).fetchone() == (None,)
+    db.close()
+
+
+def test_lacrosse_remove_is_durable_and_forget_recreates(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    db.record_lacrosse_sensors([_lacrosse(
+        "backyard-fence", [LaCrosseReading(_lc_time(), temp_c=20.0)])])
+    db.retire_device("lacrosse:backyard-fence")
+    assert db.record_lacrosse_sensors([_lacrosse(
+        "backyard-fence",
+        [LaCrosseReading(_lc_time(5), temp_c=21.0)])]) == 0
+    assert db.get_device("lacrosse:backyard-fence")["active"] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0] == 1
+    db.forget_device("lacrosse:backyard-fence")
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence")])
+    device = db.get_device("lacrosse:backyard-fence")
+    assert device["active"] == 1
+    assert device["location_id"] == db.get_location_by_slug(
+        "lacrosse-backyard-fence")["id"]
+    db.close()
+
+
+def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
+    path = str(tmp_path / "t.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_version (version INTEGER)")
+    for version in sorted(MIGRATIONS):
+        if version > 16:
+            break
+        steps = MIGRATIONS[version]
+        if callable(steps):
+            steps(conn)
+        else:
+            for sql in steps:
+                conn.execute(sql)
+    conn.execute("INSERT INTO schema_version (version) VALUES (16)")
+    conn.execute(
+        """INSERT INTO readings
+            (node_id, ts, temp_c, humidity, location_id)
+            VALUES ('indoor1', '2026-12-16T20:00:00+00:00',
+                    20.0, 40.0, 2)""")
+    conn.commit()
+    conn.close()
+    db = Database(path)
+    assert db.version == 19
+    assert db.conn.execute(
+        """SELECT node_id, temp_c, pressure_mbar, rain_unit
+            FROM readings""").fetchall() == [
+                ("indoor1", 20.0, None, None)]
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM lacrosse_identities").fetchone()[0] == 0
+    db.close()
+
+
+def test_lacrosse_cards_per_field_latest_and_no_readings(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    old = _lc_time(-60)
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse(x.key) for x in SENSORS
+        if x.key not in ("backyard-fence", "kitchen-weather",
+                         "backyard-rain")])
+    db.record_lacrosse_sensors([
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(old, temp_c=20.0, humidity=27.0),
+            LaCrosseReading(now, wind_speed_kmh=6.6,
+                            wind_heading_deg=321.0)]),
+        _lacrosse("kitchen-weather", [LaCrosseReading(
+            now, temp_c=18.4, humidity=33.0, pressure_mbar=978.0)]),
+        _lacrosse("backyard-rain", [LaCrosseReading(
+            now, rain_value=2.54, rain_unit="millimeters")]),
+    ])
+    cards = {x["sensor_key"]: x for x in db.get_lacrosse_sensors(SENSORS)}
+    assert set(cards) == {x.key for x in SENSORS}
+    assert cards["jacob-desk"]["ts"] is None
+    fence = cards["backyard-fence"]
+    assert fence["temp_c"] == 20.0
+    assert fence["temp_c_ts"] < fence["wind_speed_kmh_ts"]
+    assert fence["ts"] == fence["wind_speed_kmh_ts"]
+    assert cards["kitchen-weather"]["pressure_mbar"] == 978.0
+    rain = cards["backyard-rain"]
+    assert (rain["rain_value"], rain["rain_unit"], rain["temp_c"]) == (
+        2.54, "millimeters", None)
+    assert "fake-private" not in str(cards)
+    db.retire_device("lacrosse:backyard-fence")
+    assert "backyard-fence" not in {
+        x["sensor_key"] for x in db.get_lacrosse_sensors(SENSORS)}
+    db.close()
+
+
+def test_lacrosse_history_partial_rows_gap_and_empty(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(now - timedelta(hours=3), temp_c=20.0,
+                            humidity=27.0),
+            LaCrosseReading(now, wind_speed_kmh=6.6,
+                            wind_heading_deg=321.0),
+        ]),
+    ])
+    desk = db.get_location_by_slug("lacrosse-jacob-desk")
+    assert db.get_lacrosse_history(desk["id"], 24) == []
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    rows = db.get_lacrosse_history(fence["id"], 24)
+    assert len(rows) == 144
+    assert [row["temp_c"] for row in rows
+            if row["temp_c"] is not None] == [20.0]
+    # Empty buckets between the readings stay all-null, so the
+    # chart breaks instead of connecting across the gap.
+    assert any(all(row[field] is None for field in (
+        "temp_c", "humidity", "pressure_mbar", "wind_speed_kmh",
+        "wind_speed_avg_kmh", "wind_gust_kmh",
+        "wind_heading_deg", "rain_value", "rain_unit"))
+        for row in rows)
+    assert rows[-1]["temp_c"] is None
+    assert rows[-1]["wind_heading_deg"] == 321.0
+    assert rows[-1]["wind_speed_avg_kmh"] == 6.6
+    assert rows[-1]["wind_gust_kmh"] == 6.6
+    db.close()
+
+
+def test_sensor_history_bucket_rules(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    base = _lc_time(-2)
+    db.record_lacrosse_sensors([
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(
+                base, temp_c=20.0, humidity=40.0,
+                pressure_mbar=970.0, wind_speed_kmh=5.0,
+                wind_heading_deg=350.0, rain_value=1.0,
+                rain_unit="millimeters"),
+            LaCrosseReading(
+                base + timedelta(seconds=60), temp_c=22.0,
+                humidity=50.0, pressure_mbar=980.0,
+                wind_speed_kmh=15.0, wind_heading_deg=10.0,
+                rain_value=2.0, rain_unit="millimeters"),
+        ]),
+        _lacrosse("kitchen-weather", [
+            LaCrosseReading(base, wind_heading_deg=0.0),
+            LaCrosseReading(base + timedelta(seconds=60),
+                            wind_heading_deg=180.0),
+        ]),
+    ])
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    row = db.get_lacrosse_history(fence["id"], 24)[-1]
+    # Actual-sample averages; wind gust is the maximum and raw
+    # wind/rain keep the last value. Direction wraps through
+    # north instead of arithmetic-averaging to 180 degrees.
+    assert row["temp_c"] == 21.0
+    assert row["humidity"] == 45.0
+    assert row["pressure_mbar"] == 975.0
+    assert row["wind_speed_kmh"] == 15.0
+    assert row["wind_speed_avg_kmh"] == 10.0
+    assert row["wind_gust_kmh"] == 15.0
+    assert row["wind_heading_deg"] == pytest.approx(0.0, abs=1e-9)
+    assert (row["rain_value"], row["rain_unit"]) == (
+        2.0, "millimeters")
+    kitchen = db.get_location_by_slug("lacrosse-kitchen-weather")
+    row = db.get_lacrosse_history(kitchen["id"], 24)[-1]
+    # Opposing headings cancel: no invented direction.
+    assert row["wind_heading_deg"] is None
+    db.close()
+
+
+def test_sensor_history_ranges_counts_and_wind_scaling(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([_lacrosse("backyard-fence", [
+        LaCrosseReading(now - timedelta(days=10), temp_c=10.0),
+        LaCrosseReading(now - timedelta(days=2), temp_c=15.0),
+        LaCrosseReading(now - timedelta(minutes=2),
+                        wind_speed_kmh=4.0),
+        LaCrosseReading(now - timedelta(minutes=1),
+                        wind_speed_kmh=8.0),
+    ])])
+    fence = db.get_location_by_slug("lacrosse-backyard-fence")
+    expected = {24: 144, 168: 168, 720: 120}
+    for hours, count in expected.items():
+        rows = db.get_lacrosse_history(fence["id"], hours)
+        assert len(rows) == count
+        assert rows[-1]["wind_speed_avg_kmh"] == 6.0
+        assert rows[-1]["wind_gust_kmh"] == 8.0
+    assert [row["temp_c"] for row in
+            db.get_lacrosse_history(fence["id"], 24)
+            if row["temp_c"] is not None] == []
+    assert [row["temp_c"] for row in
+            db.get_lacrosse_history(fence["id"], 168)
+            if row["temp_c"] is not None] == [15.0]
+    assert [row["temp_c"] for row in
+            db.get_lacrosse_history(fence["id"], 720)
+            if row["temp_c"] is not None] == [10.0, 15.0]
+    db.close()
+
+
+def test_history_metrics_availability_and_battery_history(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = datetime.now(timezone.utc)
+    recent = now.isoformat(timespec="seconds")
+    older = (now - timedelta(hours=25)).isoformat(timespec="seconds")
+    db.conn.execute(
+        """INSERT INTO readings
+           (node_id, ts, temp_c, humidity, batt_v, battery_percent,
+            location_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ("indoor1", recent, 20.0, None, 3.7, None, 2))
+    db.conn.execute(
+        """INSERT INTO readings
+           (node_id, ts, temp_c, humidity, batt_v, battery_percent,
+            location_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        ("indoor1", older, 19.0, 40.0, None, 90.0, 2))
+    db.conn.commit()
+    # Humidity and battery percent exist, but only outside the
+    # 24-hour graph window, so they are not offered.
+    assert db.get_history_metrics(
+        2, ("temp_c", "humidity", "batt_v", "battery_percent")) == [
+            "temp_c", "batt_v"]
+    by_range = db.get_history_metrics_by_range(
+        2, ("temp_c", "humidity", "batt_v", "battery_percent"))
+    assert by_range["24"] == ["temp_c", "batt_v"]
+    assert by_range["168"] == [
+        "temp_c", "humidity", "batt_v", "battery_percent"]
+    assert by_range["720"] == by_range["168"]
+    rows = db.get_history(2, 24)
+    assert rows[-1]["batt_v"] == 3.7
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),
+        _lacrosse("kitchen-weather", [
+            LaCrosseReading(_lc_time(), pressure_mbar=978.0)]),
+    ])
+    cards = {x["sensor_key"]: x
+            for x in db.get_lacrosse_sensors(SENSORS)}
+    # Cards load first (#68, Module 3D): availability is a
+    # separate one-sensor lookup, never part of a card getter.
+    assert "history_metrics" not in cards["jacob-desk"]
+    assert "history_metrics_by_range" not in cards["jacob-desk"]
+    desk_metrics = db.get_history_metrics_by_range(
+        cards["jacob-desk"]["location_id"],
+        cards["jacob-desk"]["fields"], node_prefix="lacrosse-")
+    assert desk_metrics == {"24": [], "168": [], "720": []}
+    kitchen_metrics = db.get_history_metrics_by_range(
+        cards["kitchen-weather"]["location_id"],
+        cards["kitchen-weather"]["fields"], node_prefix="lacrosse-")
+    assert kitchen_metrics["24"] == ["pressure_mbar"]
+    assert kitchen_metrics["720"] == ["pressure_mbar"]
+    db.close()
+
+
+def test_history_ranges_older_only_and_battery_last(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = datetime.now(timezone.utc)
+    for age, batt_v, percent in ((timedelta(days=10), 3.5, 80.0),
+                                 (timedelta(days=2), 3.7, 90.0)):
+        db.conn.execute(
+            """INSERT INTO readings
+               (node_id, ts, temp_c, humidity, batt_v,
+                battery_percent, location_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("indoor1", (now - age).isoformat(timespec="seconds"),
+             20.0, 40.0, batt_v, percent, 2))
+    db.conn.commit()
+    fields = ("temp_c", "humidity", "batt_v", "battery_percent")
+    by_range = db.get_history_metrics_by_range(2, fields)
+    assert by_range["24"] == []
+    assert by_range["168"] == list(fields)
+    assert by_range["720"] == list(fields)
+    assert db.get_history(2, 24) == []
+    rows = db.get_history(2, 168)
+    assert len(rows) == 168
+    assert [row["batt_v"] for row in rows
+            if row["batt_v"] is not None] == [3.7]
+    assert [row["battery_percent"] for row in rows
+            if row["battery_percent"] is not None] == [90.0]
+    db.close()
+
+
+def test_hybrid_loading_indexes_and_single_location_sensor(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    assert db.version == 19
+    indexes = {
+        row[1] for row in db.conn.execute(
+            "PRAGMA index_list(readings)").fetchall()
+    }
+    assert "idx_readings_device_location_ts" in indexes
+    assert "idx_readings_legacy_location_ts" in indexes
+    assert db.get_location_sensor("desk") is None
+    db.insert_reading(
+        "indoor1", 21.0, 45.0, None, "1.1.13", location_id=2)
+    sensor = db.get_location_sensor("desk")
+    assert sensor["slug"] == "desk"
+    assert sensor["temp_c"] == 21.0
+    assert "history_metrics" not in sensor
+    assert "history_metrics_by_range" not in sensor
+    db.close()
+
+
+def test_comparison_snapshot_bucket_definition_and_prune(tmp_path):
+    from comparisons import COMPARISONS, ComparisonResult
+    from recommendation import ZoneAverage
+    from seasonal import Decision
+
+    db = Database(str(tmp_path / "t.db"))
+    assert db.version == 19
+    definition = COMPARISONS[0]
+    result = ComparisonResult(
+        definition=definition,
+        baseline=Decision("CLOSED", None, ["baseline reason"]),
+        candidate=Decision("OPEN", "warming", ["candidate reason"]),
+        baseline_indoor=ZoneAverage(20.0, 40.0, 6.0, 2, 1),
+        baseline_outdoor=ZoneAverage(22.0, 30.0, 4.0, 2, 2),
+        candidate_indoor=ZoneAverage(19.0, 45.0, 7.0, 3, 2),
+        candidate_outdoor=None,
+    )
+    ts = datetime(2026, 12, 18, 20, 7, 30, tzinfo=timezone.utc)
+    assert db.record_comparison_snapshot(
+        definition, result, ts, "winter")
+    # Same five-minute bucket: no duplicate snapshot.
+    assert not db.record_comparison_snapshot(
+        definition, result, ts + timedelta(minutes=2), "winter")
+    definitions = db.get_comparison_definitions()
+    assert [row["id"] for row in definitions] == [definition.id]
+    snapshots = db.get_comparison_snapshots(definition.id)
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert snapshot["bucket_ts"] == "2026-12-18T20:05:00+00:00"
+    assert snapshot["baseline_reasons"] == ["baseline reason"]
+    assert snapshot["candidate_state"] == "OPEN"
+    assert snapshot["candidate_indoor_sensor_count"] == 3
+    assert snapshot["candidate_outdoor_temp_c"] is None
+    assert "fake-private" not in str(snapshot)
+
+    old = datetime.now(timezone.utc) - timedelta(days=366 * 6)
+    db.conn.execute(
+        "UPDATE comparison_snapshots SET ts = ?, bucket_ts = ?",
+        (old.isoformat(timespec="seconds"),
+         old.isoformat(timespec="seconds")))
+    db.conn.commit()
+    assert db.prune_comparison_snapshots() == 1
+    assert db.get_comparison_snapshots(definition.id) == []
+    assert len(db.get_comparison_definitions()) == 1
+    db.close()
+
+
+def test_lacrosse_recommendation_samples_fresh_window_and_exclusions(
+        tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),  # no data: excluded
+        _lacrosse("kitchen-weather", [
+            LaCrosseReading(now - timedelta(minutes=10),
+                            temp_c=18.0, humidity=30.0),
+            LaCrosseReading(now - timedelta(minutes=5),
+                            temp_c=20.0, humidity=40.0),
+            LaCrosseReading(now, temp_c=22.0, humidity=None),
+            # Fourth-newest is outside the rolling window.
+            LaCrosseReading(now - timedelta(minutes=14),
+                            temp_c=0.0, humidity=100.0),
+        ]),
+        _lacrosse("back-porch-weather", [
+            LaCrosseReading(now - timedelta(minutes=16),
+                            temp_c=10.0, humidity=50.0),
+        ]),
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(now, temp_c=24.0, humidity=20.0,
+                            wind_speed_kmh=30.0),
+        ]),
+        _lacrosse("backyard-rain", [
+            LaCrosseReading(now, rain_value=3.0, rain_unit="millimeters"),
+        ]),
+    ])
+    indoor, outdoor = db.get_lacrosse_recommendation_samples(
+        SENSORS, now, max_age_seconds=900, window=3)
+    assert [sample.key for sample in indoor] == [
+        "lacrosse-kitchen-weather"]
+    assert indoor[0].temp_c == 20.0
+    assert indoor[0].humidity == 35.0
+    assert indoor[0].humidity_temp_c == 19.0
+    assert [sample.key for sample in outdoor] == [
+        "lacrosse-backyard-fence"]
+    assert outdoor[0].temp_c == 24.0
+
+    # Retired and Other/none sensors never enter the candidate.
+    db.retire_device("lacrosse:backyard-fence")
+    db.set_location_type("lacrosse-kitchen-weather", "other")
+    assert db.get_lacrosse_recommendation_samples(
+        SENSORS, now) == ((), ())
     db.close()
 

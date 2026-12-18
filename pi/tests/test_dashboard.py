@@ -9,6 +9,7 @@ setting REMOTE_ADDR and headers per request; they assert gating
 behavior only, never database contents.
 """
 
+from importlib.resources import files
 import json
 import sys
 from pathlib import Path
@@ -91,12 +92,12 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
                       headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     data = resp.get_json()
-    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors"}
+    assert set(data) == {"recommendation", "reasons", "seasonal", "sensors", "lacrosse_sensors"}
     assert data["recommendation"] == "OPEN"
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
         assert set(sensor) == {"slug", "display_name", "type",
-                       "temp_c", "humidity", "ts"}
+                    "temp_c", "humidity", "ts"}
     assert b"device_mac" not in resp.data
     assert b"fw_version" not in resp.data
 
@@ -287,7 +288,9 @@ def test_export_csv_download(monkeypatch, tmp_path):
     assert "attachment" in resp.headers["Content-Disposition"]
     assert "homeclimate-raw-all-" in resp.headers["Content-Disposition"]
     lines = resp.data.decode().strip().splitlines()
-    assert lines[0] == "ts,node_id,location,temp_c,humidity,batt_v,fw_version,battery_percent"
+    assert lines[0] == ("ts,node_id,location,temp_c,humidity,batt_v,"
+                        "fw_version,battery_percent,pressure_mbar,"
+                        "wind_speed_kmh,wind_heading_deg,rain_value,rain_unit")
     assert any(",indoor1,desk,21.0,45.0,,1.1.13" in line for line in lines)
     assert any(",outdoor1,back_porch,15.0,30.0,,1.1.13" in line
                for line in lines)
@@ -363,10 +366,19 @@ def test_api_view_history(monkeypatch, tmp_path):
                       environ_base=TUNNEL, headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     rows = resp.get_json()
-    assert rows and rows[0]["temp_c"] == 21.0
-    assert set(rows[0]) == {"ts", "temp_c", "humidity"}
-    for query in ("location=attic", "location=desk&hours=999",
-                  "location=desk&hours=abc"):
+    assert len(rows) == 144
+    assert rows[-1]["temp_c"] == 21.0
+    assert set(rows[-1]) == {"ts", "temp_c", "humidity"}
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            f"/api/view/history?location=desk&hours={hours}",
+            environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count
+    for query in ("location=attic", "location=desk&hours=8",
+                "location=desk&hours=72",
+                "location=desk&hours=999",
+                "location=desk&hours=abc"):
         resp = client.get(f"/api/view/history?{query}",
                           environ_base=TUNNEL, headers=TUNNEL_HEADERS)
         assert resp.status_code == 400, query
@@ -708,17 +720,18 @@ def test_ecobee_dashboard_static_guards():
     admin = " ".join((PI_DIR / "static/admin.js").read_text(encoding="utf-8").split())
     view = " ".join((PI_DIR / "static/view.js").read_text(encoding="utf-8").split())
     page = " ".join((PI_DIR / "templates/index.html").read_text(encoding="utf-8").split())
-    for text in ("const isEcobee", "isEcobee(s) || !s.fw_version",
+    for text in ("const isEcobee", "isEcobee(s) || isLaCrosse(s)",
                  "fieldDisplayNumberRow", "fieldIntervalRow",
                  "firmwareNote", "hardwareRows", "batteryRow(s)",
                  "humidityRow(s)", "isEcobeeRemote", "battery_percent"):
         assert text in admin
     assert 'if (s.fw_version) parts.push("FW " + s.fw_version);' in admin
-    assert "modalRows.every((r) => r.humidity === null)" in view
+    assert "sensorMetricFields(" in view
+    assert "modalHours" in view
     for text in ('id="fieldDisplayNumberRow"', 'id="fieldIntervalRow"',
                  'id="firmwareNote"'):
         assert text in page
-    assert "admin.js', v=12" in page
+    assert "static_url('admin.js')" in page
 
 
 def test_thermostat_status_admin_fresh_stale_and_target_only(
@@ -783,4 +796,586 @@ def test_thermostat_settings_static_wiring():
         assert text in settings
     assert "heating_threshold_c" not in settings
     assert "cooling_threshold_c" not in settings
-    assert "settings.js', v=7" in page
+    assert "static_url('settings.js')" in page
+
+
+def test_lacrosse_synthetic_guards_and_private_id_absent(
+        monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    definition = next(x for x in SENSORS if x.key == "backyard-fence")
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([LaCrosseSensor(
+        definition, "fake-private-fence", "LTV-WSDTH04",
+        (LaCrosseReading(datetime.now(timezone.utc), temp_c=20.0,
+                         humidity=27.0, wind_speed_kmh=6.6),))])
+    db.close()
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS)
+    assert b"fake-private" not in public.data
+    login(client)
+    status = client.get("/api/status", environ_base=LAN)
+    assert b"fake-private" not in status.data
+    assert "lacrosse-backyard-fence" not in {
+        x["slug"] for x in public.get_json()["sensors"]}
+    assert "lacrosse-backyard-fence" in {
+        x["slug"] for x in public.get_json()["lacrosse_sensors"]}
+    assert "lacrosse-backyard-fence" not in {
+        x["slug"] for x in status.get_json()["sensors"]}
+    assert "lacrosse-backyard-fence" in {
+        x["slug"] for x in status.get_json()["lacrosse_sensors"]}
+    history = client.get(
+        "/api/view/history?location=lacrosse-backyard-fence",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert history.status_code == 200
+    assert b"fake-private" not in history.data
+    sensor = {"device_mac": "lacrosse:backyard-fence",
+              "slug": "lacrosse-backyard-fence"}
+    assert client.post("/api/update/lacrosse-backyard-fence",
+                       environ_base=LAN).status_code == 400
+    resp = client.post("/api/device/settings", json={
+        "mac": sensor["device_mac"], "slug": sensor["slug"],
+        "location_type": "outdoor", "zone_role": None,
+        "temp_offset_c": 0.0, "display_number": 3,
+    }, environ_base=LAN)
+    assert resp.status_code == 200
+    monkeypatch.setattr(
+        dashboard.mqtt_publish, "single",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("MQTT")))
+    assert client.post("/api/remove/lacrosse:backyard-fence",
+                       environ_base=LAN).status_code == 200
+    db = Database(dashboard.DB_PATH)
+    device = db.get_device("lacrosse:backyard-fence")
+    assert (device["display_number"], device["active"]) == (None, 0)
+    db.close()
+
+
+def test_lacrosse_cards_public_trimmed_rain_admin_only(
+        monkeypatch, tmp_path):
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseSensor
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([
+        LaCrosseSensor(x, f"fake-private-{x.key}", "Fake Model", ())
+        for x in SENSORS])
+    db.close()
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS)
+    cards = public.get_json()["lacrosse_sensors"]
+    # Every seeded La Crosse sensor has never received data, so
+    # all five are admin-only; Backyard Rain would stay hidden
+    # even after it reports.
+    assert cards == []
+    assert b"fake-private" not in public.data
+    assert b"device_mac" not in public.data
+    login(client)
+    status = client.get("/api/status", environ_base=LAN).get_json()
+    assert len(status["lacrosse_sensors"]) == 5
+    assert "lacrosse-backyard-rain" in {
+        x["slug"] for x in status["lacrosse_sensors"]}
+    assert not any(x["slug"].startswith("lacrosse-")
+                   for x in status["sensors"])
+
+
+def test_lacrosse_dashboard_static_wiring():
+    files = {
+        name: " ".join((PI_DIR / path).read_text(
+            encoding="utf-8").split())
+        for name, path in {
+            "lacrosse": "static/lacrosse.js", "admin": "static/admin.js",
+            "view": "static/view.js", "index": "templates/index.html",
+            "page": "templates/view.html",
+        }.items()
+    }
+    for text in ("lacrossePrimaryTs", "lacrosseCardRows",
+                "lacrosseDetailRows", "pressureText", "windSpeedText",
+                "headingText", "lacrosseSensorText", "Weather display",
+                "Temp/humidity", "Not included", "SENSOR_METRICS",
+                "COMPASS_POINTS", "sensorMetricButtons",
+                "sensorMetricFields", "sensorDefaultMetric",
+                "renderSensorChart", "spanGaps: false",
+                "HISTORY_RANGES", "1 DAY", "7 DAY", "30 DAY",
+                "10-min", "1h", "6h", "sensorRangeButtons",
+                "sensorInitialHistoryHours", "sensorHistoryMetrics",
+                "history_metrics_by_range", "Wind speed",
+                "range.bucket", "avg", "wind_speed_avg_kmh",
+                "Gust", "max", "showLine: false",
+               "pointRadius: 3",
+                "pointRadius: wind ? 2 : 0",
+                "r.wind_speed_avg_kmh ?? r.wind_speed_kmh",
+                "r.wind_gust_kmh ?? r.wind_speed_kmh",
+                'metric === "humidity"', "? 0", "? 100",
+                "max: direction ? 360",
+                "stepSize: 45", "GRAPH_CACHE_TTL_MS",
+                "5 * 60 * 1000", "graphSensorKey",
+                "sameGraphSensor", "queueGraphPreload",
+                "runGraphPreload", "loadGraphAvailability",
+                "loadGraphHistory", "removeFromGraphPreloadQueue",
+                "cachedGraphAvailability", "cachedGraphHistory",
+                "preloadSensorGraphRanges",
+                'metric === "battery_percent"',
+                "batteryVoltage", "usbVoltage", "? 3.0", "? 4.2", "? 5.5"):
+        assert text in files["lacrosse"]
+        # A gust marker equal to the row's speed must still draw:
+        # suppressing it hid every dot on un-downsampled charts.
+        assert "wind_gust_kmh > r.wind_speed_kmh" not in files["lacrosse"]
+    for text in ("displaySensors", "fieldOffsetRow", "modalGraphBtn",
+                "lacrosseSensorText", "modalMetricToggle",
+                "modalGraphEmpty", "renderSensorChart",
+                "sensorHistoryMetrics", "modalRangeToggle",
+                "sensorInitialHistoryHours", "modalHours",
+                "Show Graph", "Hide Graph",
+                "graphBtn.hidden", "graphOptions",
+                "/api/history/metrics?location=",
+                "queueGraphPreload(visibleGraphSensors",
+                "Loading graph…", "Could not load graph.",
+                "modalGraphStatus", "keepMetricToggle"):
+        assert text in files["admin"]
+    assert "previousBucket" not in files["lacrosse"]
+    assert "e.target.textContent = updateModalGraphLabels" not in files["admin"]
+    assert "chartRows = []" not in files["lacrosse"]
+    assert "showLaCrosseModal" not in files["view"]
+    for text in ("graphOptions", "/api/view/history/metrics?location=",
+                "queueGraphPreload(visibleGraphSensors",
+                "graphPreloadReady", "Loading graph…",
+                "Could not load graph.", "chart-${hours}h-status",
+                "keepMetricToggle"):
+        assert text in files["view"]
+    assert "modalMetricToggle" in files["view"]
+    assert "modalRangeToggle" in files["view"]
+    assert "sensorInitialHistoryHours" in files["view"]
+    assert "renderSensorChart" in files["view"]
+    assert files["view"].count("min: temp ? undefined : 0") == 2
+    assert files["view"].count("max: temp ? undefined : 100") == 2
+    assert ">Show Graph</button>" in files["index"]
+    assert 'id="modalMetricToggle"' in files["index"]
+    assert 'id="modalRangeToggle"' in files["index"]
+    assert 'id="modalGraphEmpty"' in files["index"]
+    assert 'id="modalMetricToggle"' in files["page"]
+    assert 'id="modalRangeToggle"' in files["page"]
+    assert 'id="modalGraphEmpty"' in files["page"]
+    assert "renderAverages(data.sensors" in files["view"]
+    assert "static_url('style.css')" in files["index"]
+    assert "static_url('style.css')" in files["page"]
+    assert "static_url('seasonal.js')" in files["index"]
+    assert "static_url('seasonal.js')" in files["page"]
+    assert "static_url('lacrosse.js')" in files["index"]
+    assert "static_url('lacrosse.js')" in files["page"]
+    assert "static_url('admin.js')" in files["index"]
+    assert "static_url('view.js')" in files["page"]
+    assert 'id="modalInfo"' in files["page"]
+    assert 'id="chart-8h-status"' in files["page"]
+    assert 'id="chart-24h-status"' in files["page"]
+    assert "Loading graph…" in files["page"]
+    assert 'class="graph-button-row"' in files["index"]
+    assert 'id="modalGraphStatus"' in files["index"]
+
+
+def _seed_lacrosse_history(dashboard):
+    from datetime import datetime, timedelta, timezone
+
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
+
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    readings = {
+        "kitchen-weather": (LaCrosseReading(
+            now, temp_c=18.4, humidity=33.0, pressure_mbar=978.0),),
+        "backyard-fence": (
+            LaCrosseReading(now - timedelta(hours=2), temp_c=20.0,
+                            humidity=27.0),
+            LaCrosseReading(now, wind_speed_kmh=6.6,
+                            wind_heading_deg=321.0)),
+        "backyard-rain": (LaCrosseReading(
+            now, rain_value=2.54, rain_unit="millimeters"),),
+    }
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([
+        LaCrosseSensor(x, f"fake-private-{x.key}", "Fake Model",
+                       readings.get(x.key, ()))
+        for x in SENSORS])
+    db.close()
+
+
+def test_lacrosse_public_history_allowlist_and_rain_blocked(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_lacrosse_history(dashboard)
+    client = dashboard.app.test_client()
+    kitchen = client.get(
+        "/api/view/history?location=lacrosse-kitchen-weather&hours=24",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert kitchen.status_code == 200
+    rows = kitchen.get_json()
+    assert rows[-1]["pressure_mbar"] == 978.0
+    assert set(rows[-1]) == {
+        "ts", "temp_c", "humidity", "pressure_mbar"}
+    assert b"fake-private" not in kitchen.data
+    assert b"device_mac" not in kitchen.data
+    fence = client.get(
+        "/api/view/history?location=lacrosse-backyard-fence&hours=24",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS).get_json()
+    assert fence[-1]["temp_c"] is None
+    assert fence[-1]["wind_heading_deg"] == 321.0
+    assert fence[-1]["wind_speed_avg_kmh"] == 6.6
+    assert fence[-1]["wind_gust_kmh"] == 6.6
+    assert set(fence[-1]) == {
+        "ts", "temp_c", "humidity", "wind_speed_kmh",
+        "wind_heading_deg", "wind_speed_avg_kmh", "wind_gust_kmh"}
+    desk = client.get(
+        "/api/view/history?location=lacrosse-jacob-desk&hours=24",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert desk.status_code == 400
+    desk_metrics = client.get(
+        "/api/view/history/metrics?location=lacrosse-jacob-desk",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert desk_metrics.status_code == 400
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            "/api/view/history?location=lacrosse-backyard-fence"
+            f"&hours={hours}",
+            environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count
+    for query in (
+            "location=lacrosse-backyard-rain&hours=24",
+            "location=lacrosse-kitchen-weather&hours=8",
+            "location=lacrosse-kitchen-weather&hours=72",
+            "location=lacrosse-kitchen-weather&hours=abc"):
+        resp = client.get(f"/api/view/history?{query}",
+                          environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 400, query
+
+
+def test_lacrosse_admin_history_all_five_and_auth(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_lacrosse_history(dashboard)
+    client = dashboard.app.test_client()
+    path = "/api/history?node_id=lacrosse-backyard-rain&hours=24"
+    assert client.get(path, environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS).status_code == 404
+    assert client.get(path, environ_base=LAN).status_code == 401
+    login(client)
+    rain = client.get(path, environ_base=LAN)
+    assert rain.status_code == 200
+    row = rain.get_json()[-1]
+    assert (row["rain_value"], row["rain_unit"]) == (2.54, "millimeters")
+    assert b"fake-private" not in rain.data
+    desk = client.get(
+        "/api/history?node_id=lacrosse-jacob-desk&hours=24",
+        environ_base=LAN)
+    assert desk.status_code == 200
+    assert desk.get_json() == []
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            f"/api/history?node_id=lacrosse-backyard-rain&hours={hours}",
+            environ_base=LAN)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count   
+    for query in ("node_id=lacrosse-backyard-rain&hours=8",
+                  "node_id=lacrosse-backyard-rain&hours=72",
+                  "node_id=lacrosse-backyard-rain&hours=abc",
+                  "node_id=indoor1&hours=72",
+                  "node_id=indoor1&hours=abc"):
+
+        resp = client.get(f"/api/history?{query}", environ_base=LAN)
+        assert resp.status_code == 400, query
+
+
+def test_current_history_metrics_public_trimmed_admin_battery(
+        monkeypatch, tmp_path):
+    from database import Database
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_ecobee(dashboard)
+    db = Database(dashboard.DB_PATH)
+    db.insert_reading("indoor1", 21.0, 45.0, 3.7, "1.1.13",
+                      location_id=2)
+    db.close()
+    client = dashboard.app.test_client()
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()["sensors"]
+    desk = next(s for s in public if s["slug"] == "desk")
+    assert "history_metrics" not in desk
+    assert "history_metrics_by_range" not in desk
+    assert "batt_v" not in desk
+    assert "battery_percent" not in desk
+    desk_metrics = client.get(
+        "/api/view/history/metrics?location=desk",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS).get_json()
+    assert desk_metrics["history_metrics"] == ["temp_c", "humidity"]
+    assert desk_metrics["history_metrics_by_range"]["720"] == [
+        "temp_c", "humidity"]
+    kitchen = next(s for s in public if s["display_name"] == "Kitchen")
+    kitchen_metrics = client.get(
+        f"/api/view/history/metrics?location={kitchen['slug']}",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS).get_json()
+    # Temperature-only ecobee remote: no Humidity selector.
+    assert kitchen_metrics["history_metrics"] == ["temp_c"]
+    public_history = client.get(
+        "/api/view/history?location=desk&hours=24",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS).get_json()
+    assert set(public_history[-1]) == {"ts", "temp_c", "humidity"}
+    login(client)
+    sensors = client.get(
+        "/api/status", environ_base=LAN).get_json()["sensors"]
+    desk = next(s for s in sensors if s["slug"] == "desk")
+    assert "history_metrics" not in desk
+    assert "history_metrics_by_range" not in desk
+    desk_metrics = client.get(
+        "/api/history/metrics?location=desk",
+        environ_base=LAN).get_json()
+    assert desk_metrics["history_metrics"] == [
+        "temp_c", "humidity", "batt_v"]
+    assert desk_metrics["history_metrics_by_range"]["720"] == [
+        "temp_c", "humidity", "batt_v"]
+    kitchen = next(s for s in sensors if s["display_name"] == "Kitchen")
+    kitchen_metrics = client.get(
+        f"/api/history/metrics?location={kitchen['slug']}",
+        environ_base=LAN).get_json()
+    assert kitchen_metrics["history_metrics"] == [
+        "temp_c", "battery_percent"]
+    admin_history = client.get(
+        "/api/history?node_id=indoor1&hours=24",
+        environ_base=LAN).get_json()
+    assert admin_history[-1]["batt_v"] == 3.7
+
+
+def test_history_metrics_endpoints_and_never_data_public_filter(
+        monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from database import Database
+    from lacrosse import SENSORS, LaCrosseReading, LaCrosseSensor
+
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    stale = datetime.now(timezone.utc) - timedelta(days=2)
+    readings = {
+        "back-porch-weather": (LaCrosseReading(
+            stale, temp_c=10.0, humidity=50.0),),
+        "backyard-rain": (LaCrosseReading(
+            stale, rain_value=1.0, rain_unit="millimeters"),),
+    }
+    db = Database(dashboard.DB_PATH)
+    db.record_lacrosse_sensors([
+        LaCrosseSensor(x, f"fake-private-{x.key}", "Fake Model",
+                       readings.get(x.key, ()))
+        for x in SENSORS])
+    db.close()
+    client = dashboard.app.test_client()
+
+    public = client.get("/api/view", environ_base=TUNNEL,
+                        headers=TUNNEL_HEADERS).get_json()
+    # Stale/bad data remains public; never-reporting Jacob Desk,
+    # Kitchen Weather, and Backyard Fence do not. Rain is
+    # admin-only even though it has reported.
+    assert {x["slug"] for x in public["lacrosse_sensors"]} == {
+        "lacrosse-back-porch-weather"}
+    assert all("history_metrics" not in x
+               for x in public["sensors"] + public["lacrosse_sensors"])
+
+    stale_metrics = client.get(
+        "/api/view/history/metrics"
+        "?location=lacrosse-back-porch-weather",
+        environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+    assert stale_metrics.status_code == 200
+    assert stale_metrics.get_json()["history_metrics"] == []
+    assert stale_metrics.get_json()["history_metrics_by_range"][
+        "168"] == ["temp_c", "humidity"]
+    for slug in ("lacrosse-jacob-desk", "lacrosse-backyard-rain",
+                 "missing"):
+        resp = client.get(
+            f"/api/view/history/metrics?location={slug}",
+            environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 400, slug
+
+    admin_path = "/api/history/metrics?location=lacrosse-jacob-desk"
+    assert client.get(admin_path, environ_base=TUNNEL,
+                      headers=TUNNEL_HEADERS).status_code == 404
+    assert client.get(admin_path, environ_base=LAN).status_code == 401
+    login(client)
+    desk = client.get(admin_path, environ_base=LAN)
+    assert desk.status_code == 200
+    assert desk.get_json()["history_metrics_by_range"] == {
+        "24": [], "168": [], "720": []}
+    rain = client.get(
+        "/api/history/metrics?location=lacrosse-backyard-rain",
+        environ_base=LAN)
+    assert rain.status_code == 200
+    assert rain.get_json()["history_metrics_by_range"]["168"] == [
+        "rain_value"]
+
+
+def _seed_comparison_snapshots(dashboard):
+    from datetime import datetime, timedelta, timezone
+
+    from comparisons import COMPARISONS, ComparisonResult
+    from database import Database
+    from recommendation import ZoneAverage
+    from seasonal import Decision
+
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    end = now.replace(minute=(now.minute // 5) * 5)
+    db = Database(dashboard.DB_PATH)
+    definition = COMPARISONS[0]
+    # Three observed buckets and one deliberate gap: agreement,
+    # disagreement, gap, disagreement. The gap must stay unknown
+    # and break the disagreement into two periods.
+    rows = [
+        (15, "CLOSED", "CLOSED", 20.0, 21.0),
+        (10, "CLOSED", "OPEN", 20.0, 22.0),
+        (0, "CLOSED", "OPEN", 20.0, 23.0),
+    ]
+    for minutes_ago, baseline_state, candidate_state, base_out, cand_out in rows:
+        result = ComparisonResult(
+            definition=definition,
+            baseline=Decision(baseline_state, None, ["baseline why"]),
+            candidate=Decision(
+                candidate_state,
+                "warming" if candidate_state == "OPEN" else None,
+                ["candidate why"]),
+            baseline_indoor=ZoneAverage(19.0, 40.0, 5.0, 5, 2),
+            baseline_outdoor=ZoneAverage(base_out, 30.0, 4.0, 0, 0),
+            candidate_indoor=ZoneAverage(19.5, 42.0, 6.0, 6, 4),
+            candidate_outdoor=ZoneAverage(cand_out, 35.0, 7.0, 2, 2),
+        )
+        assert db.record_comparison_snapshot(
+            definition, result, end - timedelta(minutes=minutes_ago),
+            "winter")
+    db.close()
+    return end
+
+
+def test_comparisons_page_and_api_are_admin_only(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    for path in ("/comparisons", "/api/comparisons"):
+        assert client.get(
+            path, environ_base=TUNNEL,
+            headers=TUNNEL_HEADERS).status_code == 404
+    page = client.get("/comparisons", environ_base=LAN)
+    assert page.status_code == 302
+    assert page.headers["Location"].endswith("/login")
+    assert client.get(
+        "/api/comparisons", environ_base=LAN).status_code == 401
+
+
+def test_comparisons_api_validation_and_code_definition_fallback(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    assert client.get(
+        "/api/comparisons?hours=12", environ_base=LAN).status_code == 400
+    assert client.get(
+        "/api/comparisons?comparison=missing",
+        environ_base=LAN).status_code == 404
+    data = client.get("/api/comparisons", environ_base=LAN).get_json()
+    assert data["definition"]["id"] == "current-vs-lacrosse-v1"
+    assert data["definition"]["baseline_label"] == "Current"
+    assert data["definition"]["candidate_label"] == "With La Crosse"
+    assert data["latest"] is None
+    assert data["summary"]["observed_buckets"] == 0
+    assert data["summary"]["unknown_buckets"] == 288
+    assert len(data["points"]) == 288
+
+
+def test_comparisons_api_summary_gaps_and_disagreements(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_comparison_snapshots(dashboard)
+    client = dashboard.app.test_client()
+    login(client)
+    data = client.get(
+        "/api/comparisons?hours=24", environ_base=LAN).get_json()
+    assert data["latest"]["season"] == "winter"
+    assert data["latest"]["baseline"]["state"] == "CLOSED"
+    assert data["latest"]["baseline"]["outdoor"]["sensor_count"] == 0
+    assert data["latest"]["candidate"]["state"] == "OPEN"
+    assert data["latest"]["candidate"]["direction"] == "warming"
+    assert data["latest"]["candidate"]["indoor"]["sensor_count"] == 6
+    summary = data["summary"]
+    assert summary["observed_buckets"] == 3
+    assert summary["unknown_buckets"] == 285
+    assert summary["agreement_buckets"] == 1
+    assert summary["disagreement_buckets"] == 2
+    assert summary["disagreement_minutes"] == 10
+    assert summary["agreement_percent"] == 100.0 / 3
+    assert summary["average_indoor_temp_diff_c"] == 0.5
+    assert summary["average_outdoor_temp_diff_c"] == 2.0
+    disagreements = data["disagreements"]
+    assert disagreements["total"] == 2
+    assert disagreements["returned"] == 2
+    assert disagreements["truncated"] is False
+    assert disagreements["periods"][0]["minutes"] == 5
+    assert disagreements["periods"][0]["candidate_reasons"] == [
+        "candidate why"]
+    assert b"fake-private" not in client.get(
+        "/api/comparisons", environ_base=LAN).data
+
+
+def test_comparisons_api_downsamples_long_ranges(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_comparison_snapshots(dashboard)
+    client = dashboard.app.test_client()
+    login(client)
+    week = client.get(
+        "/api/comparisons?hours=168", environ_base=LAN).get_json()
+    month = client.get(
+        "/api/comparisons?hours=720", environ_base=LAN).get_json()
+    assert week["chart_bucket_minutes"] == 30
+    assert len(week["points"]) == 336
+    assert week["summary"]["expected_buckets"] == 2016
+    assert month["chart_bucket_minutes"] == 180
+    assert len(month["points"]) == 240
+    assert month["summary"]["expected_buckets"] == 8640
+    assert sum(p["observed_buckets"] for p in month["points"]) == 3
+
+
+def test_comparisons_page_template_and_nav_links(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    page = client.get("/comparisons", environ_base=LAN)
+    assert page.status_code == 200
+    for text in (b"Comparisons", b"Latest snapshot",
+                 b"Agreement in range", b"OPEN / CLOSED timeline",
+                 b"Disagreement periods", b"1 DAY", b"7 DAY", b"30 DAY"):
+        assert text in page.data
+    template = " ".join(
+        (PI_DIR / "templates/comparisons.html").read_text(
+            encoding="utf-8").split())
+    for token in ("static_url('style.css')",
+                  "static_url('comparisons.js')",
+                  "chart.js@4.4.1", 'id="comparisonSelect"',
+                  'id="comparisonTimelineChart"',
+                  'id="comparisonMetricChart"'):
+        assert token in template
+    for name in ("index.html", "settings.html"):
+        nav = (PI_DIR / "templates" / name).read_text(encoding="utf-8")
+        assert 'href="/comparisons"' in nav
+
+
+def test_comparisons_javascript_wiring_is_bounded_and_escaped():
+    script = " ".join(
+        (PI_DIR / "static/comparisons.js").read_text(
+            encoding="utf-8").split())
+    for token in ("/api/comparisons", "comparisonSelect",
+                  "comparisonRangeToggle", "comparisonMetricToggle",
+                  "baseline_open_fraction", "candidate_open_fraction",
+                  "indoor_temp_diff_c", "outdoor_temp_diff_c",
+                  "escapeHtml", "spanGaps: false",
+                  "Current is official"):
+        assert token in script
+    assert "lacrosse_identities" not in script
+    assert "DASHBOARD_PASSWORD" not in script
+

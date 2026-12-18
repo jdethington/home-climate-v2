@@ -80,5 +80,28 @@ def test_run_backfill(tmp_path):
     assert hours == 2
     assert days == 2
     db.close()
+ 
 
-    
+def test_run_daily_prunes_old_comparison_snapshots(tmp_path):
+    from comparisons import COMPARISONS, ComparisonResult
+    from seasonal import Decision
+
+    db = Database(str(tmp_path / "test.db"))
+    definition = COMPARISONS[0]
+    result = ComparisonResult(
+        definition=definition,
+        baseline=Decision("CLOSED", None, []),
+        candidate=Decision("CLOSED", None, []),
+        baseline_indoor=None,
+        baseline_outdoor=None,
+        candidate_indoor=None,
+        candidate_outdoor=None,
+    )
+    old = datetime(2020, 12, 1, 8, 0, tzinfo=timezone.utc)
+    assert db.record_comparison_snapshot(
+        definition, result, old, "winter")
+    run_daily(db, now=datetime(2026, 12, 4, 0, 10, tzinfo=timezone.utc))
+    assert db.get_comparison_snapshots(definition.id) == []
+    assert len(db.get_comparison_definitions()) == 1
+    db.close()
+

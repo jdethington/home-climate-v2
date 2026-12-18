@@ -26,6 +26,7 @@ flagged. apply_calibration() applies a per-device temp offset
 import math
 import time
 from collections import deque
+from dataclasses import dataclass
 
 # Magnus formula for dew point (Celsius)
 MAGNUS_A = 17.271
@@ -253,6 +254,72 @@ class SuspectDetector:
         return suspects
 
 
+@dataclass(frozen=True)
+class ZoneSample:
+    """One sensor's fresh rolling average (#68, Module 4).
+
+    ``humidity_temp_c`` is the average temperature of only the
+    readings that reported humidity. Dew point must use that
+    temperature, not a zone temperature diluted by temperature-
+    only sensors such as ecobee remotes.
+    """
+
+    key: str
+    temp_c: float
+    humidity: float | None = None
+    humidity_temp_c: float | None = None
+
+
+@dataclass(frozen=True)
+class ZoneAverage:
+    """A zone average plus the counts behind it (#68, Module 4)."""
+
+    temp_c: float
+    humidity: float | None
+    dewpoint_c: float | None
+    sensor_count: int
+    humidity_count: int
+
+    def __iter__(self):
+        # Existing callers unpack (temp, humidity, dewpoint).
+        yield self.temp_c
+        yield self.humidity
+        yield self.dewpoint_c
+
+    def __getitem__(self, index):
+        return tuple(self)[index]
+
+
+def average_zone_samples(samples):
+    """Average sensor samples exactly as the recommender always has.
+
+    Temperature counts every fresh sensor equally. Humidity and
+    dew point count only humidity-bearing sensors, using those
+    sensors' own temperatures. No fresh sensor means None, so
+    the caller fails CLOSED instead of holding an old verdict.
+    """
+    samples = tuple(samples or ())
+    if not samples:
+        return None
+    temp = sum(sample.temp_c for sample in samples) / len(samples)
+    humid = [sample for sample in samples if sample.humidity is not None]
+    if not humid:
+        return ZoneAverage(temp, None, None, len(samples), 0)
+    humidity = sum(sample.humidity for sample in humid) / len(humid)
+    humidity_temp = sum(
+        sample.humidity_temp_c
+        if sample.humidity_temp_c is not None else sample.temp_c
+        for sample in humid
+    ) / len(humid)
+    return ZoneAverage(
+        temp,
+        humidity,
+        dew_point(humidity_temp, humidity),
+        len(samples),
+        len(humid),
+    )
+
+
 class NodeAverage:
     """Rolling average for one node, over the last N readings.
 
@@ -275,7 +342,8 @@ class NodeAverage:
             ts = time.monotonic()
         self.readings.append((ts, temp_c, humidity))
 
-    def average(self, now=None):
+    def sample(self, key, now=None):
+        """This node's ZoneSample, or None when no reading is fresh."""
         if now is None:
             now = time.monotonic()
         cutoff = now - self.max_age_seconds
@@ -288,10 +356,23 @@ class NodeAverage:
         # point come only from readings that actually reported it.
         humid = [r for r in self.readings if r[2] is not None]
         if not humid:
-            return temp, None, None
-        hum = sum(r[2] for r in humid) / len(humid)
-        humid_temp = sum(r[1] for r in humid) / len(humid)
-        return temp, hum, dew_point(humid_temp, hum)
+            return ZoneSample(key, temp)
+        return ZoneSample(
+            key,
+            temp,
+            sum(r[2] for r in humid) / len(humid),
+            sum(r[1] for r in humid) / len(humid),
+        )
+
+    def average(self, now=None):
+        sample = self.sample("", now=now)
+        if sample is None:
+            return None
+        return (
+            sample.temp_c,
+            sample.humidity,
+            dew_point(sample.humidity_temp_c, sample.humidity),
+        )
 
 class Recommender:
     """Fresh indoor and outdoor averages for seasonal.py."""
@@ -350,30 +431,32 @@ class Recommender:
             group[node_id] = avg
         avg.add(temp_c, humidity, ts=ts)
 
-    def _zone_average(self, group, hidden=frozenset(), now=None):
-        """Average over all nodes in a zone (indoor or outdoor),
-        skipping nodes the user removed."""
-        temps, humid = [], []
+    def _zone_samples(self, group, hidden=frozenset(), now=None):
+        """Fresh ZoneSample values for one zone, skipping removed nodes."""
+        samples = []
         for node_id, avg in group.items():
             if node_id in hidden:
                 continue
-            a = avg.average(now=now)
-            if a is None:
-                continue
-            temps.append(a[0])
-            if a[1] is not None:
-                humid.append(a)
-        if not temps:
-            return None
-        temp = sum(temps) / len(temps)
-        if not humid:
-            return temp, None, None
-        # Dew point uses the humidity-bearing ESP32 nodes' own
-        # temperature, never a temperature diluted by ecobee rooms
-        # that reported no humidity (#65).
-        humid_temp = sum(a[0] for a in humid) / len(humid)
-        hum = sum(a[1] for a in humid) / len(humid)
-        return temp, hum, dew_point(humid_temp, hum)
+            sample = avg.sample(node_id, now=now)
+            if sample is not None:
+                samples.append(sample)
+        return tuple(samples)
+
+    def zone_samples(self, hidden=frozenset(), now=None):
+        """(indoor_samples, outdoor_samples) for comparisons (#68).
+
+        This is the exact sensor set behind averages(): Current
+        ESP32 nodes and ecobee remotes, with Other/none and retired
+        nodes already excluded by the recommender groups.
+        """
+        return (
+            self._zone_samples(self.indoor, hidden, now=now),
+            self._zone_samples(self.outdoor, hidden, now=now),
+        )
+
+    def _zone_average(self, group, hidden=frozenset(), now=None):
+        return average_zone_samples(
+            self._zone_samples(group, hidden, now=now))
 
     def averages(self, hidden=frozenset(), now=None):
         """(indoor, outdoor), each (temp_c, humidity, dewpoint_c)

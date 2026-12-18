@@ -1,4 +1,5 @@
-"""Dashboard (issue #13): live status + history graphs, served by Flask.
+"""
+Dashboard (issue #13): live status + history graphs, served by Flask.
 
 Reads the SQLite database for status and history; the current
 recommendation + reasons come from latest_recommendation, written every
@@ -28,12 +29,13 @@ from functools import wraps
 
 from flask import Flask, Response, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
 from werkzeug.security import check_password_hash
-from database import Database, EXPORT_COLUMNS, SETTING_DEFAULTS
+from database import (Database, EXPORT_COLUMNS, HISTORY_BUCKET_SECONDS, SETTING_DEFAULTS)
 from paho.mqtt import publish as mqtt_publish
-
 
 from healthcheck import load_state, acknowledge_episode, save_state, load_nan_state, format_nan_duration, parse_ts
 from config import ConfigError, load_config
+from comparisons import COMPARISONS
+from lacrosse import SENSORS as LACROSSE_SENSORS
 
 
 app = Flask(__name__)
@@ -42,6 +44,24 @@ try:
 except ConfigError as e:
     print(f"Config error: {e}", flush=True)
     raise SystemExit(1)
+
+
+@app.context_processor
+def _static_url():
+    """Version static assets by file modification time.
+
+    Editing a CSS or JavaScript file changes its URL, so local
+    previews and Pi deploys never serve a stale cached copy and
+    nobody has to remember a manual version bump.
+    """
+    def static_url(filename):
+        path = os.path.join(app.static_folder, filename)
+        try:
+            version = int(os.path.getmtime(path))
+        except OSError:
+            version = 0
+        return url_for("static", filename=filename, v=version)
+    return {"static_url": static_url}
 
 def load_manifest(filename="version.json"):
     """Read a published firmware manifest from pi/firmware.
@@ -271,10 +291,332 @@ SETTING_CHOICES = {
 }
 
 
+# --- Comparisons page (issue #68, Module 5) ---
+# Admin-only and read-only. Current remains the only official
+# recommendation; this page only explains stored candidate
+# snapshots beside it. Five-minute snapshots are summarized from
+# the full range, while chart points are downsampled so a 30-day
+# request stays bounded on the Pi.
+COMPARISON_RANGES = {24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
+COMPARISON_DISAGREEMENT_LIMIT = 50
+
+
+def _comparison_definitions(db):
+    """Stored definitions plus code definitions not stored yet.
+
+    A definition is stored with its first snapshot. Listing the
+    code registry too keeps the page useful immediately after a
+    future comparison is deployed, before its first bucket.
+    Stored labels win because they are the labels beside history.
+    """
+    definitions = {}
+    for definition in COMPARISONS:
+        definitions[definition.id] = {
+            "id": definition.id,
+            "title": definition.title,
+            "description": definition.description,
+            "baseline_label": definition.baseline_label,
+            "candidate_label": definition.candidate_label,
+            "candidate_kind": definition.candidate_kind,
+            "created_at": None,
+        }
+    for row in db.get_comparison_definitions():
+        definitions[row["id"]] = row
+    return list(definitions.values())
+
+
+def _parse_snapshot_ts(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _snapshot_side(snapshot, side):
+    """One side of a snapshot in page-ready nested form."""
+    if snapshot is None:
+        return None
+    result = {
+        "state": snapshot.get(f"{side}_state"),
+        "direction": snapshot.get(f"{side}_direction"),
+        "reasons": snapshot.get(f"{side}_reasons") or [],
+    }
+    for zone in ("indoor", "outdoor"):
+        result[zone] = {
+            "temp_c": snapshot.get(f"{side}_{zone}_temp_c"),
+            "humidity": snapshot.get(f"{side}_{zone}_humidity"),
+            "dewpoint_c": snapshot.get(f"{side}_{zone}_dewpoint_c"),
+            "sensor_count": snapshot.get(
+                f"{side}_{zone}_sensor_count") or 0,
+        }
+    return result
+
+
+def _latest_comparison_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    return {
+        "ts": snapshot.get("ts"),
+        "bucket_ts": snapshot.get("bucket_ts"),
+        "season": snapshot.get("season"),
+        "baseline": _snapshot_side(snapshot, "baseline"),
+        "candidate": _snapshot_side(snapshot, "candidate"),
+    }
+
+
+def _average(values):
+    values = [value for value in values if value is not None]
+    return sum(values) / len(values) if values else None
+
+
+def _comparison_summary(snapshots, expected_buckets):
+    """Agreement from observed buckets only; gaps stay unknown."""
+    observed = len(snapshots)
+    agreement = sum(
+        1 for row in snapshots
+        if row["baseline_state"] == row["candidate_state"])
+    disagreement = observed - agreement
+    unknown = max(0, expected_buckets - observed)
+
+    def percent(part):
+        return (100.0 * part / observed) if observed else None
+
+    def temp_diff(zone):
+        return _average([
+            row[f"candidate_{zone}_temp_c"] - row[f"baseline_{zone}_temp_c"]
+            for row in snapshots
+            if row.get(f"candidate_{zone}_temp_c") is not None
+            and row.get(f"baseline_{zone}_temp_c") is not None
+        ])
+
+    baseline_open = sum(
+        1 for row in snapshots if row["baseline_state"] == "OPEN")
+    candidate_open = sum(
+        1 for row in snapshots if row["candidate_state"] == "OPEN")
+    return {
+        "expected_buckets": expected_buckets,
+        "observed_buckets": observed,
+        "unknown_buckets": unknown,
+        "coverage_percent": (
+            100.0 * observed / expected_buckets if expected_buckets else None),
+        "agreement_buckets": agreement,
+        "agreement_minutes": agreement * 5,
+        "agreement_percent": percent(agreement),
+        "disagreement_buckets": disagreement,
+        "disagreement_minutes": disagreement * 5,
+        "disagreement_percent": percent(disagreement),
+        "unknown_minutes": unknown * 5,
+        "baseline_open_buckets": baseline_open,
+        "baseline_open_minutes": baseline_open * 5,
+        "baseline_open_percent": percent(baseline_open),
+        "candidate_open_buckets": candidate_open,
+        "candidate_open_minutes": candidate_open * 5,
+        "candidate_open_percent": percent(candidate_open),
+        "average_indoor_temp_diff_c": temp_diff("indoor"),
+        "average_outdoor_temp_diff_c": temp_diff("outdoor"),
+    }
+
+
+def _comparison_points(snapshots, start, hours):
+    """Downsampled chart points; missing chart buckets are nulls.
+
+    1 day keeps every five-minute snapshot. 7 days averages
+    30-minute buckets and 30 days averages three-hour buckets.
+    OPEN and agreement values are fractions of observed snapshots
+    in the bucket, never fractions that pretend gaps were known.
+    """
+    bucket_minutes = COMPARISON_RANGES[hours]
+    bucket_count = hours * 60 // bucket_minutes
+    grouped = [[] for _ in range(bucket_count)]
+    for row in snapshots:
+        bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+        if bucket is None:
+            continue
+        index = int((bucket - start).total_seconds() // (bucket_minutes * 60))
+        if 0 <= index < bucket_count:
+            grouped[index].append(row)
+
+    points = []
+    for index, rows in enumerate(grouped):
+        ts = start + timedelta(minutes=index * bucket_minutes)
+        point = {
+            "ts": ts.isoformat(timespec="seconds"),
+            "observed_buckets": len(rows),
+            "expected_buckets": bucket_minutes // 5,
+        }
+        for side in ("baseline", "candidate"):
+            for zone in ("indoor", "outdoor"):
+                for field in ("temp_c", "dewpoint_c"):
+                    point[f"{side}_{zone}_{field}"] = _average([
+                        row.get(f"{side}_{zone}_{field}") for row in rows])
+            point[f"{side}_open_fraction"] = (
+                sum(1 for row in rows if row[f"{side}_state"] == "OPEN")
+                / len(rows) if rows else None)
+        for zone in ("indoor", "outdoor"):
+            point[f"{zone}_temp_diff_c"] = _average([
+                row[f"candidate_{zone}_temp_c"]
+                - row[f"baseline_{zone}_temp_c"]
+                for row in rows
+                if row.get(f"candidate_{zone}_temp_c") is not None
+                and row.get(f"baseline_{zone}_temp_c") is not None
+            ])
+        point["agreement_fraction"] = (
+            sum(1 for row in rows
+                if row["baseline_state"] == row["candidate_state"])
+            / len(rows) if rows else None)
+        points.append(point)
+    return points
+
+
+def _comparison_disagreements(snapshots):
+    """Contiguous disagreement periods, recent first and capped.
+
+    Adjacent five-minute buckets with the same two states form
+    one period. A missing bucket breaks the period because what
+    happened in the gap is unknown. Reasons are the unique
+    reasons seen during the period, capped for display.
+    """
+    periods = []
+    current = None
+    previous_bucket = None
+    for row in snapshots:
+        bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+        disagree = row["baseline_state"] != row["candidate_state"]
+        same_period = (
+            current is not None and disagree and bucket is not None
+            and previous_bucket is not None
+            and bucket - previous_bucket == timedelta(minutes=5)
+            and current["baseline_state"] == row["baseline_state"]
+            and current["candidate_state"] == row["candidate_state"])
+        if not same_period:
+            if current is not None:
+                periods.append(current)
+                current = None
+            if disagree and bucket is not None:
+                current = {
+                    "start_ts": row["bucket_ts"],
+                    "end_ts": row["bucket_ts"],
+                    "buckets": 0,
+                    "baseline_state": row["baseline_state"],
+                    "candidate_state": row["candidate_state"],
+                    "baseline_direction": row.get("baseline_direction"),
+                    "candidate_direction": row.get("candidate_direction"),
+                    "baseline_reasons": [],
+                    "candidate_reasons": [],
+                }
+        if current is not None and disagree:
+            current["end_ts"] = row["bucket_ts"]
+            current["buckets"] += 1
+            current["baseline_direction"] = row.get("baseline_direction")
+            current["candidate_direction"] = row.get("candidate_direction")
+            for side in ("baseline", "candidate"):
+                for reason in row.get(f"{side}_reasons") or []:
+                    reasons = current[f"{side}_reasons"]
+                    if reason not in reasons and len(reasons) < 4:
+                        reasons.append(reason)
+        previous_bucket = bucket
+    if current is not None:
+        periods.append(current)
+    for period in periods:
+        period["minutes"] = period["buckets"] * 5
+    recent = list(reversed(periods[-COMPARISON_DISAGREEMENT_LIMIT:]))
+    return {
+        "total": len(periods),
+        "returned": len(recent),
+        "truncated": len(periods) > len(recent),
+        "periods": recent,
+    }
+
+
+@app.route("/comparisons")
+@require_admin()
+def comparisons_page():
+    return render_template("comparisons.html")
+
+
+@app.route("/api/comparisons")
+@require_admin(api=True)
+def comparisons_api():
+    """One comparison's latest snapshot and bounded history."""
+    try:
+        hours = int(request.args.get("hours", "24"))
+    except ValueError:
+        hours = 0
+    if hours not in COMPARISON_RANGES:
+        return jsonify({
+            "ok": False,
+            "error": "hours must be 24, 168, or 720",
+        }), 400
+
+    db = Database(DB_PATH)
+    try:
+        definitions = _comparison_definitions(db)
+        requested = request.args.get("comparison")
+        definition = next(
+            (row for row in definitions if row["id"] == requested), None)
+        if requested and definition is None:
+            return jsonify({
+                "ok": False,
+                "error": "unknown comparison",
+            }), 404
+        if definition is None:
+            definition = definitions[0] if definitions else None
+        if definition is None:
+            return jsonify({
+                "ok": True,
+                "definitions": [],
+                "definition": None,
+                "hours": hours,
+                "latest": None,
+                "summary": _comparison_summary([], hours * 12),
+                "points": [],
+                "disagreements": {
+                    "total": 0, "returned": 0,
+                    "truncated": False, "periods": [],
+                },
+            })
+
+        now = datetime.now(timezone.utc)
+        end_bucket = now.replace(
+            minute=(now.minute // 5) * 5, second=0, microsecond=0)
+        expected = hours * 12
+        start_bucket = end_bucket - timedelta(minutes=(expected - 1) * 5)
+        rows = db.get_comparison_snapshots(
+            definition["id"], since=start_bucket, until=now,
+            limit=expected + 12)
+        snapshots = []
+        for row in rows:
+            bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+            if bucket is not None and start_bucket <= bucket <= end_bucket:
+                snapshots.append(row)
+        snapshots.sort(key=lambda row: row["bucket_ts"])
+        latest = db.get_latest_comparison_snapshot(definition["id"])
+    finally:
+        db.close()
+
+    return jsonify({
+        "ok": True,
+        "definitions": definitions,
+        "definition": definition,
+        "hours": hours,
+        "window_start": start_bucket.isoformat(timespec="seconds"),
+        "window_end": end_bucket.isoformat(timespec="seconds"),
+        "chart_bucket_minutes": COMPARISON_RANGES[hours],
+        "latest": _latest_comparison_snapshot(latest),
+        "summary": _comparison_summary(snapshots, expected),
+        "points": _comparison_points(snapshots, start_bucket, hours),
+        "disagreements": _comparison_disagreements(snapshots),
+    })
+
+
 @app.route("/settings")
 @require_admin()
 def settings_page():
     return render_template("settings.html")
+
 
 @app.route("/api/settings", methods=["GET", "POST"])
 @require_admin(api=True)
@@ -335,6 +677,7 @@ def system_settings():
     finally:
         db.close()
 
+
 @app.route("/api/thermostats")
 @require_admin(api=True)
 def thermostat_status():
@@ -383,6 +726,7 @@ def thermostat_status():
         }
     return jsonify({"ok": True, "thermostats": thermostats})
 
+
 @app.route("/login", methods=["GET", "POST"])
 @lan_only
 def login():
@@ -411,6 +755,7 @@ def login():
     return render_template("login.html", error=error,
                         disabled=not DASHBOARD_PASSWORD_HASH), status
 
+
 @app.route("/logout")
 @lan_only
 def logout():
@@ -418,16 +763,96 @@ def logout():
     return redirect(url_for("login"))
 
 
+def _lacrosse_card(db, slug):
+    """One active assigned La Crosse card by slug, or None."""
+    definition = next(
+        (item for item in LACROSSE_SENSORS
+         if slug == f"lacrosse-{item.key}"), None)
+    if definition is None:
+        return None
+    cards = db.get_lacrosse_sensors((definition,))
+    return cards[0] if cards else None
+
+
+def _public_lacrosse_card(db, slug):
+    """A La Crosse card allowed on the public page, or None.
+
+    Backyard Rain and Other/none stay admin-only. A sensor that
+    has never received data is also admin-only (Jacob,
+    2026-12-18); stale or bad sensors with a timestamp remain
+    public.
+    """
+    card = _lacrosse_card(db, slug)
+    if (card is None or card["sensor_key"] == "backyard-rain"
+            or card["type"] not in ("indoor", "outdoor")
+            or card["ts"] is None):
+        return None
+    return card
+
+
+def _current_card(db, slug):
+    """The visible Current card for a slug, or None.
+
+    get_location_sensor() only returns a location with a latest
+    reading from an active assigned device (or a legacy reading),
+    so a never-reporting Current sensor has no public card,
+    history, or availability.
+    """
+    sensor = db.get_location_sensor(slug)
+    if sensor is None or (sensor["node_id"] or "").startswith(
+            "lacrosse-"):
+        return None
+    return sensor
+
+
+def _history_metrics_response(db, slug, admin):
+    """One sensor's graph availability, source-separated.
+
+    Status/view refreshes no longer calculate this for every
+    sensor (#68, Module 3D). The browser preloads it after the
+    cards render and asks again only for the opened sensor if
+    the preload has not reached it yet.
+    """
+    if slug.startswith("lacrosse-"):
+        card = (_lacrosse_card(db, slug) if admin
+                else _public_lacrosse_card(db, slug))
+        if card is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 400
+        by_range = db.get_history_metrics_by_range(
+            card["location_id"], card["fields"],
+            node_prefix="lacrosse-")
+        source = "lacrosse"
+    else:
+        card = _current_card(db, slug)
+        if card is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 400
+        fields = (
+            ("temp_c", "humidity", "batt_v", "battery_percent")
+            if admin else ("temp_c", "humidity"))
+        by_range = db.get_history_metrics_by_range(
+            card["location_id"], fields)
+        source = "current"
+    return jsonify({
+        "ok": True,
+        "slug": slug,
+        "source": source,
+        "history_metrics": by_range["24"],
+        "history_metrics_by_range": by_range,
+    })
+
+
 @app.route("/api/view")
 def api_view():
     """Trimmed public status for the view page (issue #58).
         trimmed seasonal details
-    Only what the view page displays: verdict, reasons, and each
-    location's latest temperature and Relative Humidity (RH). No
-    Media Access Control (MAC) addresses, firmware versions,
-    device management, or health state -- those stay behind admin
-    in /api/status.
-    """
+        Only what the view page displays: verdict, reasons, and each
+        location's latest temperature and Relative Humidity (RH). No
+        Media Access Control (MAC) addresses, firmware versions,
+        device management, or health state -- those stay behind admin
+        in /api/status.
+        """
     db = Database(DB_PATH)
     try:
         verdict, reasons = db.get_latest_recommendation()
@@ -447,41 +872,119 @@ def api_view():
                 "temp_c": s["temp_c"],
                 "humidity": s["humidity"],
                 "ts": s["ts"],
+                # No graph availability in status refreshes
+                # (#68, Module 3D); /api/view/history/metrics
+                # serves it one sensor at a time after cards.
             }
             for s in db.get_location_sensors()
+            # La Crosse is not a Current sensor (#68). The view
+            # page averages this list, so cloud cards stay separate.
+            if not (s["node_id"] or "").startswith("lacrosse-")
+        ]
+        # Separate, source-labelled cloud cards (#68): never an
+        # input to the averages above. Other/none stays admin-only,
+        # like the ecobee thermostats, and so does a sensor that
+        # has never received data. Explicit allowlist, so no
+        # synthetic ID, model, zone, or offset can leak by accident.
+        public_keys = (
+            "source", "slug", "display_name", "type", "fields", "ts",
+            "temp_c", "temp_c_ts", "humidity", "humidity_ts",
+            "pressure_mbar", "pressure_mbar_ts",
+            "wind_speed_kmh", "wind_speed_kmh_ts",
+            "wind_heading_deg", "wind_heading_deg_ts",
+            "rain_value", "rain_unit", "rain_value_ts",
+        )
+        lacrosse_sensors = [
+            {key: s[key] for key in public_keys}
+            for s in db.get_lacrosse_sensors(LACROSSE_SENSORS)
+            if s["type"] in ("indoor", "outdoor")
+            and s["ts"] is not None
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
-                        "seasonal": seasonal, "sensors": sensors})
+                        "seasonal": seasonal, "sensors": sensors,
+                        "lacrosse_sensors": lacrosse_sensors})
     finally:
         db.close()
 
+def _history_hours():
+    """Validated individual-sensor graph range, or None.
 
-@app.route("/api/view/history")
-def api_view_history():
-    """24h history for one location, for the view page card modal
-    (issue #60). Public like /api/view: timestamps, temperature,
-    humidity only. Location is a slug from /api/view."""
-    slug = request.args.get("location", "")
+    Only the three Module 3C ranges are accepted; the averages
+    endpoint keeps its separate 8/24-hour behavior.
+    """
     try:
         hours = int(request.args.get("hours", 24))
     except ValueError:
+        return None
+    return hours if hours in HISTORY_BUCKET_SECONDS else None
+
+@app.route("/api/view/history")
+def api_view_history():
+    """
+    24h history for one location, for the view page card modal
+    (issue #60). Public like /api/view. Current locations return
+    timestamps, temperature, and humidity only. The four public
+    La Crosse cards (#68, Module 3B) also return their weather
+    fields through an explicit allowlist; Backyard Rain, any
+    Other/none cloud card, and any sensor that has never
+    received data stay admin-only. Location is a slug from
+    /api/view.
+    """
+    slug = request.args.get("location", "")
+    try:
+        hours = _history_hours()
+        if hours is None:
+            return jsonify({"ok": False,
+                            "error": "hours must be 24, 168, or 720"}), 400
+    except ValueError:
         return jsonify({"ok": False,
                         "error": "hours must be an integer"}), 400
-    if not 1 <= hours <= 72:
-        return jsonify({"ok": False,
-                        "error": "hours must be 1-72"}), 400
     db = Database(DB_PATH)
     try:
-        location = db.get_location_by_slug(slug)
-        if location is None:
+        if slug.startswith("lacrosse-"):
+            card = _public_lacrosse_card(db, slug)
+            if card is None:
+                return jsonify({"ok": False,
+                                "error": f"unknown location: {slug}"}), 400
+            
+            keys = ("ts",) + tuple(card["fields"])
+
+            if "wind_speed_kmh" in card["fields"]:
+                keys += ("wind_speed_avg_kmh", "wind_gust_kmh")
+
+            if "rain_value" in card["fields"]:
+                keys += ("rain_unit",)
+
+            rows = db.get_lacrosse_history(card["location_id"], hours)
+            return jsonify([{key: r[key] for key in keys} for r in rows])
+
+        card = _current_card(db, slug)
+        if card is None:
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 400
-        rows = db.get_history(location["id"], hours)
+
+        rows = db.get_history(card["location_id"], hours)
         return jsonify([
             {"ts": r["ts"], "temp_c": r["temp_c"],
              "humidity": r["humidity"]}
             for r in rows
         ])
+    finally:
+        db.close()
+
+
+@app.route("/api/view/history/metrics")
+def api_view_history_metrics():
+    """Graph availability for one public sensor (#68, Module 3D).
+
+    Kept out of /api/view so cards render first. The browser
+    preloads this after visible rendering, then preloads the
+    default-range history; opening a card jumps that queue.
+    """
+    slug = request.args.get("location", "")
+    db = Database(DB_PATH)
+    try:
+        return _history_metrics_response(db, slug, admin=False)
     finally:
         db.close()
 
@@ -507,8 +1010,15 @@ def api_averages():
 def api_status():
     db = Database(DB_PATH)
     try:
-        sensors = db.get_location_sensors()
-        unassigned = db.get_unassigned_devices()
+        # Current sensors only here (#68): this list feeds admin
+        # health and firmware. Cloud cards are separate below.
+        # Active-unassigned La Crosse has no normal UI path and
+        # stays hidden rather than looking assignable.
+        sensors = [s for s in db.get_location_sensors()
+                if not (s["node_id"] or "").startswith("lacrosse-")]
+        unassigned = [d for d in db.get_unassigned_devices()
+                    if not (d["mac"] or "").startswith("lacrosse:")]
+        lacrosse_sensors = db.get_lacrosse_sensors(LACROSSE_SENSORS)
         verdict, reasons = db.get_latest_recommendation()
         seasonal = db.get_latest_recommendation_details()
         alerts = db.get_nws_alerts()
@@ -538,8 +1048,30 @@ def api_status():
             minutes = (now - parse_ts(stuck_since)).total_seconds() / 60
             stuck_sensors[node_id] = format_nan_duration(minutes)    
         return jsonify(
-            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, "node_status": node_status, "pending_node_updates": pending_node_updates, "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, "new_devices": new_devices, "health": health_state, "suspects": suspects, "stuck_sensors": stuck_sensors}
+            {"recommendation": verdict, "reasons": reasons, "seasonal": seasonal, 
+             "sensors": sensors, "unassigned_devices": unassigned, "alerts": alerts, 
+             "node_status": node_status, "pending_node_updates": pending_node_updates, 
+             "latest_fw_version": latest_fw, "latest_gateway_fw_version": latest_gateway_fw, 
+             "new_devices": new_devices, "health": health_state, "suspects": suspects, 
+             "stuck_sensors": stuck_sensors, "lacrosse_sensors": lacrosse_sensors}
         )
+    finally:
+        db.close()
+
+
+@app.route("/api/history/metrics")
+@require_admin(api=True)
+def history_metrics():
+    """Graph availability for one admin sensor (#68, Module 3D).
+
+    Location is the stable card slug for both Current and
+    La Crosse sensors, so future card sorting cannot invalidate
+    the browser cache. Battery metrics are admin-only here.
+    """
+    slug = request.args.get("location", "")
+    db = Database(DB_PATH)
+    try:
+        return _history_metrics_response(db, slug, admin=True)
     finally:
         db.close()
 
@@ -548,13 +1080,26 @@ def api_status():
 @require_admin(api=True)
 def history():
     node_id = request.args.get("node_id")
-    hours = int(request.args.get("hours", 24))
+    hours = _history_hours()
+    if hours is None:
+        return jsonify({"ok": False,
+                        "error": "hours must be 24, 168, or 720"}), 400
     db = Database(DB_PATH)
     try:
-        # Aggregates are per location, not per node: map the node to
-        # its location from its latest reading, then let get_history
-        # pick the table by range (raw <= 72h, hourly <= 90d, daily
-        # beyond). A node that never reported has no history.
+        if (node_id or "").startswith("lacrosse-"):
+            # La Crosse weather fields live only in raw readings
+            # (#68), so cloud history is bucketed from raw rows
+            # and source-separated. All five sensors are allowed
+            # here, including admin-only Backyard Rain. A sensor
+            # with no readings in the range returns an empty
+            # list, not an error.
+            location = db.get_location_by_slug(node_id)
+            if location is None:
+                return jsonify([])
+            return jsonify(db.get_lacrosse_history(location["id"], hours))
+        # History is per location, not per node: map the node to
+        # its location from its latest reading. A node that never
+        # reported has no history.
         location_id = db.get_location_id_for_node(node_id)
         if location_id is None:
             return jsonify([])
@@ -564,7 +1109,6 @@ def history():
 
 
 EXPORT_RAW_MAX_DAYS = 366
-
 
 @app.route("/api/export")
 @require_admin(api=True)
@@ -642,9 +1186,9 @@ def update_node(node_id):
     if node_id == "indoor0":
         return jsonify({"ok": False,
                         "error": "gateway uses /api/gateway/update"}), 400
-    if node_id.startswith("ecobee-"):
+    if node_id.startswith(("ecobee-", "lacrosse-")):
         return jsonify({"ok": False,
-                        "error": "ecobee nodes have no ESP32 firmware"}), 400
+                        "error": "synthetic nodes have no ESP32 firmware"}), 400
     manifest = load_manifest()
     if manifest is None:
         return jsonify({"ok": False, "error": "no firmware published"}), 503
@@ -727,11 +1271,12 @@ def remove_device(mac):
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # The gateway tracks ESP32 nodes by node_id. Ecobee nodes
-        # never went through it, so removing one is database-only
-        # and cannot fail on a bogus gateway command (issue #65).
+        # The gateway tracks ESP32 nodes by node_id. Ecobee and
+        # La Crosse nodes never went through it, so removing one is
+        # database-only and cannot fail on a bogus gateway command.
         row = None
-        if not (device.get("sensor_type") or "").startswith("ecobee"):
+        if not (device.get("sensor_type") or "").startswith(
+                ("ecobee", "lacrosse")):
             row = db.conn.execute(
                 "SELECT node_id FROM readings WHERE device_id = ? ORDER BY ts DESC LIMIT 1",
                 (mac,),
@@ -868,9 +1413,10 @@ def device_settings():
         device = db.get_device(mac)
         if device is None:
             return jsonify({"ok": False, "error": "unknown device"}), 404
-        # Synthetic ecobee nodes have no gateway LED (issue #65).
+        # Synthetic ecobee/La Crosse nodes have no gateway LED.
         # Force this here too, not only by hiding the modal field.
-        if (device.get("sensor_type") or "").startswith("ecobee"):
+        if (device.get("sensor_type") or "").startswith(
+                ("ecobee", "lacrosse")):
             number = None
         ok, err = db.set_display_number(mac, number)
         if not ok:
