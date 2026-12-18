@@ -18,6 +18,17 @@ const OTA_FRESH_MS = 10 * 60 * 1000;
 const STALE_MS = 15 * 60 * 1000;
 const STATUS_INTERVAL_MS = 5.1 * 60 * 1000;
 let statusTimer = null;
+let visibleGraphSensors = [];
+
+// Admin graph endpoints (#68, Module 3E). Availability is keyed
+// by stable slug; history keeps its existing node_id route.
+const graphOptions = {
+  includeBattery: true,
+  availabilityUrl: (sensor) =>
+    `/api/history/metrics?location=${encodeURIComponent(sensor.slug)}`,
+  historyUrl: (sensor, hours) =>
+    `/api/history?node_id=${encodeURIComponent(sensor.node_id)}&hours=${hours}`,
+};
 
 const unitLabel = () => (unit === "F" ? "°F" : "°C");
 const convertTemp = (c) =>
@@ -584,12 +595,13 @@ function renderStatus(data) {
     ...(data.sensors || []),
     ...(data.lacrosse_sensors || []),
   ];
+  visibleGraphSensors = [];
   for (const type of ["indoor", "outdoor", "other"]) {
     const rowsEl = document.getElementById("rows-" + type);
     const cardsEl = document.getElementById("cards-" + type);
     rowsEl.innerHTML = "";
     cardsEl.innerHTML = "";
-    displaySensors
+    const ordered = displaySensors
       .filter((s) =>
         type === "other"
           ? !["indoor", "outdoor"].includes(s.type)
@@ -599,20 +611,36 @@ function renderStatus(data) {
         (a, b) =>
           isStale(a) - isStale(b) ||
           a.display_name.localeCompare(b.display_name),
-      )
-      .forEach((s) => {
-        rowsEl.appendChild(nodeRow(s, data));
-        cardsEl.appendChild(nodeCard(s, data));
-      });
+      );
+    ordered.forEach((s) => {
+      rowsEl.appendChild(nodeRow(s, data));
+      cardsEl.appendChild(nodeCard(s, data));
+    });
+    visibleGraphSensors.push(...ordered);
   }
   document.getElementById("otherSection").hidden = !displaySensors.some(
     (s) => !["indoor", "outdoor"].includes(s.type),
   );
   renderNewDevices(data);
   if (modalSensor) {
-    const fresh = displaySensors.find((s) => s.slug === modalSensor.slug);
-    if (fresh) fillModalInfo(fresh);
+    const fresh = displaySensors.find(
+      (s) =>
+        s.slug === modalSensor.slug &&
+        isLaCrosse(s) === isLaCrosse(modalSensor),
+    );
+    if (fresh) {
+      // Status refreshes update card/settings info without
+      // disturbing an open or loading graph.
+      if (modalSensor.history_metrics_by_range)
+        applyGraphAvailability(fresh, {
+          history_metrics: modalSensor.history_metrics,
+          history_metrics_by_range: modalSensor.history_metrics_by_range,
+        });
+      fillModalInfo(fresh);
+    }
   }
+  // Health/cards are rendered; graph preload starts after paint.
+  queueGraphPreload(visibleGraphSensors, graphOptions);
 }
 
 async function loadStatus() {
@@ -701,13 +729,20 @@ function fillModalInfo(s) {
   document.getElementById("firmwareNote").hidden = isEcobee(s) || isLaCrosse(s);
   document.getElementById("fieldOffsetRow").hidden =
     isLaCrosse(s) && !s.fields.includes("temp_c");
-  // No graph information in the last 30 days, no graph button.
-  // Per-range availability is the backend check, so a stale
-  // sensor with older history still gets the button.
-  document.getElementById("modalGraphBtn").hidden = !sensorHistoryMetrics(
-    s,
-    720,
-  ).length;
+  // Show Graph is normally known from background preload. If
+  // this card was opened first, keep the row's reserved height
+  // and fill the button in when availability arrives. No graph
+  // information in the last 30 days means no button at all.
+  cachedGraphAvailability(s);
+  const graphBtn = document.getElementById("modalGraphBtn");
+  const graphStatus = document.getElementById("modalGraphStatus");
+  if (!s.history_metrics_by_range) {
+    graphBtn.hidden = true;
+    graphStatus.textContent = "";
+  } else {
+    graphBtn.hidden = !sensorHistoryMetrics(s, 720).length;
+    graphStatus.textContent = "";
+  }
 
   const updateBtn = document.getElementById("modalUpdate");
 
@@ -733,8 +768,20 @@ async function openNodeModal(s) {
   ).toFixed(1);
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
-  modalHours = sensorInitialHistoryHours(s, true);
-  fillModalInfo(s);
+  // Show Graph is normally known from background preload. If
+  // this card was opened first, keep the row's reserved height
+  // and fill the button in when availability arrives. No graph
+  // information in the last 30 days means no button at all.
+  cachedGraphAvailability(s);
+  const graphBtn = document.getElementById("modalGraphBtn");
+  const graphStatus = document.getElementById("modalGraphStatus");
+  if (!s.history_metrics_by_range) {
+    graphBtn.hidden = true;
+    graphStatus.textContent = "";
+  } else {
+    graphBtn.hidden = !sensorHistoryMetrics(s, 720).length;
+    graphStatus.textContent = "";
+  }
   modalRows = null;
   modalMetric = sensorDefaultMetric(s, null, true, null, modalHours);
   document.getElementById("nodeModal").hidden = false;
@@ -743,6 +790,38 @@ async function openNodeModal(s) {
   if (modalChart) {
     modalChart.destroy();
     modalChart = null;
+  }
+  if (!s.history_metrics_by_range) {
+    // Opening jumps the preload queue without blocking settings.
+    loadGraphAvailability(s, graphOptions, true)
+      .then(() => {
+        if (!sameGraphSensor(modalSensor, s)) return;
+        applyGraphAvailability(modalSensor, {
+          history_metrics: s.history_metrics,
+          history_metrics_by_range: s.history_metrics_by_range,
+        });
+        modalHours = sensorInitialHistoryHours(modalSensor, true);
+        modalMetric = sensorDefaultMetric(
+          modalSensor,
+          null,
+          true,
+          modalMetric,
+          modalHours,
+        );
+        fillModalInfo(modalSensor);
+        updateModalGraphLabels(!document.getElementById("modalGraph").hidden);
+        if (sensorHistoryMetrics(modalSensor, modalHours).length) {
+          loadGraphHistory(modalSensor, modalHours, graphOptions, true).catch(
+            console.error,
+          );
+        }
+      })
+      .catch((error) => {
+        console.error(error);
+        if (sameGraphSensor(modalSensor, s))
+          document.getElementById("modalGraphStatus").textContent =
+            "Could not load graph availability.";
+      });
   }
 }
 
@@ -794,15 +873,47 @@ function renderModalChart() {
     );
 }
 
+function showModalGraphStatus(message) {
+  const empty = document.getElementById("modalGraphEmpty");
+  empty.textContent = message;
+  empty.hidden = false;
+  document.getElementById("modalChart").hidden = true;
+  document.getElementById("modalMetricToggle").hidden = true;
+  const rangeToggle = document.getElementById("modalRangeToggle");
+  rangeToggle.innerHTML = sensorRangeButtons(modalHours);
+  rangeToggle.hidden = false;
+}
+
 async function loadModalChart(s) {
   const request = ++modalGraphRequest;
   const hours = modalHours;
-  const rows = await (
-    await fetch(`/api/history?node_id=${s.node_id}&hours=${hours}`)
-  ).json();
-  if (request !== modalGraphRequest || modalSensor !== s) return;
-  modalRows = rows;
-  renderModalChart();
+  modalRows = null;
+  showModalGraphStatus("Loading graph…");
+  try {
+    await loadGraphAvailability(s, graphOptions, true);
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, s))
+      return;
+    applyGraphAvailability(modalSensor, {
+      history_metrics: s.history_metrics,
+      history_metrics_by_range: s.history_metrics_by_range,
+    });
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      null,
+      true,
+      modalMetric,
+      hours,
+    );
+    const rows = await loadGraphHistory(s, hours, graphOptions, true);
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, s))
+      return;
+    modalRows = rows;
+    renderModalChart();
+  } catch (error) {
+    console.error(error);
+    if (request === modalGraphRequest && sameGraphSensor(modalSensor, s))
+      showModalGraphStatus("Could not load graph.");
+  }
 }
 
 document
@@ -812,7 +923,15 @@ document
     const hidden = graphEl.hidden;
     graphEl.hidden = !hidden;
     updateModalGraphLabels(hidden);
-    if (hidden && modalSensor && !modalRows) await loadModalChart(modalSensor);
+    if (hidden && modalSensor) {
+      const cached = cachedGraphHistory(modalSensor, modalHours);
+      if (cached && !modalRows) {
+        modalRows = cached;
+        renderModalChart();
+      } else if (!modalRows) {
+        await loadModalChart(modalSensor);
+      }
+    }
   });
 
 document
@@ -821,16 +940,6 @@ document
     const btn = e.target.closest("button");
     if (!btn || !modalSensor) return;
     modalHours = Number(btn.dataset.hours);
-    modalRows = null;
-    modalMetric = sensorDefaultMetric(
-      modalSensor,
-      null,
-      true,
-      modalMetric,
-      modalHours,
-    );
-    document.getElementById("modalRangeToggle").innerHTML =
-      sensorRangeButtons(modalHours);
     updateModalGraphLabels(true);
     await loadModalChart(modalSensor);
   });

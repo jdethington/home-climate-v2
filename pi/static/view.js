@@ -7,7 +7,19 @@ let chartMode = "temp";
 let showCards = localStorage.getItem("homeclimate-cards") !== "off";
 let lastView = null;
 let lastAverages = {};
+let visibleGraphSensors = [];
+let graphPreloadReady = false;
 const charts = {};
+
+// Public graph endpoints (#68, Module 3E). Availability and
+// history are separate from /api/view so cards render first.
+const graphOptions = {
+  includeBattery: false,
+  availabilityUrl: (sensor) =>
+    `/api/view/history/metrics?location=${encodeURIComponent(sensor.slug)}`,
+  historyUrl: (sensor, hours) =>
+    `/api/view/history?location=${encodeURIComponent(sensor.slug)}&hours=${hours}`,
+};
 
 const STALE_MS = 15 * 60 * 1000;
 
@@ -121,18 +133,22 @@ function sensorCard(s) {
 }
 
 function renderCards(sensors) {
+  visibleGraphSensors = [];
   for (const type of ["indoor", "outdoor"]) {
     const el = document.getElementById("cards-" + type);
     el.innerHTML = "";
-    sensors
+    const ordered = sensors
       .filter((s) => s.type === type)
       // Fresh first, stale last; name order within each group.
       .sort(
         (a, b) =>
           isStale(a) - isStale(b) ||
           a.display_name.localeCompare(b.display_name),
-      )
-      .forEach((s) => el.appendChild(sensorCard(s)));
+      );
+    ordered.forEach((s) => el.appendChild(sensorCard(s)));
+    // Preload in displayed order; cache identity is source+slug,
+    // so a future sort/manual order only changes queue order.
+    visibleGraphSensors.push(...ordered);
   }
 }
 
@@ -152,17 +168,31 @@ function renderView(data) {
   renderAverages(data.sensors || []);
   // Display together by place; averages above stay Current-only.
   renderCards([...(data.sensors || []), ...(data.lacrosse_sensors || [])]);
-  if (modalSensor && isLaCrosse(modalSensor)) {
-    const fresh = (data.lacrosse_sensors || []).find(
-      (s) => s.slug === modalSensor.slug,
+  if (graphPreloadReady) queueGraphPreload(visibleGraphSensors, graphOptions);
+  if (modalSensor) {
+    const fresh = [
+      ...(data.sensors || []),
+      ...(data.lacrosse_sensors || []),
+    ].find(
+      (s) =>
+        s.slug === modalSensor.slug &&
+        isLaCrosse(s) === isLaCrosse(modalSensor),
     );
     if (fresh) {
+      // A status refresh must not disturb an open/loading graph.
+      if (modalSensor.history_metrics_by_range)
+        applyGraphAvailability(fresh, {
+          history_metrics: modalSensor.history_metrics,
+          history_metrics_by_range: modalSensor.history_metrics_by_range,
+        });
+      cachedGraphAvailability(fresh);
       modalSensor = fresh;
       document.getElementById("modalTitle").textContent =
         fresh.display_name + " — " + historyRange(modalHours).title;
-      document.getElementById("modalInfo").innerHTML =
-        lacrosseDetailRows(fresh);
-      renderModalChart();
+      document.getElementById("modalInfo").innerHTML = isLaCrosse(fresh)
+        ? lacrosseDetailRows(fresh)
+        : "";
+      if (modalRows) renderModalChart();
     }
   }
 }
@@ -231,9 +261,27 @@ function renderChart(canvasId, rows) {
 
 async function loadCharts() {
   for (const hours of [8, 24]) {
-    const rows = await (await fetch(`/api/averages?hours=${hours}`)).json();
-    lastAverages[hours] = rows;
-    renderChart(`chart-${hours}h`, rows);
+    const status = document.getElementById(`chart-${hours}h-status`);
+    const canvas = document.getElementById(`chart-${hours}h`);
+    if (!lastAverages[hours]) {
+      status.textContent = "Loading graph…";
+      status.hidden = false;
+      canvas.hidden = true;
+    }
+    try {
+      const rows = await fetchGraphJson(`/api/averages?hours=${hours}`);
+      lastAverages[hours] = rows;
+      status.hidden = true;
+      canvas.hidden = false;
+      renderChart(`chart-${hours}h`, rows);
+    } catch (error) {
+      console.error(error);
+      if (!lastAverages[hours]) {
+        status.textContent = "Could not load graph.";
+        status.hidden = false;
+        canvas.hidden = true;
+      }
+    }
   }
 }
 
@@ -262,7 +310,7 @@ document.getElementById("chartToggle").addEventListener("click", (e) => {
     .forEach((b) => b.classList.toggle("active", b === btn));
   rerenderCharts();
 
-  if (modalSensor && !isLacrosse(modalSensor))
+  if (modalSensor && !isLaCrosse(modalSensor))
     modalMetric = sensorDefaultMetric(
       modalSensor,
       modalRows,
@@ -406,63 +454,107 @@ function renderModalChart() {
   });
 }
 
-async function loadSensorModalChart(sensor) {
-  const request = ++modalGraphRequest;
-  const hours = modalHours;
-  const rows = await (
-    await fetch(`/api/view/history?location=${sensor.slug}&hours=${hours}`)
-  ).json();
-  if (request !== modalGraphRequest || modalSensor !== sensor) return;
-  modalRows = rows;
-  renderModalChart();
+function showModalGraphStatus(message) {
+  const empty = document.getElementById("modalGraphEmpty");
+  empty.textContent = message;
+  empty.hidden = false;
+  document.getElementById("modalChart").hidden = true;
+  document.getElementById("modalMetricToggle").hidden = true;
+  const rangeToggle = document.getElementById("modalRangeToggle");
+  rangeToggle.innerHTML = sensorRangeButtons(modalHours || 24);
+  rangeToggle.hidden = false;
 }
 
-async function showLaCrosseModal(sensor) {
-  modalSensor = sensor;
-  modalHours = sensorInitialHistoryHours(sensor, false);
+async function loadSensorModalChart(sensor, chooseInitial = false) {
+  const request = ++modalGraphRequest;
   modalRows = null;
-  modalMetric = sensorDefaultMetric(sensor, null, false, null, modalHours);
-  document.getElementById("modalTitle").textContent =
-    sensor.display_name + " — " + historyRange(modalHours).title;
-  document.getElementById("modalInfo").innerHTML = lacrosseDetailRows(sensor);
-  document.getElementById("sensorModal").hidden = false;
-  await loadSensorModalChart(sensor);
+  showModalGraphStatus("Loading graph…");
+  try {
+    // Clicking jumps the preload queue; an identical in-flight
+    // preload request is shared through the cache promise.
+    await loadGraphAvailability(sensor, graphOptions, true);
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, sensor))
+      return;
+    applyGraphAvailability(modalSensor, {
+      history_metrics: sensor.history_metrics,
+      history_metrics_by_range: sensor.history_metrics_by_range,
+    });
+    if (chooseInitial)
+      modalHours = sensorInitialHistoryHours(modalSensor, false);
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      null,
+      false,
+      modalMetric || (chartMode === "temp" ? "temp_c" : "humidity"),
+      modalHours,
+    );
+    document.getElementById("modalTitle").textContent =
+      modalSensor.display_name + " — " + historyRange(modalHours).title;
+    showModalGraphStatus("Loading graph…");
+    const rows = await loadGraphHistory(
+      modalSensor,
+      modalHours,
+      graphOptions,
+      true,
+    );
+    if (request !== modalGraphRequest || !sameGraphSensor(modalSensor, sensor))
+      return;
+    modalRows = rows;
+    renderModalChart();
+  } catch (error) {
+    console.error(error);
+    if (request === modalGraphRequest && sameGraphSensor(modalSensor, sensor))
+      showModalGraphStatus("Could not load graph.");
+  }
 }
 
 async function openSensorModal(sensor) {
-  if (isLaCrosse(sensor)) return showLaCrosseModal(sensor);
   modalSensor = sensor;
-  modalHours = sensorInitialHistoryHours(sensor, false);
+  cachedGraphAvailability(sensor);
+  modalHours = sensor.history_metrics_by_range
+    ? sensorInitialHistoryHours(sensor, false)
+    : 24;
   modalRows = null;
-  modalMetric = sensorDefaultMetric(
-    sensor,
-    null,
-    false,
-    chartMode === "temp" ? "temp_c" : "humidity",
-    modalHours,
-  );
-  document.getElementById("modalChart").hidden = false;
-  document.getElementById("modalInfo").innerHTML = "";
+  modalMetric = isLaCrosse(sensor)
+    ? null
+    : chartMode === "temp"
+      ? "temp_c"
+      : "humidity";
+  document.getElementById("modalInfo").innerHTML = isLaCrosse(sensor)
+    ? lacrosseDetailRows(sensor)
+    : "";
   document.getElementById("modalTitle").textContent =
     sensor.display_name + " — " + historyRange(modalHours).title;
   document.getElementById("sensorModal").hidden = false;
-  await loadSensorModalChart(sensor);
+  await loadSensorModalChart(sensor, true);
 }
 
-function openAveragesModal(hours) {
+async function openAveragesModal(hours) {
   modalSensor = null;
   modalMetric = null;
   modalHours = hours;
-  modalRows = lastAverages[hours] || [];
+  modalRows = lastAverages[hours] || null;
   document.getElementById("modalInfo").innerHTML = "";
   document.getElementById("modalTitle").textContent =
     `Average indoor vs outdoor — last ${hours} hours`;
   document.getElementById("sensorModal").hidden = false;
-  renderModalChart();
+  if (modalRows) {
+    renderModalChart();
+    return;
+  }
+  const request = ++modalGraphRequest;
+  showModalGraphStatus("Loading graph…");
+  document.getElementById("modalRangeToggle").hidden = true;
+  await loadCharts();
+  if (request !== modalGraphRequest || modalSensor) return;
+  modalRows = lastAverages[hours] || null;
+  if (modalRows) renderModalChart();
+  else showModalGraphStatus("Could not load graph.");
 }
 
 function closeSensorModal() {
   document.getElementById("sensorModal").hidden = true;
+  modalGraphRequest++;
   modalSensor = null;
   modalHours = null;
   modalRows = null;
@@ -475,18 +567,8 @@ document
     const btn = e.target.closest("button");
     if (!btn || !modalSensor) return;
     modalHours = Number(btn.dataset.hours);
-    modalRows = null;
-    modalMetric = sensorDefaultMetric(
-      modalSensor,
-      null,
-      false,
-      modalMetric,
-      modalHours,
-    );
     document.getElementById("modalTitle").textContent =
       modalSensor.display_name + " — " + historyRange(modalHours).title;
-    document.getElementById("modalRangeToggle").innerHTML =
-      sensorRangeButtons(modalHours);
     await loadSensorModalChart(modalSensor);
   });
 
@@ -529,7 +611,13 @@ document.getElementById("cardsSwitch").addEventListener("change", (e) => {
 
 applyUnitUI();
 applyCardsUI();
-loadView().catch(console.error);
-loadCharts().catch(console.error);
+// Cards/recommendation first, visible averages graphs second,
+// individual graph preload only after both have had their turn.
+loadView()
+  .then(() => loadCharts())
+  .catch(console.error)
+  .finally(() => {
+    graphPreloadReady = true;
+    queueGraphPreload(visibleGraphSensors, graphOptions);
+  });
 setInterval(() => loadView().catch(console.error), 60 * 1000);
-setInterval(() => loadCharts().catch(console.error), 5 * 60 * 1000);

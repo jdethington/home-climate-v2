@@ -414,6 +414,19 @@ MIGRATIONS = {
 
     17: _migrate_17,
 
+    18: [
+        # Hybrid dashboard loading (#68, Module 3D): latest-card
+        # lookups must not scan a device's or location's history
+        # when it moved, was unassigned, or has no legacy rows.
+        """CREATE INDEX IF NOT EXISTS
+            idx_readings_device_location_ts
+            ON readings (device_id, location_id, ts)""",
+        """CREATE INDEX IF NOT EXISTS
+            idx_readings_legacy_location_ts
+            ON readings (location_id, ts)
+            WHERE device_id IS NULL""",
+    ],
+
 }
 
 def _now_iso():
@@ -678,42 +691,40 @@ class Database:
         result = {str(hours): [] for hours in ranges}
         if not fields:
             return result
-        selects = []
-        params = []
-        for hours in ranges:
-            for field in fields:
-                selects.append(
-                    "MAX(CASE WHEN ts >= "
-                    "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?) "
-                    f"AND {field} IS NOT NULL "
-                    "THEN 1 ELSE 0 END)")
-                params.append(f"-{hours} hours")
-        where_params = [location_id]
         if node_prefix:
             node_clause = " AND node_id LIKE ?"
-            where_params.append(node_prefix + "%")
+            node_params = [node_prefix + "%"]
         else:
             node_clause = " AND node_id NOT LIKE 'lacrosse-%'"
-        # Bound the scan to the widest range in WHERE, not only
-        # inside each CASE: without this, every status poll scans
-        # the location's entire history on the Pi. The stored
-        # timestamp format compares correctly as text and lets
-        # SQLite use the (location_id, ts) index.
-        row = self.conn.execute(
-            f"""SELECT {", ".join(selects)} FROM readings
-                WHERE location_id = ?{node_clause}
-                AND ts >= strftime(
-                    '%Y-%m-%dT%H:%M:%S+00:00', 'now', ?)
-                AND ts <= strftime(
-                    '%Y-%m-%dT%H:%M:%S+00:00', 'now')""",
-            params + where_params + [f"-{max(ranges)} hours"],
-        ).fetchone()
-        index = 0
-        for hours in ranges:
-            for field in fields:
-                if row[index]:
+            node_params = []
+        widest = max(ranges)
+        now = datetime.now(timezone.utc)
+        cutoffs = {
+            hours: _utc_iso(now - timedelta(hours=hours))
+            for hours in ranges
+        }
+        for field in fields:
+            # One bounded index lookup per field (#68, Module 3D):
+            # walk (location_id, ts) backward from now to the
+            # newest non-null value, stopping at the widest graph
+            # range. The old aggregate examined every reading in
+            # that range for every sensor on every status poll.
+            # The stored timestamp format compares correctly as
+            # text, which is what lets SQLite use the index.
+            row = self.conn.execute(
+                f"""SELECT ts FROM readings
+                    WHERE location_id = ?{node_clause}
+                    AND {field} IS NOT NULL
+                    AND ts >= ? AND ts <= ?
+                    ORDER BY ts DESC LIMIT 1""",
+                [location_id] + node_params
+                + [cutoffs[widest], _utc_iso(now)],
+            ).fetchone()
+            if row is None:
+                continue
+            for hours in ranges:
+                if row[0] >= cutoffs[hours]:
                     result[str(hours)].append(field)
-                index += 1
         return result
 
     def _bucketed_history(self, location_id, hours, lacrosse=False):
@@ -1217,6 +1228,91 @@ class Database:
             return None
         return {"id": row[0], "slug": row[1], "display_name": row[2], "type": row[3], "zone_role": row[4]}
 
+    def _latest_location_sensor(self, location, devices):
+        """Newest visible card candidate for one location.
+
+        ``location`` is (id, slug, display_name, type, zone_role)
+        and ``devices`` are active devices currently assigned
+        there. Each device is asked for its newest reading at
+        this location through the (device_id, location_id, ts)
+        index; legacy no-device readings use their partial
+        (location_id, ts) index. No grouped history scan.
+        """
+        candidates = []
+        for device in devices:
+            reading = self.conn.execute(
+                """SELECT node_id, ts, temp_c, humidity, batt_v,
+                        fw_version, battery_percent
+                    FROM readings
+                    WHERE device_id = ? AND location_id = ?
+                    ORDER BY ts DESC LIMIT 1""",
+                (device[0], location[0]),
+            ).fetchone()
+            if reading is None:
+                continue
+            candidates.append({
+                "location_id": location[0], "slug": location[1],
+                "display_name": location[2], "type": location[3],
+                "zone_role": location[4], "node_id": reading[0],
+                "device_mac": device[0], "ts": reading[1],
+                "temp_c": reading[2], "humidity": reading[3],
+                "batt_v": reading[4], "fw_version": reading[5],
+                "device_name": device[1],
+                "display_number": device[2],
+                "temp_offset_c": (
+                    device[3] if device[3] is not None else 0.0),
+                "sensor_type": device[4],
+                "battery_percent": reading[6],
+            })
+        reading = self.conn.execute(
+            """SELECT node_id, ts, temp_c, humidity, batt_v,
+                    fw_version, battery_percent
+                FROM readings
+                WHERE location_id = ? AND device_id IS NULL
+                ORDER BY ts DESC LIMIT 1""",
+            (location[0],),
+        ).fetchone()
+        if reading is not None:
+            candidates.append({
+                "location_id": location[0], "slug": location[1],
+                "display_name": location[2], "type": location[3],
+                "zone_role": location[4], "node_id": reading[0],
+                "device_mac": None, "ts": reading[1],
+                "temp_c": reading[2], "humidity": reading[3],
+                "batt_v": reading[4], "fw_version": reading[5],
+                "device_name": None, "display_number": None,
+                "temp_offset_c": 0.0, "sensor_type": None,
+                "battery_percent": reading[6],
+            })
+        if not candidates:
+            return None
+        # max() keeps the first candidate on a timestamp tie:
+        # assigned devices are ordered by MAC and precede legacy.
+        return max(candidates, key=lambda sensor: sensor["ts"])
+
+    def get_location_sensor(self, slug):
+        """One visible location card by slug, or None (#68).
+
+        Availability/history validation for one sensor must not
+        rebuild every card on the Pi.
+        """
+        location = self.conn.execute(
+            """SELECT id, slug, display_name, type, zone_role
+                FROM locations WHERE slug = ?""",
+            (slug,),
+        ).fetchone()
+        if location is None:
+            return None
+        devices = self.conn.execute(
+            """SELECT mac, display_name, display_number,
+                    temp_offset_c, sensor_type
+                FROM devices
+                WHERE active = 1 AND location_id = ?
+                ORDER BY mac""",
+            (location[0],),
+        ).fetchall()
+        return self._latest_location_sensor(location, devices)
+
     def get_location_sensors(self):
         """Latest reading per location, with location + device info (issue #63, Module 5).
 
@@ -1229,50 +1325,32 @@ class Database:
         only while its device is still assigned to that location, so
         unassigning or moving a node cannot leave a stale card behind
         (issue #65). Legacy readings with no device still show.
-        """
-        rows = self.conn.execute(
-            """SELECT l.id, l.slug, l.display_name, l.type, l.zone_role,
-                    r.node_id, r.device_id, r.ts, r.temp_c, r.humidity, r.batt_v, r.fw_version,
-                    d.display_name, d.display_number, d.temp_offset_c, d.sensor_type, r.battery_percent
-                FROM readings r
-                INNER JOIN (
-                    SELECT r2.location_id, MAX(r2.ts) AS max_ts
-                    FROM readings r2
-                    LEFT JOIN devices d2 ON d2.mac = r2.device_id
-                    WHERE r2.location_id IS NOT NULL
-                        AND (r2.device_id IS NULL OR (d2.active = 1
-                        AND d2.location_id = r2.location_id))
-                    GROUP BY r2.location_id
-                        ) m ON r.location_id = m.location_id AND r.ts = m.max_ts
-                    LEFT JOIN locations l ON l.id = r.location_id
-                    LEFT JOIN devices d ON d.mac = r.device_id
-                    WHERE r.device_id IS NULL OR (d.active = 1
-                        AND d.location_id = r.location_id)
-                    ORDER BY l.type, l.slug
-            """
-        ).fetchall()
-        sensors = [
-            {
-                "location_id": r[0], "slug": r[1], "display_name": r[2],
-                "type": r[3], "zone_role": r[4],
-                "node_id": r[5], "device_mac": r[6], "ts": r[7],
-                "temp_c": r[8], "humidity": r[9], "batt_v": r[10],
-                "fw_version": r[11], "device_name": r[12], "display_number": r[13],
-                "temp_offset_c": r[14] if r[14] is not None else 0.0,
-                "sensor_type": r[15], "battery_percent": r[16],
-            }
-            for r in rows
-        ]
 
-        for sensor in sensors:
-            sensor["history_metrics_by_range"] = (
-                self.get_history_metrics_by_range(
-                    sensor["location_id"],
-                    ("temp_c", "humidity", "batt_v",
-                    "battery_percent")))
-            sensor["history_metrics"] = (
-                sensor["history_metrics_by_range"]["24"])
-            
+        Graph availability is deliberately not calculated here
+        (#68, Module 3D): status/view refreshes only need cards.
+        The dashboard asks for one sensor's availability through
+        get_history_metrics_by_range() when preloading/opening it.
+        """
+        locations = self.conn.execute(
+            """SELECT id, slug, display_name, type, zone_role
+                FROM locations ORDER BY type, slug"""
+        ).fetchall()
+        devices_by_location = {}
+        for device in self.conn.execute(
+            """SELECT mac, display_name, display_number,
+                    temp_offset_c, sensor_type, location_id
+                FROM devices
+                WHERE active = 1 AND location_id IS NOT NULL
+                ORDER BY mac"""
+        ).fetchall():
+            devices_by_location.setdefault(device[5], []).append(
+                device[:5])
+        sensors = []
+        for location in locations:
+            sensor = self._latest_location_sensor(
+                location, devices_by_location.get(location[0], ()))
+            if sensor is not None:
+                sensors.append(sensor)
         return sensors
 
     def get_lacrosse_sensors(self, definitions):
@@ -1342,11 +1420,8 @@ class Database:
             stamps = [sensor[c + "_ts"] for c in fields
                     if sensor[c + "_ts"]]
             sensor["ts"] = max(stamps) if stamps else None
-            sensor["history_metrics_by_range"] = (
-                self.get_history_metrics_by_range(
-                    row[0], fields, node_prefix="lacrosse-"))
-            sensor["history_metrics"] = (
-                sensor["history_metrics_by_range"]["24"])
+            # No graph availability here (#68, Module 3D): cards
+            # load first; availability is fetched per sensor.
             sensors.append(sensor)
         return sensors
 

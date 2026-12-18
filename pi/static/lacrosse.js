@@ -199,6 +199,167 @@ function sensorInitialHistoryHours(sensor, includeBattery) {
   return 24;
 }
 
+// --- Graph preload/cache (#68, Module 3E) ---
+// Cards render before any graph work. After the visible page is
+// ready, each page queues its visible sensors here: availability
+// first, then the default-range history, one sensor at a time so
+// preloads do not compete with each other on the Pi. Opening a
+// card removes that sensor from the queue and fetches it now;
+// an identical in-flight request is shared instead of duplicated.
+// Cache keys use stable source + slug identity, never card
+// position, so future sorting/manual order cannot invalidate
+// loaded graphs. Entries are reused for five minutes, matching
+// the public averages refresh cadence; 7/30-day histories are
+// cached only after someone asks for them.
+const GRAPH_CACHE_TTL_MS = 5 * 60 * 1000;
+const graphAvailabilityCache = new Map();
+const graphHistoryCache = new Map();
+let graphPreloadQueue = [];
+let graphPreloadRunning = false;
+
+function graphSensorKey(sensor) {
+  return `${isLaCrosse(sensor) ? "lacrosse" : "current"}:${sensor.slug}`;
+}
+
+function sameGraphSensor(a, b) {
+  return Boolean(a && b && graphSensorKey(a) === graphSensorKey(b));
+}
+
+function graphCacheValue(cache, key) {
+  const entry = cache.get(key);
+  if (!entry || entry.value === undefined) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+async function fetchGraphJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Graph request failed: ${response.status}`);
+  const data = await response.json();
+  if (data && data.ok === false)
+    throw new Error(data.error || "Graph request failed");
+  return data;
+}
+
+function removeFromGraphPreloadQueue(sensor) {
+  const key = graphSensorKey(sensor);
+  graphPreloadQueue = graphPreloadQueue.filter(
+    (item) => graphSensorKey(item.sensor) !== key,
+  );
+}
+
+function applyGraphAvailability(sensor, data) {
+  sensor.history_metrics = data.history_metrics || [];
+  sensor.history_metrics_by_range = data.history_metrics_by_range || {};
+  return data;
+}
+
+function cachedGraphAvailability(sensor) {
+  const data = graphCacheValue(graphAvailabilityCache, graphSensorKey(sensor));
+  return data ? applyGraphAvailability(sensor, data) : null;
+}
+
+function cachedGraphHistory(sensor, hours) {
+  return graphCacheValue(
+    graphHistoryCache,
+    `${graphSensorKey(sensor)}:${hours}`,
+  );
+}
+
+async function loadGraphAvailability(sensor, options, priority = false) {
+  if (priority) removeFromGraphPreloadQueue(sensor);
+  const cached = cachedGraphAvailability(sensor);
+  if (cached) return cached;
+  const key = graphSensorKey(sensor);
+  const existing = graphAvailabilityCache.get(key);
+  if (existing && existing.promise) {
+    return applyGraphAvailability(sensor, await existing.promise);
+  }
+  const promise = fetchGraphJson(options.availabilityUrl(sensor))
+    .then((data) => {
+      graphAvailabilityCache.set(key, {
+        value: data,
+        expiresAt: Date.now() + GRAPH_CACHE_TTL_MS,
+      });
+      return data;
+    })
+    .catch((error) => {
+      graphAvailabilityCache.delete(key);
+      throw error;
+    });
+  graphAvailabilityCache.set(key, { promise });
+  return applyGraphAvailability(sensor, await promise);
+}
+
+async function loadGraphHistory(sensor, hours, options, priority = false) {
+  if (priority) removeFromGraphPreloadQueue(sensor);
+  const cached = cachedGraphHistory(sensor, hours);
+  if (cached) return cached;
+  const key = `${graphSensorKey(sensor)}:${hours}`;
+  const existing = graphHistoryCache.get(key);
+  if (existing && existing.promise) return existing.promise;
+  const promise = fetchGraphJson(options.historyUrl(sensor, hours))
+    .then((rows) => {
+      graphHistoryCache.set(key, {
+        value: rows,
+        expiresAt: Date.now() + GRAPH_CACHE_TTL_MS,
+      });
+      return rows;
+    })
+    .catch((error) => {
+      graphHistoryCache.delete(key);
+      throw error;
+    });
+  graphHistoryCache.set(key, { promise });
+  return promise;
+}
+
+function queueGraphPreload(sensors, options) {
+  const queued = new Set(
+    graphPreloadQueue.map((item) => graphSensorKey(item.sensor)),
+  );
+  for (const sensor of sensors) {
+    const key = graphSensorKey(sensor);
+    if (!queued.has(key)) {
+      graphPreloadQueue.push({ sensor, options });
+      queued.add(key);
+    }
+  }
+  if (!graphPreloadRunning) {
+    graphPreloadRunning = true;
+    // Yield once so the browser can paint cards/health before
+    // background graph requests begin.
+    setTimeout(() => runGraphPreload().catch(console.error), 0);
+  }
+}
+
+async function runGraphPreload() {
+  graphPreloadRunning = true;
+  try {
+    while (graphPreloadQueue.length) {
+      const { sensor, options } = graphPreloadQueue.shift();
+      try {
+        await loadGraphAvailability(sensor, options);
+        const hours = sensorInitialHistoryHours(sensor, options.includeBattery);
+        if (
+          sensorMetricFields(sensor, null, options.includeBattery, hours).length
+        ) {
+          await loadGraphHistory(sensor, hours, options);
+        }
+      } catch (error) {
+        // One sensor failing must not stop the rest of the queue;
+        // opening that card retries and shows the error state.
+        console.error(error);
+      }
+    }
+  } finally {
+    graphPreloadRunning = false;
+  }
+}
+
 function sensorMetricUnit(sensor, rows, metric) {
   if (metric === "temp_c") return unitLabel();
   if (metric === "humidity") return "% RH";
@@ -297,6 +458,11 @@ function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
   const indoor = sensor.type === "indoor";
   const direction = metric === "wind_heading_deg";
   const wind = metric === "wind_speed_kmh";
+  const batteryVoltage = metric === "batt_v";
+  // A future USB-voltage divider reports ~5V instead of cell
+  // voltage. Only then widen the axis; unwired/noisy readings
+  // below cutoff must not stretch the usable battery range.
+  const usbVoltage = batteryVoltage && rows.some((r) => r.batt_v > 4.5);
   // The backend returns one row per bucket, including all-null
   // empty buckets. Plotting those rows directly breaks every
   // line across a gap and keeps the selected range's time scale.
@@ -411,10 +577,29 @@ function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
         x: { ticks: { maxTicksLimit: 8 } },
         y: {
           title: { display: true, text: unitText },
-          // Hard cap, not suggested: direction must stay 0-360
-          // with compass ticks instead of stretching to 400.
-          min: direction || wind || metric === "humidity" ? 0 : undefined,
-          max: direction ? 360 : metric === "humidity" ? 100 : undefined,
+          // Hard caps where the physical range is fixed:
+          // direction 0-360, humidity/battery percent 0-100,
+          // battery voltage 3.0V cutoff to 4.2V full. The one
+          // exception is a ~5V USB-voltage reading, above.
+          min:
+            direction ||
+            wind ||
+            metric === "humidity" ||
+            metric === "battery_percent" ||
+            usbVoltage
+              ? 0
+              : batteryVoltage
+                ? 3.0
+                : undefined,
+          max: direction
+            ? 360
+            : metric === "humidity" || metric === "battery_percent"
+              ? 100
+              : usbVoltage
+                ? 5.5
+                : batteryVoltage
+                  ? 4.2
+                  : undefined,
           ticks: direction
             ? {
                 stepSize: 45,

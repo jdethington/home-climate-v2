@@ -74,7 +74,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 17
+    assert db.version == 18
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -100,7 +100,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 17
+    assert db.version == 18
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -144,7 +144,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 17
+    assert db.version == 18
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -359,7 +359,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 17
+    assert db.version == 18
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -400,12 +400,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 17
+    assert db.version == 18
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 17
+    assert db.version == 18
     db.close()
 
 
@@ -1108,7 +1108,7 @@ def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
     conn.commit()
     conn.close()
     db = Database(path)
-    assert db.version == 17
+    assert db.version == 18
     assert db.conn.execute(
         """SELECT node_id, temp_c, pressure_mbar, rain_unit
             FROM readings""").fetchall() == [
@@ -1297,14 +1297,20 @@ def test_history_metrics_availability_and_battery_history(tmp_path):
             LaCrosseReading(_lc_time(), pressure_mbar=978.0)]),
     ])
     cards = {x["sensor_key"]: x
-             for x in db.get_lacrosse_sensors(SENSORS)}
-    assert cards["jacob-desk"]["history_metrics"] == []
-    assert cards["jacob-desk"]["history_metrics_by_range"] == {
-        "24": [], "168": [], "720": []}
-    assert cards["kitchen-weather"]["history_metrics"] == [
-        "pressure_mbar"]
-    assert cards["kitchen-weather"][
-        "history_metrics_by_range"]["720"] == ["pressure_mbar"]
+            for x in db.get_lacrosse_sensors(SENSORS)}
+    # Cards load first (#68, Module 3D): availability is a
+    # separate one-sensor lookup, never part of a card getter.
+    assert "history_metrics" not in cards["jacob-desk"]
+    assert "history_metrics_by_range" not in cards["jacob-desk"]
+    desk_metrics = db.get_history_metrics_by_range(
+        cards["jacob-desk"]["location_id"],
+        cards["jacob-desk"]["fields"], node_prefix="lacrosse-")
+    assert desk_metrics == {"24": [], "168": [], "720": []}
+    kitchen_metrics = db.get_history_metrics_by_range(
+        cards["kitchen-weather"]["location_id"],
+        cards["kitchen-weather"]["fields"], node_prefix="lacrosse-")
+    assert kitchen_metrics["24"] == ["pressure_mbar"]
+    assert kitchen_metrics["720"] == ["pressure_mbar"]
     db.close()
 
 
@@ -1335,3 +1341,22 @@ def test_history_ranges_older_only_and_battery_last(tmp_path):
             if row["battery_percent"] is not None] == [90.0]
     db.close()
 
+
+def test_hybrid_loading_indexes_and_single_location_sensor(tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    assert db.version == 18
+    indexes = {
+        row[1] for row in db.conn.execute(
+            "PRAGMA index_list(readings)").fetchall()
+    }
+    assert "idx_readings_device_location_ts" in indexes
+    assert "idx_readings_legacy_location_ts" in indexes
+    assert db.get_location_sensor("desk") is None
+    db.insert_reading(
+        "indoor1", 21.0, 45.0, None, "1.1.13", location_id=2)
+    sensor = db.get_location_sensor("desk")
+    assert sensor["slug"] == "desk"
+    assert sensor["temp_c"] == 21.0
+    assert "history_metrics" not in sensor
+    assert "history_metrics_by_range" not in sensor
+    db.close()

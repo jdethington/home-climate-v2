@@ -120,8 +120,9 @@
         <h2 id="modalTitle">Node Settings</h2>
         <button id="modalClose" aria-label="Close">✕</button>
       </div>
-      <div>
-        <button class="btn-ghost" id="modalGraphBtn">Show Graph</button>
+      <div class="graph-button-row">
+        <button class="btn-ghost" id="modalGraphBtn" hidden>Show Graph</button>
+        <span class="phase-note" id="modalGraphStatus"></span>
       </div>
       <div id="modalGraph" hidden>
         <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>

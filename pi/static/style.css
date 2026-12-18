@@ -332,6 +332,24 @@ h1 {
   max-height: 260px;
 }
 
+/* Hybrid graph loading (#68, Module 3E): status text occupies
+   the graph area until data arrives, and the admin Show Graph
+   row keeps its height while availability preloads. */
+.graph-status {
+  min-height: 1.25rem;
+}
+
+.graph-button-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+}
+
+.graph-button-row .phase-note {
+  margin-top: 0;
+}
+
 footer {
   text-align: center;
   margin-top: 1.5rem;

@@ -1,4 +1,5 @@
-"""Dashboard (issue #13): live status + history graphs, served by Flask.
+"""
+Dashboard (issue #13): live status + history graphs, served by Flask.
 
 Reads the SQLite database for status and history; the current
 recommendation + reasons come from latest_recommendation, written every
@@ -440,6 +441,86 @@ def logout():
     return redirect(url_for("login"))
 
 
+def _lacrosse_card(db, slug):
+    """One active assigned La Crosse card by slug, or None."""
+    definition = next(
+        (item for item in LACROSSE_SENSORS
+         if slug == f"lacrosse-{item.key}"), None)
+    if definition is None:
+        return None
+    cards = db.get_lacrosse_sensors((definition,))
+    return cards[0] if cards else None
+
+
+def _public_lacrosse_card(db, slug):
+    """A La Crosse card allowed on the public page, or None.
+
+    Backyard Rain and Other/none stay admin-only. A sensor that
+    has never received data is also admin-only (Jacob,
+    2026-12-18); stale or bad sensors with a timestamp remain
+    public.
+    """
+    card = _lacrosse_card(db, slug)
+    if (card is None or card["sensor_key"] == "backyard-rain"
+            or card["type"] not in ("indoor", "outdoor")
+            or card["ts"] is None):
+        return None
+    return card
+
+
+def _current_card(db, slug):
+    """The visible Current card for a slug, or None.
+
+    get_location_sensor() only returns a location with a latest
+    reading from an active assigned device (or a legacy reading),
+    so a never-reporting Current sensor has no public card,
+    history, or availability.
+    """
+    sensor = db.get_location_sensor(slug)
+    if sensor is None or (sensor["node_id"] or "").startswith(
+            "lacrosse-"):
+        return None
+    return sensor
+
+
+def _history_metrics_response(db, slug, admin):
+    """One sensor's graph availability, source-separated.
+
+    Status/view refreshes no longer calculate this for every
+    sensor (#68, Module 3D). The browser preloads it after the
+    cards render and asks again only for the opened sensor if
+    the preload has not reached it yet.
+    """
+    if slug.startswith("lacrosse-"):
+        card = (_lacrosse_card(db, slug) if admin
+                else _public_lacrosse_card(db, slug))
+        if card is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 400
+        by_range = db.get_history_metrics_by_range(
+            card["location_id"], card["fields"],
+            node_prefix="lacrosse-")
+        source = "lacrosse"
+    else:
+        card = _current_card(db, slug)
+        if card is None:
+            return jsonify({"ok": False,
+                            "error": f"unknown location: {slug}"}), 400
+        fields = (
+            ("temp_c", "humidity", "batt_v", "battery_percent")
+            if admin else ("temp_c", "humidity"))
+        by_range = db.get_history_metrics_by_range(
+            card["location_id"], fields)
+        source = "current"
+    return jsonify({
+        "ok": True,
+        "slug": slug,
+        "source": source,
+        "history_metrics": by_range["24"],
+        "history_metrics_by_range": by_range,
+    })
+
+
 @app.route("/api/view")
 def api_view():
     """Trimmed public status for the view page (issue #58).
@@ -469,15 +550,9 @@ def api_view():
                 "temp_c": s["temp_c"],
                 "humidity": s["humidity"],
                 "ts": s["ts"],
-                # Battery history stays admin-only.
-                "history_metrics": [ metric for metric in s["history_metrics"] 
-                                    if metric in ("temp_c", "humidity")],
-                "history_metrics_by_range": {
-                    hours: [metric for metric in metrics
-                            if metric in ("temp_c", "humidity")]
-                    for hours, metrics in
-                    s["history_metrics_by_range"].items()
-                },
+                # No graph availability in status refreshes
+                # (#68, Module 3D); /api/view/history/metrics
+                # serves it one sensor at a time after cards.
             }
             for s in db.get_location_sensors()
             # La Crosse is not a Current sensor (#68). The view
@@ -486,7 +561,8 @@ def api_view():
         ]
         # Separate, source-labelled cloud cards (#68): never an
         # input to the averages above. Other/none stays admin-only,
-        # like the ecobee thermostats. Explicit allowlist, so no
+        # like the ecobee thermostats, and so does a sensor that
+        # has never received data. Explicit allowlist, so no
         # synthetic ID, model, zone, or offset can leak by accident.
         public_keys = (
             "source", "slug", "display_name", "type", "fields", "ts",
@@ -495,12 +571,12 @@ def api_view():
             "wind_speed_kmh", "wind_speed_kmh_ts",
             "wind_heading_deg", "wind_heading_deg_ts",
             "rain_value", "rain_unit", "rain_value_ts",
-            "history_metrics", "history_metrics_by_range"
         )
         lacrosse_sensors = [
             {key: s[key] for key in public_keys}
             for s in db.get_lacrosse_sensors(LACROSSE_SENSORS)
             if s["type"] in ("indoor", "outdoor")
+            and s["ts"] is not None
         ]
         return jsonify({"recommendation": verdict, "reasons": reasons,
                         "seasonal": seasonal, "sensors": sensors,
@@ -522,13 +598,16 @@ def _history_hours():
 
 @app.route("/api/view/history")
 def api_view_history():
-    """24h history for one location, for the view page card modal
+    """
+    24h history for one location, for the view page card modal
     (issue #60). Public like /api/view. Current locations return
     timestamps, temperature, and humidity only. The four public
     La Crosse cards (#68, Module 3B) also return their weather
-    fields through an explicit allowlist; Backyard Rain and any
-    Other/none cloud card stay admin-only. Location is a slug
-    from /api/view."""
+    fields through an explicit allowlist; Backyard Rain, any
+    Other/none cloud card, and any sensor that has never
+    received data stay admin-only. Location is a slug from
+    /api/view.
+    """
     slug = request.args.get("location", "")
     try:
         hours = _history_hours()
@@ -540,15 +619,9 @@ def api_view_history():
                         "error": "hours must be an integer"}), 400
     db = Database(DB_PATH)
     try:
-        location = db.get_location_by_slug(slug)
         if slug.startswith("lacrosse-"):
-            card = next(
-                (s for s in db.get_lacrosse_sensors(LACROSSE_SENSORS)
-                 if s["slug"] == slug), None)
-            
-            if (location is None or card is None
-                    or card["sensor_key"] == "backyard-rain"
-                    or card["type"] not in ("indoor", "outdoor")):
+            card = _public_lacrosse_card(db, slug)
+            if card is None:
                 return jsonify({"ok": False,
                                 "error": f"unknown location: {slug}"}), 400
             
@@ -560,19 +633,36 @@ def api_view_history():
             if "rain_value" in card["fields"]:
                 keys += ("rain_unit",)
 
-            rows = db.get_lacrosse_history(location["id"], hours)
+            rows = db.get_lacrosse_history(card["location_id"], hours)
             return jsonify([{key: r[key] for key in keys} for r in rows])
-        
-        if location is None:
+
+        card = _current_card(db, slug)
+        if card is None:
             return jsonify({"ok": False,
                             "error": f"unknown location: {slug}"}), 400
-        
-        rows = db.get_history(location["id"], hours)
+
+        rows = db.get_history(card["location_id"], hours)
         return jsonify([
             {"ts": r["ts"], "temp_c": r["temp_c"],
              "humidity": r["humidity"]}
             for r in rows
         ])
+    finally:
+        db.close()
+
+
+@app.route("/api/view/history/metrics")
+def api_view_history_metrics():
+    """Graph availability for one public sensor (#68, Module 3D).
+
+    Kept out of /api/view so cards render first. The browser
+    preloads this after visible rendering, then preloads the
+    default-range history; opening a card jumps that queue.
+    """
+    slug = request.args.get("location", "")
+    db = Database(DB_PATH)
+    try:
+        return _history_metrics_response(db, slug, admin=False)
     finally:
         db.close()
 
@@ -643,6 +733,23 @@ def api_status():
              "new_devices": new_devices, "health": health_state, "suspects": suspects, 
              "stuck_sensors": stuck_sensors, "lacrosse_sensors": lacrosse_sensors}
         )
+    finally:
+        db.close()
+
+
+@app.route("/api/history/metrics")
+@require_admin(api=True)
+def history_metrics():
+    """Graph availability for one admin sensor (#68, Module 3D).
+
+    Location is the stable card slug for both Current and
+    La Crosse sensors, so future card sorting cannot invalidate
+    the browser cache. Battery metrics are admin-only here.
+    """
+    slug = request.args.get("location", "")
+    db = Database(DB_PATH)
+    try:
+        return _history_metrics_response(db, slug, admin=True)
     finally:
         db.close()
 
