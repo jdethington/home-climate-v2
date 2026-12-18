@@ -984,3 +984,74 @@ select:disabled {
   left: auto;
   right: 0;
 }
+
+/* Comparisons page (#68, Module 5): admin-only, mobile-first.
+   Latest verdicts stack on a phone and sit side by side when
+   there is room; controls wrap instead of widening the page. */
+.comparison-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+.comparison-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  flex: 1 1 220px;
+}
+.comparison-controls select {
+  width: 100%;
+}
+.comparison-controls .phase-note {
+  flex-basis: 100%;
+  margin-top: 0;
+}
+.comparison-latest {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+}
+.comparison-side {
+  border-width: 2px;
+}
+.comparison-side.open {
+  border-color: var(--open);
+}
+.comparison-side.closed {
+  border-color: var(--closed);
+}
+.comparison-verdict {
+  font-size: 1.8rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  margin-bottom: 0.5rem;
+}
+.comparison-side.open .comparison-verdict {
+  color: var(--open);
+}
+.comparison-side.closed .comparison-verdict {
+  color: var(--closed);
+}
+.comparison-disagreements {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.comparison-disagreement h3 {
+  font-size: 0.95rem;
+  margin-bottom: 0.4rem;
+}
+.comparison-disagreement p {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+@media (min-width: 720px) {
+  .comparison-latest {
+    grid-template-columns: 1fr 1fr;
+  }
+}

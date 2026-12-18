@@ -748,6 +748,26 @@ class Database:
             snapshots.append(snapshot)
         return snapshots
 
+    def get_latest_comparison_snapshot(self, comparison_id):
+        """Newest snapshot for one comparison, or None (#68)."""
+        cur = self.conn.execute(
+            """SELECT * FROM comparison_snapshots
+                WHERE comparison_id = ?
+                ORDER BY bucket_ts DESC, ts DESC LIMIT 1""",
+            (comparison_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        keys = [column[0] for column in cur.description]
+        snapshot = dict(zip(keys, row))
+        for field in ("baseline_reasons", "candidate_reasons"):
+            try:
+                snapshot[field] = json.loads(snapshot[field])
+            except (TypeError, ValueError):
+                snapshot[field] = []
+        return snapshot
+
     def prune_comparison_snapshots(self, years=5):
         """Delete comparison snapshots older than ``years`` (#68).
 

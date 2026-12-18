@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Home Climate Comparisons</title>
+    <link rel="icon" href="{{ static_url('favicon.svg') }}">
+    <link rel="stylesheet" href="{{ static_url('style.css') }}">
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <script defer src="{{ static_url('comparisons.js') }}"></script>
+</head>
+
+<body>
+    <header>
+        <h1>🏠 Home Climate</h1>
+        <p class="sub">Comparisons</p>
+        <nav id="mainNav">
+            <button class="pill hamburger" id="hamburger" aria-label="Menu">☰</button>
+            <div class="nav-items">
+                <label class="pill unit-toggle">
+                    <span id="labelC">°C</span>
+                    <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
+                    <span id="labelF">°F</span>
+                </label>
+                <a class="pill" href="/admin">Admin</a>
+                <a class="pill" href="/settings">Settings</a>
+                <a class="pill" href="/">View page</a>
+                <a class="pill" href="/logout">Log out</a>
+            </div>
+        </nav>
+    </header>
+
+    <main>
+        <section class="card comparison-controls">
+            <label>Comparison
+                <select id="comparisonSelect" aria-label="Comparison"></select>
+            </label>
+            <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
+                <button data-hours="24" class="active">1 DAY</button>
+                <button data-hours="168">7 DAY</button>
+                <button data-hours="720">30 DAY</button>
+            </div>
+            <button class="btn-ghost" id="comparisonRefresh" type="button">Refresh</button>
+            <p class="phase-note" id="comparisonDescription"></p>
+            <p class="phase-note" id="comparisonStatus" role="status">Loading comparison…</p>
+        </section>
+
+        <section>
+            <h2>Latest snapshot</h2>
+            <div class="comparison-latest" id="comparisonLatest"></div>
+        </section>
+
+        <section>
+            <h2>Agreement in range</h2>
+            <div class="stats" id="comparisonSummary"></div>
+            <p class="phase-note">
+                Agreement uses observed five-minute snapshots only. Missing
+                snapshots are unknown, not counted as agreement or disagreement.
+            </p>
+        </section>
+
+        <section class="card chart-card">
+            <h2>OPEN / CLOSED timeline</h2>
+            <p class="phase-note" id="comparisonTimelineNote"></p>
+            <canvas id="comparisonTimelineChart"></canvas>
+        </section>
+
+        <section class="card chart-card">
+            <h2>Temperature averages</h2>
+            <div class="segmented metric-toggle" id="comparisonMetricToggle">
+                <button data-metric="temperature" class="active">Temperature</button>
+                <button data-metric="dewpoint">Dew point</button>
+                <button data-metric="difference">Difference</button>
+            </div>
+            <p class="phase-note" id="comparisonMetricNote"></p>
+            <canvas id="comparisonMetricChart"></canvas>
+        </section>
+
+        <section>
+            <h2>Disagreement periods</h2>
+            <p class="phase-note" id="comparisonDisagreementNote"></p>
+            <div class="comparison-disagreements" id="comparisonDisagreements"></div>
+        </section>
+    </main>
+
+    <footer>Admin only · Current is the official recommendation · Home Climate v2</footer>
+</body>
+
+</html>

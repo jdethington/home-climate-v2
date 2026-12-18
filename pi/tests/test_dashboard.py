@@ -1214,3 +1214,168 @@ def test_history_metrics_endpoints_and_never_data_public_filter(
     assert rain.get_json()["history_metrics_by_range"]["168"] == [
         "rain_value"]
 
+
+def _seed_comparison_snapshots(dashboard):
+    from datetime import datetime, timedelta, timezone
+
+    from comparisons import COMPARISONS, ComparisonResult
+    from database import Database
+    from recommendation import ZoneAverage
+    from seasonal import Decision
+
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    end = now.replace(minute=(now.minute // 5) * 5)
+    db = Database(dashboard.DB_PATH)
+    definition = COMPARISONS[0]
+    # Three observed buckets and one deliberate gap: agreement,
+    # disagreement, gap, disagreement. The gap must stay unknown
+    # and break the disagreement into two periods.
+    rows = [
+        (15, "CLOSED", "CLOSED", 20.0, 21.0),
+        (10, "CLOSED", "OPEN", 20.0, 22.0),
+        (0, "CLOSED", "OPEN", 20.0, 23.0),
+    ]
+    for minutes_ago, baseline_state, candidate_state, base_out, cand_out in rows:
+        result = ComparisonResult(
+            definition=definition,
+            baseline=Decision(baseline_state, None, ["baseline why"]),
+            candidate=Decision(
+                candidate_state,
+                "warming" if candidate_state == "OPEN" else None,
+                ["candidate why"]),
+            baseline_indoor=ZoneAverage(19.0, 40.0, 5.0, 5, 2),
+            baseline_outdoor=ZoneAverage(base_out, 30.0, 4.0, 0, 0),
+            candidate_indoor=ZoneAverage(19.5, 42.0, 6.0, 6, 4),
+            candidate_outdoor=ZoneAverage(cand_out, 35.0, 7.0, 2, 2),
+        )
+        assert db.record_comparison_snapshot(
+            definition, result, end - timedelta(minutes=minutes_ago),
+            "winter")
+    db.close()
+    return end
+
+
+def test_comparisons_page_and_api_are_admin_only(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    for path in ("/comparisons", "/api/comparisons"):
+        assert client.get(
+            path, environ_base=TUNNEL,
+            headers=TUNNEL_HEADERS).status_code == 404
+    page = client.get("/comparisons", environ_base=LAN)
+    assert page.status_code == 302
+    assert page.headers["Location"].endswith("/login")
+    assert client.get(
+        "/api/comparisons", environ_base=LAN).status_code == 401
+
+
+def test_comparisons_api_validation_and_code_definition_fallback(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    assert client.get(
+        "/api/comparisons?hours=12", environ_base=LAN).status_code == 400
+    assert client.get(
+        "/api/comparisons?comparison=missing",
+        environ_base=LAN).status_code == 404
+    data = client.get("/api/comparisons", environ_base=LAN).get_json()
+    assert data["definition"]["id"] == "current-vs-lacrosse-v1"
+    assert data["definition"]["baseline_label"] == "Current"
+    assert data["definition"]["candidate_label"] == "With La Crosse"
+    assert data["latest"] is None
+    assert data["summary"]["observed_buckets"] == 0
+    assert data["summary"]["unknown_buckets"] == 288
+    assert len(data["points"]) == 288
+
+
+def test_comparisons_api_summary_gaps_and_disagreements(
+        monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_comparison_snapshots(dashboard)
+    client = dashboard.app.test_client()
+    login(client)
+    data = client.get(
+        "/api/comparisons?hours=24", environ_base=LAN).get_json()
+    assert data["latest"]["season"] == "winter"
+    assert data["latest"]["baseline"]["state"] == "CLOSED"
+    assert data["latest"]["baseline"]["outdoor"]["sensor_count"] == 0
+    assert data["latest"]["candidate"]["state"] == "OPEN"
+    assert data["latest"]["candidate"]["direction"] == "warming"
+    assert data["latest"]["candidate"]["indoor"]["sensor_count"] == 6
+    summary = data["summary"]
+    assert summary["observed_buckets"] == 3
+    assert summary["unknown_buckets"] == 285
+    assert summary["agreement_buckets"] == 1
+    assert summary["disagreement_buckets"] == 2
+    assert summary["disagreement_minutes"] == 10
+    assert summary["agreement_percent"] == 100.0 / 3
+    assert summary["average_indoor_temp_diff_c"] == 0.5
+    assert summary["average_outdoor_temp_diff_c"] == 2.0
+    disagreements = data["disagreements"]
+    assert disagreements["total"] == 2
+    assert disagreements["returned"] == 2
+    assert disagreements["truncated"] is False
+    assert disagreements["periods"][0]["minutes"] == 5
+    assert disagreements["periods"][0]["candidate_reasons"] == [
+        "candidate why"]
+    assert b"fake-private" not in client.get(
+        "/api/comparisons", environ_base=LAN).data
+
+
+def test_comparisons_api_downsamples_long_ranges(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    _seed_comparison_snapshots(dashboard)
+    client = dashboard.app.test_client()
+    login(client)
+    week = client.get(
+        "/api/comparisons?hours=168", environ_base=LAN).get_json()
+    month = client.get(
+        "/api/comparisons?hours=720", environ_base=LAN).get_json()
+    assert week["chart_bucket_minutes"] == 30
+    assert len(week["points"]) == 336
+    assert week["summary"]["expected_buckets"] == 2016
+    assert month["chart_bucket_minutes"] == 180
+    assert len(month["points"]) == 240
+    assert month["summary"]["expected_buckets"] == 8640
+    assert sum(p["observed_buckets"] for p in month["points"]) == 3
+
+
+def test_comparisons_page_template_and_nav_links(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    page = client.get("/comparisons", environ_base=LAN)
+    assert page.status_code == 200
+    for text in (b"Comparisons", b"Latest snapshot",
+                 b"Agreement in range", b"OPEN / CLOSED timeline",
+                 b"Disagreement periods", b"1 DAY", b"7 DAY", b"30 DAY"):
+        assert text in page.data
+    template = " ".join(
+        (PI_DIR / "templates/comparisons.html").read_text(
+            encoding="utf-8").split())
+    for token in ("static_url('style.css')",
+                  "static_url('comparisons.js')",
+                  "chart.js@4.4.1", 'id="comparisonSelect"',
+                  'id="comparisonTimelineChart"',
+                  'id="comparisonMetricChart"'):
+        assert token in template
+    for name in ("index.html", "settings.html"):
+        nav = (PI_DIR / "templates" / name).read_text(encoding="utf-8")
+        assert 'href="/comparisons"' in nav
+
+
+def test_comparisons_javascript_wiring_is_bounded_and_escaped():
+    script = " ".join(
+        (PI_DIR / "static/comparisons.js").read_text(
+            encoding="utf-8").split())
+    for token in ("/api/comparisons", "comparisonSelect",
+                  "comparisonRangeToggle", "comparisonMetricToggle",
+                  "baseline_open_fraction", "candidate_open_fraction",
+                  "indoor_temp_diff_c", "outdoor_temp_diff_c",
+                  "escapeHtml", "spanGaps: false",
+                  "Current is official"):
+        assert token in script
+    assert "lacrosse_identities" not in script
+    assert "DASHBOARD_PASSWORD" not in script
+

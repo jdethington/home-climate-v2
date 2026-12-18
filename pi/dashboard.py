@@ -34,6 +34,7 @@ from paho.mqtt import publish as mqtt_publish
 
 from healthcheck import load_state, acknowledge_episode, save_state, load_nan_state, format_nan_duration, parse_ts
 from config import ConfigError, load_config
+from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
 
 
@@ -288,6 +289,327 @@ SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
     "seasonal.overriding_thermostat": ("Home", "Hall"),
 }
+
+
+# --- Comparisons page (issue #68, Module 5) ---
+# Admin-only and read-only. Current remains the only official
+# recommendation; this page only explains stored candidate
+# snapshots beside it. Five-minute snapshots are summarized from
+# the full range, while chart points are downsampled so a 30-day
+# request stays bounded on the Pi.
+COMPARISON_RANGES = {24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
+COMPARISON_DISAGREEMENT_LIMIT = 50
+
+
+def _comparison_definitions(db):
+    """Stored definitions plus code definitions not stored yet.
+
+    A definition is stored with its first snapshot. Listing the
+    code registry too keeps the page useful immediately after a
+    future comparison is deployed, before its first bucket.
+    Stored labels win because they are the labels beside history.
+    """
+    definitions = {}
+    for definition in COMPARISONS:
+        definitions[definition.id] = {
+            "id": definition.id,
+            "title": definition.title,
+            "description": definition.description,
+            "baseline_label": definition.baseline_label,
+            "candidate_label": definition.candidate_label,
+            "candidate_kind": definition.candidate_kind,
+            "created_at": None,
+        }
+    for row in db.get_comparison_definitions():
+        definitions[row["id"]] = row
+    return list(definitions.values())
+
+
+def _parse_snapshot_ts(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _snapshot_side(snapshot, side):
+    """One side of a snapshot in page-ready nested form."""
+    if snapshot is None:
+        return None
+    result = {
+        "state": snapshot.get(f"{side}_state"),
+        "direction": snapshot.get(f"{side}_direction"),
+        "reasons": snapshot.get(f"{side}_reasons") or [],
+    }
+    for zone in ("indoor", "outdoor"):
+        result[zone] = {
+            "temp_c": snapshot.get(f"{side}_{zone}_temp_c"),
+            "humidity": snapshot.get(f"{side}_{zone}_humidity"),
+            "dewpoint_c": snapshot.get(f"{side}_{zone}_dewpoint_c"),
+            "sensor_count": snapshot.get(
+                f"{side}_{zone}_sensor_count") or 0,
+        }
+    return result
+
+
+def _latest_comparison_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    return {
+        "ts": snapshot.get("ts"),
+        "bucket_ts": snapshot.get("bucket_ts"),
+        "season": snapshot.get("season"),
+        "baseline": _snapshot_side(snapshot, "baseline"),
+        "candidate": _snapshot_side(snapshot, "candidate"),
+    }
+
+
+def _average(values):
+    values = [value for value in values if value is not None]
+    return sum(values) / len(values) if values else None
+
+
+def _comparison_summary(snapshots, expected_buckets):
+    """Agreement from observed buckets only; gaps stay unknown."""
+    observed = len(snapshots)
+    agreement = sum(
+        1 for row in snapshots
+        if row["baseline_state"] == row["candidate_state"])
+    disagreement = observed - agreement
+    unknown = max(0, expected_buckets - observed)
+
+    def percent(part):
+        return (100.0 * part / observed) if observed else None
+
+    def temp_diff(zone):
+        return _average([
+            row[f"candidate_{zone}_temp_c"] - row[f"baseline_{zone}_temp_c"]
+            for row in snapshots
+            if row.get(f"candidate_{zone}_temp_c") is not None
+            and row.get(f"baseline_{zone}_temp_c") is not None
+        ])
+
+    baseline_open = sum(
+        1 for row in snapshots if row["baseline_state"] == "OPEN")
+    candidate_open = sum(
+        1 for row in snapshots if row["candidate_state"] == "OPEN")
+    return {
+        "expected_buckets": expected_buckets,
+        "observed_buckets": observed,
+        "unknown_buckets": unknown,
+        "coverage_percent": (
+            100.0 * observed / expected_buckets if expected_buckets else None),
+        "agreement_buckets": agreement,
+        "agreement_minutes": agreement * 5,
+        "agreement_percent": percent(agreement),
+        "disagreement_buckets": disagreement,
+        "disagreement_minutes": disagreement * 5,
+        "disagreement_percent": percent(disagreement),
+        "unknown_minutes": unknown * 5,
+        "baseline_open_buckets": baseline_open,
+        "baseline_open_minutes": baseline_open * 5,
+        "baseline_open_percent": percent(baseline_open),
+        "candidate_open_buckets": candidate_open,
+        "candidate_open_minutes": candidate_open * 5,
+        "candidate_open_percent": percent(candidate_open),
+        "average_indoor_temp_diff_c": temp_diff("indoor"),
+        "average_outdoor_temp_diff_c": temp_diff("outdoor"),
+    }
+
+
+def _comparison_points(snapshots, start, hours):
+    """Downsampled chart points; missing chart buckets are nulls.
+
+    1 day keeps every five-minute snapshot. 7 days averages
+    30-minute buckets and 30 days averages three-hour buckets.
+    OPEN and agreement values are fractions of observed snapshots
+    in the bucket, never fractions that pretend gaps were known.
+    """
+    bucket_minutes = COMPARISON_RANGES[hours]
+    bucket_count = hours * 60 // bucket_minutes
+    grouped = [[] for _ in range(bucket_count)]
+    for row in snapshots:
+        bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+        if bucket is None:
+            continue
+        index = int((bucket - start).total_seconds() // (bucket_minutes * 60))
+        if 0 <= index < bucket_count:
+            grouped[index].append(row)
+
+    points = []
+    for index, rows in enumerate(grouped):
+        ts = start + timedelta(minutes=index * bucket_minutes)
+        point = {
+            "ts": ts.isoformat(timespec="seconds"),
+            "observed_buckets": len(rows),
+            "expected_buckets": bucket_minutes // 5,
+        }
+        for side in ("baseline", "candidate"):
+            for zone in ("indoor", "outdoor"):
+                for field in ("temp_c", "dewpoint_c"):
+                    point[f"{side}_{zone}_{field}"] = _average([
+                        row.get(f"{side}_{zone}_{field}") for row in rows])
+            point[f"{side}_open_fraction"] = (
+                sum(1 for row in rows if row[f"{side}_state"] == "OPEN")
+                / len(rows) if rows else None)
+        for zone in ("indoor", "outdoor"):
+            point[f"{zone}_temp_diff_c"] = _average([
+                row[f"candidate_{zone}_temp_c"]
+                - row[f"baseline_{zone}_temp_c"]
+                for row in rows
+                if row.get(f"candidate_{zone}_temp_c") is not None
+                and row.get(f"baseline_{zone}_temp_c") is not None
+            ])
+        point["agreement_fraction"] = (
+            sum(1 for row in rows
+                if row["baseline_state"] == row["candidate_state"])
+            / len(rows) if rows else None)
+        points.append(point)
+    return points
+
+
+def _comparison_disagreements(snapshots):
+    """Contiguous disagreement periods, recent first and capped.
+
+    Adjacent five-minute buckets with the same two states form
+    one period. A missing bucket breaks the period because what
+    happened in the gap is unknown. Reasons are the unique
+    reasons seen during the period, capped for display.
+    """
+    periods = []
+    current = None
+    previous_bucket = None
+    for row in snapshots:
+        bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+        disagree = row["baseline_state"] != row["candidate_state"]
+        same_period = (
+            current is not None and disagree and bucket is not None
+            and previous_bucket is not None
+            and bucket - previous_bucket == timedelta(minutes=5)
+            and current["baseline_state"] == row["baseline_state"]
+            and current["candidate_state"] == row["candidate_state"])
+        if not same_period:
+            if current is not None:
+                periods.append(current)
+                current = None
+            if disagree and bucket is not None:
+                current = {
+                    "start_ts": row["bucket_ts"],
+                    "end_ts": row["bucket_ts"],
+                    "buckets": 0,
+                    "baseline_state": row["baseline_state"],
+                    "candidate_state": row["candidate_state"],
+                    "baseline_direction": row.get("baseline_direction"),
+                    "candidate_direction": row.get("candidate_direction"),
+                    "baseline_reasons": [],
+                    "candidate_reasons": [],
+                }
+        if current is not None and disagree:
+            current["end_ts"] = row["bucket_ts"]
+            current["buckets"] += 1
+            current["baseline_direction"] = row.get("baseline_direction")
+            current["candidate_direction"] = row.get("candidate_direction")
+            for side in ("baseline", "candidate"):
+                for reason in row.get(f"{side}_reasons") or []:
+                    reasons = current[f"{side}_reasons"]
+                    if reason not in reasons and len(reasons) < 4:
+                        reasons.append(reason)
+        previous_bucket = bucket
+    if current is not None:
+        periods.append(current)
+    for period in periods:
+        period["minutes"] = period["buckets"] * 5
+    recent = list(reversed(periods[-COMPARISON_DISAGREEMENT_LIMIT:]))
+    return {
+        "total": len(periods),
+        "returned": len(recent),
+        "truncated": len(periods) > len(recent),
+        "periods": recent,
+    }
+
+
+@app.route("/comparisons")
+@require_admin()
+def comparisons_page():
+    return render_template("comparisons.html")
+
+
+@app.route("/api/comparisons")
+@require_admin(api=True)
+def comparisons_api():
+    """One comparison's latest snapshot and bounded history."""
+    try:
+        hours = int(request.args.get("hours", "24"))
+    except ValueError:
+        hours = 0
+    if hours not in COMPARISON_RANGES:
+        return jsonify({
+            "ok": False,
+            "error": "hours must be 24, 168, or 720",
+        }), 400
+
+    db = Database(DB_PATH)
+    try:
+        definitions = _comparison_definitions(db)
+        requested = request.args.get("comparison")
+        definition = next(
+            (row for row in definitions if row["id"] == requested), None)
+        if requested and definition is None:
+            return jsonify({
+                "ok": False,
+                "error": "unknown comparison",
+            }), 404
+        if definition is None:
+            definition = definitions[0] if definitions else None
+        if definition is None:
+            return jsonify({
+                "ok": True,
+                "definitions": [],
+                "definition": None,
+                "hours": hours,
+                "latest": None,
+                "summary": _comparison_summary([], hours * 12),
+                "points": [],
+                "disagreements": {
+                    "total": 0, "returned": 0,
+                    "truncated": False, "periods": [],
+                },
+            })
+
+        now = datetime.now(timezone.utc)
+        end_bucket = now.replace(
+            minute=(now.minute // 5) * 5, second=0, microsecond=0)
+        expected = hours * 12
+        start_bucket = end_bucket - timedelta(minutes=(expected - 1) * 5)
+        rows = db.get_comparison_snapshots(
+            definition["id"], since=start_bucket, until=now,
+            limit=expected + 12)
+        snapshots = []
+        for row in rows:
+            bucket = _parse_snapshot_ts(row.get("bucket_ts"))
+            if bucket is not None and start_bucket <= bucket <= end_bucket:
+                snapshots.append(row)
+        snapshots.sort(key=lambda row: row["bucket_ts"])
+        latest = db.get_latest_comparison_snapshot(definition["id"])
+    finally:
+        db.close()
+
+    return jsonify({
+        "ok": True,
+        "definitions": definitions,
+        "definition": definition,
+        "hours": hours,
+        "window_start": start_bucket.isoformat(timespec="seconds"),
+        "window_end": end_bucket.isoformat(timespec="seconds"),
+        "chart_bucket_minutes": COMPARISON_RANGES[hours],
+        "latest": _latest_comparison_snapshot(latest),
+        "summary": _comparison_summary(snapshots, expected),
+        "points": _comparison_points(snapshots, start_bucket, hours),
+        "disagreements": _comparison_disagreements(snapshots),
+    })
 
 
 @app.route("/settings")
