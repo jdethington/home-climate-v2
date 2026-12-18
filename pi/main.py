@@ -15,10 +15,22 @@ import time
 from datetime import datetime, timedelta, timezone
 import paho.mqtt.client as mqtt
 
+from comparisons import ComparisonEngine
 from database import Database
 from ecobee import read_ecobees
-from lacrosse import EMAIL_VARIABLE, PASSWORD_VARIABLE, read_lacrosse
-from recommendation import apply_calibration, ReadingFilter, Recommender, SuspectDetector
+from lacrosse import (
+    EMAIL_VARIABLE, 
+    PASSWORD_VARIABLE, 
+    SENSORS as LACROSSE_SENSORS, 
+    read_lacrosse
+)
+from recommendation import (
+    ReadingFilter,
+    Recommender,
+    SuspectDetector,
+    apply_calibration,
+    average_zone_samples,
+)
 
 from notifier import send_flip, send_notification
 import os
@@ -137,8 +149,14 @@ def active_dust_alert(alerts, now):
     expirations = [expires for _, expires in active if expires is not None]
     return active[0][0], max(expirations) if expirations else None
 
-def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
-    """Judge the house now and build dashboard details (#65)."""
+def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
+    """Judge Current now and return the shared comparison context.
+
+    The official decision and every input a candidate must share
+    (settings, season, forecast, dust veto, Current samples) are
+    returned together, so Module 4 cannot accidentally judge the
+    candidate under different weather or settings.
+    """
     now = now or datetime.now(timezone.utc)
     forecast = get_forecast(now) if forecast is None else forecast
     settings = userdata.get("seasonal_settings", SeasonalSettings())
@@ -150,7 +168,10 @@ def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
         # Never carry an OPEN latch into a new season.
         state, direction = "CLOSED", None
 
-    indoor, outdoor = userdata["recommender"].averages(hidden=hidden)
+    indoor_samples, outdoor_samples = (
+        userdata["recommender"].zone_samples(hidden=hidden))
+    indoor = average_zone_samples(indoor_samples)
+    outdoor = average_zone_samples(outdoor_samples)
     dust_alert, dust_expires = active_dust_alert(
         userdata["db"].get_nws_alerts(), now)
     if indoor is None or outdoor is None:
@@ -207,7 +228,78 @@ def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
     userdata["seasonal_season"] = choice.season
     userdata["seasonal_state"] = decision.state
     userdata["seasonal_direction"] = decision.direction
-    return decision.state, decision.reasons, details
+    return {
+        "decision": decision,
+        "details": details,
+        "settings": settings,
+        "season": choice.season,
+        "forecast": forecast,
+        "now": now,
+        "dust_alert": dust_alert,
+        "baseline_samples": (indoor_samples, outdoor_samples),
+        "indoor": indoor,
+        "outdoor": outdoor,
+    }
+
+def seasonal_recommendation(userdata, hidden, now=None, forecast=None):
+    """Judge the house now and build dashboard details (#65)."""
+    evaluation = seasonal_evaluation(
+        userdata, hidden, now=now, forecast=forecast)
+    decision = evaluation["decision"]
+    return decision.state, decision.reasons, evaluation["details"]
+
+def record_comparison_snapshots(userdata, evaluation):
+    """Store due five-minute comparison snapshots (#68, Module 4).
+
+    Called only from publish_recommendation(), in the Message
+    Queuing Telemetry Transport (MQTT) callback thread that owns
+    the official recommender and latch. Sensor and ecobee
+    publishes already arrive on a five-minute cadence; the
+    five-minute bucket guard means extra publishes do not create
+    extra snapshots, and the La Crosse poller stays store-only.
+
+    Candidate failure is isolated by the caller: comparisons may
+    never block or change the official verdict, flips, or alerts.
+    Returns the number of snapshots inserted.
+    """
+    now = evaluation["now"]
+    bucket = now.replace(
+        minute=(now.minute // 5) * 5, second=0, microsecond=0)
+    if userdata.get("comparison_snapshot_bucket") == bucket:
+        return 0
+    engine = userdata.setdefault("comparison_engine", ComparisonEngine())
+    inserted = 0
+    for definition in engine.definitions:
+        if definition.candidate_kind != "current_plus_lacrosse":
+            continue
+        lacrosse_indoor, lacrosse_outdoor = (
+            userdata["db"].get_lacrosse_recommendation_samples(
+                LACROSSE_SENSORS,
+                now,
+                max_age_seconds=userdata["recommender"].max_age_seconds,
+                window=userdata["recommender"].window,
+            )
+        )
+        baseline_indoor, baseline_outdoor = evaluation["baseline_samples"]
+        result = engine.evaluate(
+            definition,
+            evaluation["decision"],
+            evaluation["baseline_samples"],
+            (
+                baseline_indoor + lacrosse_indoor,
+                baseline_outdoor + lacrosse_outdoor,
+            ),
+            evaluation["settings"],
+            evaluation["season"],
+            evaluation["forecast"],
+            now,
+            dust_alert=evaluation["dust_alert"],
+        )
+        if userdata["db"].record_comparison_snapshot(
+                definition, result, now, evaluation["season"]):
+            inserted += 1
+    userdata["comparison_snapshot_bucket"] = bucket
+    return inserted
 
 def thermostat_statuses(rows):
     """Database thermostat rows as seasonal.ThermostatStatus values.
@@ -275,8 +367,18 @@ def publish_recommendation(client, userdata):
     """
     drain_ecobee_updates(userdata)
     hidden = userdata["db"].get_retired_node_ids()
-    verdict, reasons, details = seasonal_recommendation(userdata, hidden)
-    userdata["db"].set_latest_recommendation(verdict, reasons, details)
+    evaluation = seasonal_evaluation(userdata, hidden)
+    decision = evaluation["decision"]
+    verdict, reasons = decision.state, decision.reasons
+    userdata["db"].set_latest_recommendation(
+        verdict, reasons, evaluation["details"])
+    try:
+        record_comparison_snapshots(userdata, evaluation)
+    except Exception as error:
+        # Comparisons are observational. A candidate or snapshot
+        # failure must never delay flips, alerts, or publishing.
+        print(f"comparison snapshot failed ({type(error).__name__})",
+            flush=True)
     node_temps = {
         node: temp for node, temp in
         userdata["recommender"].node_averages(hidden=hidden).items()
@@ -676,6 +778,7 @@ def main():
         "last_verdict": "CLOSED", "ntfy": config.get("ntfy", {}),
         "filter": reading_filter, "detector": detector,
         "last_suspects": None, "ecobee_updates": ecobee_updates,
+        "comparison_engine": ComparisonEngine(),
         # Freshness is judged by choose_season(); stale rows fall
         # back to forecast, fresh rows work before the first poll.
         "thermostats": thermostat_statuses(db.get_thermostat_statuses()),

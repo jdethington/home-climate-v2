@@ -1,6 +1,7 @@
 """SQLite storage (issue #11): readings, events, latest_recommendation,
 nws_alerts, node_status, paired_devices, hidden_nodes, locations, devices,
-thermostat_status, lacrosse_identities. WAL mode.
+thermostat_status, lacrosse_identities, comparison snapshots.
+WAL mode.
 
 The database file itself is gitignored (*.db in .gitignore) — only the
 schema (this file) lives in the repo. Timestamps are stamped here at
@@ -427,6 +428,60 @@ MIGRATIONS = {
             WHERE device_id IS NULL""",
     ],
 
+    19: [
+        # Reusable recommendation comparisons (#68, Module 4).
+        # Definitions are code-owned; this table preserves their
+        # labels beside history. Changed rules get a new ID, so
+        # an existing ID is never redefined by a later release.
+        """CREATE TABLE IF NOT EXISTS comparison_definitions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            baseline_label TEXT NOT NULL,
+            candidate_label TEXT NOT NULL,
+            candidate_kind TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        # One row per comparison per five-minute bucket. Reasons
+        # and averages are stored, not recomputed, because the
+        # Comparisons page must explain disagreements as they
+        # were judged then, even after settings change.
+        """CREATE TABLE IF NOT EXISTS comparison_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comparison_id TEXT NOT NULL
+                REFERENCES comparison_definitions(id),
+            ts TEXT NOT NULL,
+            bucket_ts TEXT NOT NULL,
+            season TEXT,
+            baseline_state TEXT NOT NULL,
+            baseline_direction TEXT,
+            baseline_reasons TEXT NOT NULL,
+            candidate_state TEXT NOT NULL,
+            candidate_direction TEXT,
+            candidate_reasons TEXT NOT NULL,
+            baseline_indoor_temp_c REAL,
+            baseline_indoor_humidity REAL,
+            baseline_indoor_dewpoint_c REAL,
+            baseline_indoor_sensor_count INTEGER NOT NULL,
+            baseline_outdoor_temp_c REAL,
+            baseline_outdoor_humidity REAL,
+            baseline_outdoor_dewpoint_c REAL,
+            baseline_outdoor_sensor_count INTEGER NOT NULL,
+            candidate_indoor_temp_c REAL,
+            candidate_indoor_humidity REAL,
+            candidate_indoor_dewpoint_c REAL,
+            candidate_indoor_sensor_count INTEGER NOT NULL,
+            candidate_outdoor_temp_c REAL,
+            candidate_outdoor_humidity REAL,
+            candidate_outdoor_dewpoint_c REAL,
+            candidate_outdoor_sensor_count INTEGER NOT NULL,
+            UNIQUE (comparison_id, bucket_ts)
+        )""",
+        """CREATE INDEX IF NOT EXISTS
+            idx_comparison_snapshots_id_ts
+            ON comparison_snapshots (comparison_id, ts)""",
+    ],
+
 }
 
 def _now_iso():
@@ -552,6 +607,161 @@ class Database:
         if row is None:
             return "CLOSED", []
         return row[0], json.loads(row[1])
+
+    def ensure_comparison_definition(self, definition):
+        """Store a code-owned comparison definition once (#68).
+
+        INSERT OR IGNORE is intentional: changing the rules or
+        labels under an existing ID would rewrite history's
+        meaning. Changed rules must use a new comparison ID.
+        """
+        self.conn.execute(
+            """INSERT OR IGNORE INTO comparison_definitions
+                (id, title, description, baseline_label,
+                candidate_label, candidate_kind, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                definition.id,
+                definition.title,
+                definition.description,
+                definition.baseline_label,
+                definition.candidate_label,
+                definition.candidate_kind,
+                _now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def record_comparison_snapshot(self, definition, result, ts, season):
+        """Store one five-minute comparison snapshot (#68).
+
+        ``ts`` is the actual judgment time; ``bucket_ts`` is its
+        five-minute floor. The unique bucket makes repeated
+        publishes in one bucket harmless. Returns True only when
+        a row was inserted. This never writes the official
+        recommendation, events, or alerts.
+        """
+        self.ensure_comparison_definition(definition)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        ts = ts.astimezone(timezone.utc)
+        bucket = ts.replace(
+            minute=(ts.minute // 5) * 5, second=0, microsecond=0)
+
+        def zone_values(zone):
+            if zone is None:
+                return (None, None, None, 0)
+            return (
+                zone.temp_c,
+                zone.humidity,
+                zone.dewpoint_c,
+                zone.sensor_count,
+            )
+
+        values = (
+            definition.id,
+            _utc_iso(ts),
+            _utc_iso(bucket),
+            season,
+            result.baseline.state,
+            result.baseline.direction,
+            json.dumps(result.baseline.reasons),
+            result.candidate.state,
+            result.candidate.direction,
+            json.dumps(result.candidate.reasons),
+            *zone_values(result.baseline_indoor),
+            *zone_values(result.baseline_outdoor),
+            *zone_values(result.candidate_indoor),
+            *zone_values(result.candidate_outdoor),
+        )
+        cur = self.conn.execute(
+            """INSERT OR IGNORE INTO comparison_snapshots (
+                    comparison_id, ts, bucket_ts, season,
+                    baseline_state, baseline_direction, baseline_reasons,
+                    candidate_state, candidate_direction, candidate_reasons,
+                    baseline_indoor_temp_c, baseline_indoor_humidity,
+                    baseline_indoor_dewpoint_c,
+                    baseline_indoor_sensor_count,
+                    baseline_outdoor_temp_c, baseline_outdoor_humidity,
+                    baseline_outdoor_dewpoint_c,
+                    baseline_outdoor_sensor_count,
+                    candidate_indoor_temp_c, candidate_indoor_humidity,
+                    candidate_indoor_dewpoint_c,
+                    candidate_indoor_sensor_count,
+                    candidate_outdoor_temp_c, candidate_outdoor_humidity,
+                    candidate_outdoor_dewpoint_c,
+                    candidate_outdoor_sensor_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?)""",
+            values,
+        )
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def get_comparison_definitions(self):
+        """Stored comparison definitions, oldest first (#68)."""
+        rows = self.conn.execute(
+            """SELECT id, title, description, baseline_label,
+                    candidate_label, candidate_kind, created_at
+                FROM comparison_definitions
+                ORDER BY created_at, id"""
+        ).fetchall()
+        keys = (
+            "id", "title", "description", "baseline_label",
+            "candidate_label", "candidate_kind", "created_at",
+        )
+        return [dict(zip(keys, row)) for row in rows]
+
+    def get_comparison_snapshots(
+            self, comparison_id, since=None, until=None, limit=10000):
+        """Snapshots for the future Comparisons page (#68).
+
+        Bounded by ``limit`` so a page request cannot scan years
+        of five-minute rows by accident. Reasons return as lists;
+        every other field keeps its column name.
+        """
+        clauses = ["comparison_id = ?"]
+        params = [comparison_id]
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(_utc_iso(since))
+        if until is not None:
+            clauses.append("ts <= ?")
+            params.append(_utc_iso(until))
+        params.append(max(1, int(limit)))
+        cur = self.conn.execute(
+            f"""SELECT * FROM comparison_snapshots
+                WHERE {' AND '.join(clauses)}
+                ORDER BY ts LIMIT ?""",
+            params,
+        )
+        keys = [column[0] for column in cur.description]
+        snapshots = []
+        for row in cur.fetchall():
+            snapshot = dict(zip(keys, row))
+            for field in ("baseline_reasons", "candidate_reasons"):
+                try:
+                    snapshot[field] = json.loads(snapshot[field])
+                except (TypeError, ValueError):
+                    snapshot[field] = []
+            snapshots.append(snapshot)
+        return snapshots
+
+    def prune_comparison_snapshots(self, years=5):
+        """Delete comparison snapshots older than ``years`` (#68).
+
+        Five-minute snapshots are small, but not free: about
+        105,000 rows per comparison per year. Five years matches
+        raw-reading retention; definitions stay forever.
+        """
+        cur = self.conn.execute(
+            """DELETE FROM comparison_snapshots
+                WHERE datetime(ts) < datetime('now', ?)""",
+            (f"-{years} years",),
+        )
+        self.conn.commit()
+        return cur.rowcount
 
     def set_nws_alerts(self, alerts):
         self.conn.execute("DELETE FROM nws_alerts")
@@ -1424,6 +1634,72 @@ class Database:
             # load first; availability is fetched per sensor.
             sensors.append(sensor)
         return sensors
+
+    def get_lacrosse_recommendation_samples(
+            self, definitions, now, max_age_seconds=900, window=3):
+        """Fresh La Crosse ZoneSample values by zone (#68, Module 4).
+
+        Returns ``(indoor_samples, outdoor_samples)`` using the
+        same freshness and rolling-window rules as Current nodes:
+        the last ``window`` temperature readings inside
+        ``max_age_seconds``. Humidity averages only those rows
+        that reported it, and ``humidity_temp_c`` keeps the
+        matching temperature subset for dew point.
+
+        Only active, assigned indoor/outdoor temperature/humidity
+        sensors count. Backyard Rain, Other/none, retired, and
+        unassigned sensors never enter a candidate. Dashboard
+        location type stands, so moving a sensor in the dashboard
+        moves its comparison input too. Private cloud identities
+        are never selected.
+        """
+        from recommendation import ZoneSample
+
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        cutoff = _utc_iso(now - timedelta(seconds=max_age_seconds))
+        # One minute of clock skew is harmless; a far-future cloud
+        # timestamp must not stay "fresh" for hours.
+        latest = _utc_iso(now + timedelta(minutes=1))
+        indoor, outdoor = [], []
+        for definition in definitions:
+            if not {"Temperature", "Humidity"}.issubset(definition.fields):
+                continue
+            device_id = f"lacrosse:{definition.key}"
+            row = self.conn.execute(
+                """SELECT l.id, l.type FROM devices d
+                    INNER JOIN locations l ON l.id = d.location_id
+                    WHERE d.mac = ? AND d.active = 1""",
+                (device_id,),
+            ).fetchone()
+            if row is None or row[1] not in ("indoor", "outdoor"):
+                continue
+            rows = self.conn.execute(
+                """SELECT temp_c, humidity FROM readings
+                    WHERE device_id = ? AND location_id = ?
+                        AND temp_c IS NOT NULL
+                        AND ts >= ? AND ts <= ?
+                    ORDER BY ts DESC LIMIT ?""",
+                (device_id, row[0], cutoff, latest, max(1, int(window))),
+            ).fetchall()
+            if not rows:
+                continue
+            humid = [reading for reading in rows
+                    if reading[1] is not None]
+            sample = ZoneSample(
+                key=f"lacrosse-{definition.key}",
+                temp_c=sum(reading[0] for reading in rows) / len(rows),
+                humidity=(
+                    sum(reading[1] for reading in humid) / len(humid)
+                    if humid else None
+                ),
+                humidity_temp_c=(
+                    sum(reading[0] for reading in humid) / len(humid)
+                    if humid else None
+                ),
+            )
+            (indoor if row[1] == "indoor" else outdoor).append(sample)
+        return tuple(indoor), tuple(outdoor)
 
     def get_unassigned_devices(self):
         """Active devices with no location, with their latest reading (issue #63, Module 5).

@@ -35,6 +35,7 @@ def make_v6_db(path, readings):
     conn.commit()
     conn.close()
 
+
 def make_v7_db(path, devices):
     """A database as it stood before migration 8: schema version 7
     with the given (mac, location_id) devices already stored."""
@@ -61,6 +62,7 @@ def make_v7_db(path, devices):
     conn.commit()
     conn.close()
 
+
 def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
     """Insert one reading with an explicit timestamp (tests need
     readings in specific hours/days, not 'now')."""
@@ -74,7 +76,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 18
+    assert db.version == 19
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -100,7 +102,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 18
+    assert db.version == 19
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -144,7 +146,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 18
+    assert db.version == 19
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -359,7 +361,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 18
+    assert db.version == 19
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -400,12 +402,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 18
+    assert db.version == 19
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 18
+    assert db.version == 19
     db.close()
 
 
@@ -1108,7 +1110,7 @@ def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
     conn.commit()
     conn.close()
     db = Database(path)
-    assert db.version == 18
+    assert db.version == 19
     assert db.conn.execute(
         """SELECT node_id, temp_c, pressure_mbar, rain_unit
             FROM readings""").fetchall() == [
@@ -1344,7 +1346,7 @@ def test_history_ranges_older_only_and_battery_last(tmp_path):
 
 def test_hybrid_loading_indexes_and_single_location_sensor(tmp_path):
     db = Database(str(tmp_path / "t.db"))
-    assert db.version == 18
+    assert db.version == 19
     indexes = {
         row[1] for row in db.conn.execute(
             "PRAGMA index_list(readings)").fetchall()
@@ -1360,3 +1362,98 @@ def test_hybrid_loading_indexes_and_single_location_sensor(tmp_path):
     assert "history_metrics" not in sensor
     assert "history_metrics_by_range" not in sensor
     db.close()
+
+
+def test_comparison_snapshot_bucket_definition_and_prune(tmp_path):
+    from comparisons import COMPARISONS, ComparisonResult
+    from recommendation import ZoneAverage
+    from seasonal import Decision
+
+    db = Database(str(tmp_path / "t.db"))
+    assert db.version == 19
+    definition = COMPARISONS[0]
+    result = ComparisonResult(
+        definition=definition,
+        baseline=Decision("CLOSED", None, ["baseline reason"]),
+        candidate=Decision("OPEN", "warming", ["candidate reason"]),
+        baseline_indoor=ZoneAverage(20.0, 40.0, 6.0, 2, 1),
+        baseline_outdoor=ZoneAverage(22.0, 30.0, 4.0, 2, 2),
+        candidate_indoor=ZoneAverage(19.0, 45.0, 7.0, 3, 2),
+        candidate_outdoor=None,
+    )
+    ts = datetime(2026, 12, 18, 20, 7, 30, tzinfo=timezone.utc)
+    assert db.record_comparison_snapshot(
+        definition, result, ts, "winter")
+    # Same five-minute bucket: no duplicate snapshot.
+    assert not db.record_comparison_snapshot(
+        definition, result, ts + timedelta(minutes=2), "winter")
+    definitions = db.get_comparison_definitions()
+    assert [row["id"] for row in definitions] == [definition.id]
+    snapshots = db.get_comparison_snapshots(definition.id)
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert snapshot["bucket_ts"] == "2026-12-18T20:05:00+00:00"
+    assert snapshot["baseline_reasons"] == ["baseline reason"]
+    assert snapshot["candidate_state"] == "OPEN"
+    assert snapshot["candidate_indoor_sensor_count"] == 3
+    assert snapshot["candidate_outdoor_temp_c"] is None
+    assert "fake-private" not in str(snapshot)
+
+    old = datetime.now(timezone.utc) - timedelta(days=366 * 6)
+    db.conn.execute(
+        "UPDATE comparison_snapshots SET ts = ?, bucket_ts = ?",
+        (old.isoformat(timespec="seconds"),
+         old.isoformat(timespec="seconds")))
+    db.conn.commit()
+    assert db.prune_comparison_snapshots() == 1
+    assert db.get_comparison_snapshots(definition.id) == []
+    assert len(db.get_comparison_definitions()) == 1
+    db.close()
+
+
+def test_lacrosse_recommendation_samples_fresh_window_and_exclusions(
+        tmp_path):
+    db = Database(str(tmp_path / "t.db"))
+    now = _lc_time()
+    db.record_lacrosse_sensors([
+        _lacrosse("jacob-desk"),  # no data: excluded
+        _lacrosse("kitchen-weather", [
+            LaCrosseReading(now - timedelta(minutes=10),
+                            temp_c=18.0, humidity=30.0),
+            LaCrosseReading(now - timedelta(minutes=5),
+                            temp_c=20.0, humidity=40.0),
+            LaCrosseReading(now, temp_c=22.0, humidity=None),
+            # Fourth-newest is outside the rolling window.
+            LaCrosseReading(now - timedelta(minutes=14),
+                            temp_c=0.0, humidity=100.0),
+        ]),
+        _lacrosse("back-porch-weather", [
+            LaCrosseReading(now - timedelta(minutes=16),
+                            temp_c=10.0, humidity=50.0),
+        ]),
+        _lacrosse("backyard-fence", [
+            LaCrosseReading(now, temp_c=24.0, humidity=20.0,
+                            wind_speed_kmh=30.0),
+        ]),
+        _lacrosse("backyard-rain", [
+            LaCrosseReading(now, rain_value=3.0, rain_unit="millimeters"),
+        ]),
+    ])
+    indoor, outdoor = db.get_lacrosse_recommendation_samples(
+        SENSORS, now, max_age_seconds=900, window=3)
+    assert [sample.key for sample in indoor] == [
+        "lacrosse-kitchen-weather"]
+    assert indoor[0].temp_c == 20.0
+    assert indoor[0].humidity == 35.0
+    assert indoor[0].humidity_temp_c == 19.0
+    assert [sample.key for sample in outdoor] == [
+        "lacrosse-backyard-fence"]
+    assert outdoor[0].temp_c == 24.0
+
+    # Retired and Other/none sensors never enter the candidate.
+    db.retire_device("lacrosse:backyard-fence")
+    db.set_location_type("lacrosse-kitchen-weather", "other")
+    assert db.get_lacrosse_recommendation_samples(
+        SENSORS, now) == ((), ())
+    db.close()
+
