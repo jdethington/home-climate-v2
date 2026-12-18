@@ -12,9 +12,9 @@ and is untouched by this repo.
 
 ## Status
 
-Running in my home. Verified December 15, 2026: 293 automated tests pass, live database schema 16, and seasonal recommendations (#65) are complete — forecast-based Winter/Summer/Spring-Fall logic that banks free heat or cooling, with dew-point rules and dust and rain vetoes, plus read-only local HomeKit integration for two ecobee thermostats and their remote sensors. Summer, Spring/Fall, and the vetoes are unit-tested, not yet live-proved.
+Running in my home. Verified December 18, 2026: 350 automated tests pass, live database schema 19, and La Crosse cloud sensors with recommendation comparisons (#68) are complete — five La Crosse sensors polled store-only every five minutes, cards/history/1-7-30-day graphs, hybrid dashboard loading, and an admin Comparisons page judging Current (official) against With La Crosse from five-minute snapshots. Seasonal recommendations (#65) bank free heat or cooling with dew-point rules and dust and rain vetoes, plus read-only local HomeKit ecobee integration. Comparison coverage is still accumulating; Summer, Spring/Fall, and the vetoes are unit-tested, not yet live-proved.
 
-Built solo: ESP32 node and gateway firmware in C++ (PlatformIO), Python services and dashboard on a Raspberry Pi, SQLite storage, phone alerts, health monitoring, and manual over-the-air firmware updates for nodes and gateway. Older sections below keep the test count from when each feature was verified; 293 is the current count.
+Built solo: ESP32 node and gateway firmware in C++ (PlatformIO), Python services and dashboard on a Raspberry Pi, SQLite storage, phone alerts, health monitoring, and manual over-the-air firmware updates for nodes and gateway. Older sections below keep the test count from when each feature was verified; 350 is the current count.
 
 ## Architecture
 
@@ -702,6 +702,38 @@ fresh ecobee nodes, remotes at 100% battery, and a real-reading
 Winter verdict from forecast. Summer, Spring/Fall, Cool
 suggestions, and the vetoes are unit-tested, not live-proved.
 See `docs/design/65-seasonal-recommendations.md`.
+
+## La Crosse cloud sensors and comparisons (#68)
+
+Five La Crosse View sensors (Jacob Desk, Back Porch Weather,
+Kitchen Weather, Backyard Fence, Backyard Rain) are polled from
+the unofficial La Crosse View cloud every five minutes, Home and
+Dairy locations only. The poller is store-only: it cannot change
+the recommendation, send alerts, or log flips. Credentials and
+cloud device identifiers stay in private files on the Pi, never
+in the repo, logs, exports, or dashboard responses.
+
+La Crosse cards sit beside the ESP32/ecobee cards with history
+and 1-day/7-day/30-day graphs. Sensors with no data and the rain
+sensor are admin-only; stale sensors with data stay public.
+Dashboard loading is hybrid: cards first, graphs preloaded in
+the background — `/api/view` went from about 3.1 s to 0.333 s.
+
+Current (ESP32 + ecobee remotes) remains the only official
+recommendation. A reusable comparison engine judges With La
+Crosse (Current plus fresh La Crosse temperature/humidity;
+thermostats, wind, pressure, and rain excluded) beside it with
+its own latch, storing a snapshot every five minutes. The
+admin-only Comparisons page shows both verdicts, timelines,
+agreement/disagreement time (observed snapshots only; gaps are
+unknown), temperature differences, and disagreement periods
+with reasons.
+
+Verified Dec 18, 2026: 350 tests pass; schema 19; snapshots
+recording; first snapshots showed Current CLOSED with no fresh
+outdoor sensor while With La Crosse was OPEN with two. Rain
+semantics and long-range agreement statistics await data.
+See `docs/design/68-lacrosse-cloud.md`.
 
 ## MQTT topics
 
