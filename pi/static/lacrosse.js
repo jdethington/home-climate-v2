@@ -141,16 +141,17 @@ function lacrosseDetailRows(s) {
   );
 }
 
-// --- History charts (issue #68, Module 3B) ---
+// --- History charts (issue #68, Module 3B-3C) ---
 // One metric at a time: temperature, pressure, wind, heading, and
 // rain do not share a scale, and a metric selector keeps the modal
 // readable on a phone. The °F/°C toggle keeps switching pressure
-// and wind units with it, matching the cards.
+// and wind units with it, matching the cards. Individual sensors
+// get 1/7/30-day ranges while averages keep 8/24 hours
 const SENSOR_METRICS = {
   temp_c: { label: "Temperature", short: "Temp" },
   humidity: { label: "Humidity", short: "Humidity" },
   pressure_mbar: { label: "Pressure", short: "Pressure" },
-  wind_speed_kmh: { label: "Wind speed (10-min avg)", short: "Wind" },
+  wind_speed_kmh: { label: "Wind speed", short: "Wind" },
   wind_heading_deg: { label: "Wind direction", short: "Direction" },
   rain_value: { label: "Rain", short: "Rain" },
   batt_v: { label: "Battery voltage", short: "Battery V" },
@@ -158,6 +159,45 @@ const SENSOR_METRICS = {
 };
 
 const COMPASS_POINTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW", "N"];
+
+const HISTORY_RANGES = [
+  { hours: 24, label: "1 DAY", title: "last 1 day", bucket: "10-min" },
+  { hours: 168, label: "7 DAY", title: "last 7 days", bucket: "1h" },
+  { hours: 720, label: "30 DAY", title: "last 30 days", bucket: "6h" },
+];
+
+function historyRange(hours) {
+  return (
+    HISTORY_RANGES.find((range) => range.hours === hours) || HISTORY_RANGES[0]
+  );
+}
+
+function sensorRangeButtons(hours) {
+  return HISTORY_RANGES.map(
+    (range) =>
+      `<button data-hours="${range.hours}" class="${
+        range.hours === hours ? "active" : ""
+      }">${range.label}</button>`,
+  ).join("");
+}
+
+function sensorHistoryMetrics(sensor, hours) {
+  const byRange = sensor.history_metrics_by_range;
+  if (byRange) return byRange[String(hours)] || [];
+  return hours === 24 ? sensor.history_metrics || [] : [];
+}
+
+function sensorInitialHistoryHours(sensor, includeBattery) {
+  // Open on the shortest range that actually has graph data.
+  // A sensor with only older readings therefore opens on 7 or
+  // 30 days instead of an empty 1-day chart; no data at all
+  // still opens on 1 day with the range buttons usable.
+  for (const range of HISTORY_RANGES) {
+    if (sensorMetricFields(sensor, null, includeBattery, range.hours).length)
+      return range.hours;
+  }
+  return 24;
+}
 
 function sensorMetricUnit(sensor, rows, metric) {
   if (metric === "temp_c") return unitLabel();
@@ -188,14 +228,24 @@ function sensorMetricValue(metric, value) {
 }
 
 function sensorHistoryHasMetric(rows, metric) {
+  if (metric === "wind_speed_kmh") {
+    // The chart plots the bucket average and gust maximum, so
+    // either derived value makes Wind available even if a
+    // partial payload has no raw last-sample value.
+    return rows.some((r) =>
+      [r.wind_speed_avg_kmh, r.wind_gust_kmh, r.wind_speed_kmh].some(
+        (value) => value !== null && value !== undefined,
+      ),
+    );
+  }
   return rows.some((r) => r[metric] !== null && r[metric] !== undefined);
 }
 
-// Only metrics with points in the last 24 hours get a selector
-// button. history_metrics comes from the backend availability
+// Only metrics with points in the selected range get a selector
+// button. history_metrics_by_range comes from the backend availability
 // check; rows are checked again so a metric that aged out since
 // the status load is not offered either. Battery is admin-only.
-function sensorMetricFields(sensor, rows, includeBattery) {
+function sensorMetricFields(sensor, rows, includeBattery, hours = 24) {
   const candidates = isLaCrosse(sensor)
     ? sensor.fields
     : [
@@ -203,7 +253,7 @@ function sensorMetricFields(sensor, rows, includeBattery) {
         "humidity",
         ...(includeBattery ? ["batt_v", "battery_percent"] : []),
       ];
-  const available = sensor.history_metrics || candidates;
+  const available = sensorHistoryMetrics(sensor, hours);
   return candidates.filter(
     (field) =>
       available.includes(field) &&
@@ -211,8 +261,14 @@ function sensorMetricFields(sensor, rows, includeBattery) {
   );
 }
 
-function sensorDefaultMetric(sensor, rows, includeBattery, preferred) {
-  const fields = sensorMetricFields(sensor, rows, includeBattery);
+function sensorDefaultMetric(
+  sensor,
+  rows,
+  includeBattery,
+  preferred,
+  hours = 24,
+) {
+  const fields = sensorMetricFields(sensor, rows, includeBattery, hours);
   if (preferred && fields.includes(preferred)) return preferred;
   return fields.includes("temp_c") ? "temp_c" : fields[0] || null;
 }
@@ -228,45 +284,32 @@ function sensorMetricButtons(fields, selected) {
     .join("");
 }
 
-function renderSensorChart(canvasId, sensor, rows, metric) {
+function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
   const meta = SENSOR_METRICS[metric];
+  const range = historyRange(hours);
+  const metricLabel =
+    metric === "wind_speed_kmh"
+      ? `Wind speed (${range.bucket} avg)`
+      : metric === "wind_heading_deg"
+        ? `Wind direction (${range.bucket} avg)`
+        : meta.label;
   const unitText = sensorMetricUnit(sensor, rows, metric);
   const indoor = sensor.type === "indoor";
   const direction = metric === "wind_heading_deg";
   const wind = metric === "wind_speed_kmh";
-  // Wind plots only the backend's 10-minute average/gust pairs,
-  // like the La Crosse app: plotting every raw sample made the
-  // line spike 0-to-peak between samples. A missing 10-minute
-  // bucket gets an inserted null so the line breaks instead of
-  // connecting across a no-wind gap.
-  let chartRows = rows;
-  if (wind) {
-    chartRows = [];
-    let previousBucket = null;
-    for (const row of rows) {
-      if (
-        row.wind_speed_avg_kmh === null ||
-        row.wind_speed_avg_kmh === undefined
-      )
-        continue;
-      const bucket = Math.floor(Date.parse(row.ts) / 600000);
-      if (previousBucket !== null && bucket > previousBucket + 1)
-        chartRows.push({
-          ts: row.ts,
-          wind_speed_avg_kmh: null,
-          wind_gust_kmh: null,
-        });
-      chartRows.push(row);
-      previousBucket = bucket;
-    }
-  }
+  // The backend returns one row per bucket, including all-null
+  // empty buckets. Plotting those rows directly breaks every
+  // line across a gap and keeps the selected range's time scale.
+  const chartRows = rows;
   const datasets = [
     {
-      label: `${sensor.display_name} ${meta.label} ${unitText}`,
+      label: `${sensor.display_name} ${metricLabel} ${unitText}`,
       data: chartRows.map((r) =>
         sensorMetricValue(
           wind ? "wind_speed_avg_kmh" : metric,
-          wind ? r.wind_speed_avg_kmh : r[metric],
+          wind
+            ? (r.wind_speed_avg_kmh ?? r.wind_speed_kmh ?? r.wind_gust_kmh)
+            : r[metric],
         ),
       ),
       borderColor: indoor ? "#38bdf8" : "#f59e0b",
@@ -278,7 +321,10 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
       // a smoothed curve. Nulls break every line: partial rows
       // and server gap markers must not invent values.
       tension: direction || metric === "rain_value" ? 0 : 0.35,
-      pointRadius: 0,
+      // Wind buckets can be isolated by gaps; visible points keep
+      // a real bucket from disappearing when no line segment can
+      // be drawn to its neighbours.
+      pointRadius: wind ? 2 : 0,
       borderWidth: 2,
       spanGaps: false,
     },
@@ -286,8 +332,10 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
 
   if (
     wind &&
-    chartRows.some(
-      (r) => r.wind_gust_kmh !== null && r.wind_gust_kmh !== undefined,
+    chartRows.some((r) =>
+      [r.wind_gust_kmh, r.wind_speed_kmh, r.wind_speed_avg_kmh].some(
+        (value) => value !== null && value !== undefined,
+      ),
     )
   ) {
     // Gust is the maximum raw wind-speed sample in the same
@@ -297,12 +345,14 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
     // markers: suppressing those hid the dots before. Radius 3
     // matches the app's sparse dots without a heavy zero row.
     datasets.push({
-      label: `Gust (10-min max) ${unitText}`,
-      data: chartRows.map((r) =>
-        r.wind_gust_kmh !== null && r.wind_gust_kmh !== undefined
-          ? sensorMetricValue("wind_gust_kmh", r.wind_gust_kmh)
-          : null,
-      ),
+      label: `Gust (${range.bucket} max) ${unitText}`,
+      data: chartRows.map((r) => {
+        const gust =
+          r.wind_gust_kmh ?? r.wind_speed_kmh ?? r.wind_speed_avg_kmh;
+        return gust !== null && gust !== undefined
+          ? sensorMetricValue("wind_gust_kmh", gust)
+          : null;
+      }),
       borderColor: "#fb7185",
       backgroundColor: "#fb7185",
       fill: false,
@@ -318,7 +368,15 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
   return new Chart(document.getElementById(canvasId), {
     type: "line",
     data: {
-      labels: chartRows.map((r) => fmtTime(r.ts)),
+      labels: chartRows.map((r) =>
+        hours > 24
+          ? new Date(r.ts).toLocaleString([], {
+              month: "numeric",
+              day: "numeric",
+              hour: "numeric",
+            })
+          : fmtTime(r.ts),
+      ),
       datasets,
     },
     options: {
@@ -328,12 +386,23 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
         tooltip: {
           callbacks: {
             label: (ctx) => {
-              if (wind && ctx.parsed.y !== null)
-                return `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}`;
-              if (!direction || ctx.parsed.y === null)
+              if (ctx.parsed.y === null)
                 return `${ctx.dataset.label}: ${ctx.formattedValue}`;
-              const point = COMPASS_POINTS[Math.round(ctx.parsed.y / 45) % 8];
-              return `${ctx.dataset.label}: ${ctx.parsed.y}° ${point}`;
+              if (direction) {
+                const point = COMPASS_POINTS[Math.round(ctx.parsed.y / 45) % 8];
+                return (
+                  `${ctx.dataset.label}: ` +
+                  `${ctx.parsed.y.toFixed(1)}° ${point}`
+                );
+              }
+              if (metric === "rain_value")
+                return `${ctx.dataset.label}: ${ctx.formattedValue}`;
+              const decimals =
+                metric === "batt_v" ||
+                (metric === "pressure_mbar" && unit === "F")
+                  ? 2
+                  : 1;
+              return `${ctx.dataset.label}: ` + ctx.parsed.y.toFixed(decimals);
             },
           },
         },
@@ -344,8 +413,8 @@ function renderSensorChart(canvasId, sensor, rows, metric) {
           title: { display: true, text: unitText },
           // Hard cap, not suggested: direction must stay 0-360
           // with compass ticks instead of stretching to 400.
-          min: direction || wind ? 0 : undefined,
-          max: direction ? 360 : undefined,
+          min: direction || wind || metric === "humidity" ? 0 : undefined,
+          max: direction ? 360 : metric === "humidity" ? 100 : undefined,
           ticks: direction
             ? {
                 stepSize: 45,

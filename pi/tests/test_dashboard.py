@@ -97,7 +97,8 @@ def test_api_view_tunnel_is_trimmed(monkeypatch, tmp_path):
     assert len(data["sensors"]) == 2
     for sensor in data["sensors"]:
         assert set(sensor) == {"slug", "display_name", "type",
-                       "temp_c", "humidity", "ts", "history_metrics"}
+                    "temp_c", "humidity", "ts", "history_metrics",
+                    "history_metrics_by_range"}
     assert b"device_mac" not in resp.data
     assert b"fw_version" not in resp.data
 
@@ -366,10 +367,19 @@ def test_api_view_history(monkeypatch, tmp_path):
                       environ_base=TUNNEL, headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
     rows = resp.get_json()
-    assert rows and rows[0]["temp_c"] == 21.0
-    assert set(rows[0]) == {"ts", "temp_c", "humidity"}
-    for query in ("location=attic", "location=desk&hours=999",
-                  "location=desk&hours=abc"):
+    assert len(rows) == 144
+    assert rows[-1]["temp_c"] == 21.0
+    assert set(rows[-1]) == {"ts", "temp_c", "humidity"}
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            f"/api/view/history?location=desk&hours={hours}",
+            environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count
+    for query in ("location=attic", "location=desk&hours=8",
+                "location=desk&hours=72",
+                "location=desk&hours=999",
+                "location=desk&hours=abc"):
         resp = client.get(f"/api/view/history?{query}",
                           environ_base=TUNNEL, headers=TUNNEL_HEADERS)
         assert resp.status_code == 400, query
@@ -717,11 +727,12 @@ def test_ecobee_dashboard_static_guards():
                  "humidityRow(s)", "isEcobeeRemote", "battery_percent"):
         assert text in admin
     assert 'if (s.fw_version) parts.push("FW " + s.fw_version);' in admin
-    assert "sensorMetricFields(modalSensor, modalRows, false)" in view
+    assert "sensorMetricFields(" in view
+    assert "modalHours" in view
     for text in ('id="fieldDisplayNumberRow"', 'id="fieldIntervalRow"',
                  'id="firmwareNote"'):
         assert text in page
-    assert "admin.js', v=16" in page
+    assert "static_url('admin.js')" in page
 
 
 def test_thermostat_status_admin_fresh_stale_and_target_only(
@@ -786,7 +797,7 @@ def test_thermostat_settings_static_wiring():
         assert text in settings
     assert "heating_threshold_c" not in settings
     assert "cooling_threshold_c" not in settings
-    assert "settings.js', v=7" in page
+    assert "static_url('settings.js')" in page
 
 
 def test_lacrosse_synthetic_guards_and_private_id_absent(
@@ -871,8 +882,11 @@ def test_lacrosse_cards_public_trimmed_rain_admin_only(
             "pressure_mbar", "pressure_mbar_ts", "wind_speed_kmh",
             "wind_speed_kmh_ts", "wind_heading_deg",
             "wind_heading_deg_ts", "rain_value", "rain_unit",
-            "rain_value_ts", "history_metrics"}
+            "rain_value_ts", "history_metrics",
+            "history_metrics_by_range"}
         assert card["history_metrics"] == []
+        assert card["history_metrics_by_range"] == {
+            "24": [], "168": [], "720": []}
     assert b"fake-private" not in public.data
     assert b"device_mac" not in public.data
     login(client)
@@ -901,10 +915,19 @@ def test_lacrosse_dashboard_static_wiring():
                 "COMPASS_POINTS", "sensorMetricButtons",
                 "sensorMetricFields", "sensorDefaultMetric",
                 "renderSensorChart", "spanGaps: false",
-                "Wind speed (10-min avg)", "wind_speed_avg_kmh",
-                "Gust (10-min max)", "showLine: false",
-                "pointRadius: 3", "previousBucket + 1",
-                "min: direction || wind ? 0", "max: direction ? 360",
+                "HISTORY_RANGES", "1 DAY", "7 DAY", "30 DAY",
+                "10-min", "1h", "6h", "sensorRangeButtons",
+                "sensorInitialHistoryHours", "sensorHistoryMetrics",
+                "history_metrics_by_range", "Wind speed",
+                "range.bucket", "avg", "wind_speed_avg_kmh",
+                "Gust", "max", "showLine: false",
+               "pointRadius: 3",
+                "pointRadius: wind ? 2 : 0",
+                "r.wind_speed_avg_kmh ?? r.wind_speed_kmh",
+                "r.wind_gust_kmh ?? r.wind_speed_kmh",
+                "metric === \"humidity\" ? 0",
+                "metric === \"humidity\" ? 100",
+                "max: direction ? 360",
                 "stepSize: 45"):
         assert text in files["lacrosse"]
         # A gust marker equal to the row's speed must still draw:
@@ -913,24 +936,37 @@ def test_lacrosse_dashboard_static_wiring():
     for text in ("displaySensors", "fieldOffsetRow", "modalGraphBtn",
                 "lacrosseSensorText", "modalMetricToggle",
                 "modalGraphEmpty", "renderSensorChart",
-                'history_metrics', 'modalGraphBtn").hidden'):
+                "sensorHistoryMetrics", "modalRangeToggle",
+                "sensorInitialHistoryHours", "modalHours",
+                "Show Graph", "Hide Graph",
+                'modalGraphBtn").hidden'):
         assert text in files["admin"]
+    assert "previousBucket" not in files["lacrosse"]
+    assert "e.target.textContent = updateModalGraphLabels" not in files["admin"]
+    assert "chartRows = []" not in files["lacrosse"]
     assert "showLaCrosseModal" in files["view"]
     assert "modalMetricToggle" in files["view"]
+    assert "modalRangeToggle" in files["view"]
+    assert "sensorInitialHistoryHours" in files["view"]
     assert "renderSensorChart" in files["view"]
+    assert files["view"].count("min: temp ? undefined : 0") == 2
+    assert files["view"].count("max: temp ? undefined : 100") == 2
+    assert ">Show Graph</button>" in files["index"]
     assert 'id="modalMetricToggle"' in files["index"]
+    assert 'id="modalRangeToggle"' in files["index"]
     assert 'id="modalGraphEmpty"' in files["index"]
     assert 'id="modalMetricToggle"' in files["page"]
+    assert 'id="modalRangeToggle"' in files["page"]
     assert 'id="modalGraphEmpty"' in files["page"]
-    assert "style.css', v=13" in files["index"]
-    assert "style.css', v=13" in files["page"]
     assert "renderAverages(data.sensors" in files["view"]
-    assert "seasonal.js', v=1" in files["index"]
-    assert "seasonal.js', v=1" in files["page"]
-    assert "lacrosse.js', v=4" in files["index"]
-    assert "lacrosse.js', v=4" in files["page"]
-    assert "admin.js', v=16" in files["index"]
-    assert "view.js', v=6" in files["page"]
+    assert "static_url('style.css')" in files["index"]
+    assert "static_url('style.css')" in files["page"]
+    assert "static_url('seasonal.js')" in files["index"]
+    assert "static_url('seasonal.js')" in files["page"]
+    assert "static_url('lacrosse.js')" in files["index"]
+    assert "static_url('lacrosse.js')" in files["page"]
+    assert "static_url('admin.js')" in files["index"]
+    assert "static_url('view.js')" in files["page"]
     assert 'id="modalInfo"' in files["page"]
 
 
@@ -990,9 +1026,17 @@ def test_lacrosse_public_history_allowlist_and_rain_blocked(
         environ_base=TUNNEL, headers=TUNNEL_HEADERS)
     assert desk.status_code == 200
     assert desk.get_json() == []
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            "/api/view/history?location=lacrosse-backyard-fence"
+            f"&hours={hours}",
+            environ_base=TUNNEL, headers=TUNNEL_HEADERS)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count
     for query in (
             "location=lacrosse-backyard-rain&hours=24",
-            "location=lacrosse-kitchen-weather&hours=73",
+            "location=lacrosse-kitchen-weather&hours=8",
+            "location=lacrosse-kitchen-weather&hours=72",
             "location=lacrosse-kitchen-weather&hours=abc"):
         resp = client.get(f"/api/view/history?{query}",
                           environ_base=TUNNEL, headers=TUNNEL_HEADERS)
@@ -1019,9 +1063,18 @@ def test_lacrosse_admin_history_all_five_and_auth(
         environ_base=LAN)
     assert desk.status_code == 200
     assert desk.get_json() == []
-    for query in ("node_id=lacrosse-backyard-rain&hours=73",
+    for hours, count in ((168, 168), (720, 120)):
+        resp = client.get(
+            f"/api/history?node_id=lacrosse-backyard-rain&hours={hours}",
+            environ_base=LAN)
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == count   
+    for query in ("node_id=lacrosse-backyard-rain&hours=8",
+                  "node_id=lacrosse-backyard-rain&hours=72",
                   "node_id=lacrosse-backyard-rain&hours=abc",
+                  "node_id=indoor1&hours=72",
                   "node_id=indoor1&hours=abc"):
+
         resp = client.get(f"/api/history?{query}", environ_base=LAN)
         assert resp.status_code == 400, query
 
@@ -1041,6 +1094,8 @@ def test_current_history_metrics_public_trimmed_admin_battery(
                         headers=TUNNEL_HEADERS).get_json()["sensors"]
     desk = next(s for s in public if s["slug"] == "desk")
     assert desk["history_metrics"] == ["temp_c", "humidity"]
+    assert desk["history_metrics_by_range"]["720"] == [
+        "temp_c", "humidity"]
     assert "batt_v" not in desk
     assert "battery_percent" not in desk
     kitchen = next(s for s in public if s["display_name"] == "Kitchen")
@@ -1055,6 +1110,8 @@ def test_current_history_metrics_public_trimmed_admin_battery(
         "/api/status", environ_base=LAN).get_json()["sensors"]
     desk = next(s for s in sensors if s["slug"] == "desk")
     assert desk["history_metrics"] == ["temp_c", "humidity", "batt_v"]
+    assert desk["history_metrics_by_range"]["720"] == [
+        "temp_c", "humidity", "batt_v"]
     kitchen = next(s for s in sensors if s["display_name"] == "Kitchen")
     assert kitchen["history_metrics"] == ["temp_c", "battery_percent"]
     admin_history = client.get(

@@ -159,7 +159,7 @@ function renderView(data) {
     if (fresh) {
       modalSensor = fresh;
       document.getElementById("modalTitle").textContent =
-        fresh.display_name + " — last 24 hours";
+        fresh.display_name + " — " + historyRange(modalHours).title;
       document.getElementById("modalInfo").innerHTML =
         lacrosseDetailRows(fresh);
       renderModalChart();
@@ -219,7 +219,11 @@ function renderChart(canvasId, rows) {
       interaction: { mode: "index", intersect: false },
       scales: {
         x: { ticks: { maxTicksLimit: 6 } },
-        y: { title: { display: true, text: temp ? unitLabel() : "% RH" } },
+        y: {
+          title: { display: true, text: temp ? unitLabel() : "% RH" },
+          min: temp ? undefined : 0,
+          max: temp ? undefined : 100,
+        },
       },
     },
   });
@@ -258,12 +262,13 @@ document.getElementById("chartToggle").addEventListener("click", (e) => {
     .forEach((b) => b.classList.toggle("active", b === btn));
   rerenderCharts();
 
-  if (modalSensor && !lacrosse(modalSensor))
+  if (modalSensor && !isLacrosse(modalSensor))
     modalMetric = sensorDefaultMetric(
       modalSensor,
       modalRows,
       false,
       chartMode === "temp" ? "temp_c" : "humidity",
+      modalHours,
     );
   renderModalChart();
 });
@@ -278,6 +283,7 @@ let modalHours = null;
 let modalRows = null;
 let modalChart = null;
 let modalMetric = null;
+let modalGraphRequest = 0;
 
 const isMobile = () => window.matchMedia("(max-width: 640px)").matches;
 
@@ -335,6 +341,7 @@ function renderModalChart() {
   if (modalChart) modalChart.destroy();
   modalChart = null;
   const toggle = document.getElementById("modalMetricToggle");
+  const rangeToggle = document.getElementById("modalRangeToggle");
   const empty = document.getElementById("modalGraphEmpty");
   const canvas = document.getElementById("modalChart");
   if (modalSensor) {
@@ -342,16 +349,25 @@ function renderModalChart() {
     // metrics that have points. Battery stays admin-only, so it
     // is never a candidate here. No points at all shows the
     // empty note instead of a blank chart.
-    const fields = sensorMetricFields(modalSensor, modalRows, false);
+    const fields = sensorMetricFields(
+      modalSensor,
+      modalRows,
+      false,
+      modalHours,
+    );
     if (!fields.includes(modalMetric))
       modalMetric = sensorDefaultMetric(
         modalSensor,
         modalRows,
         false,
-        chartMode === "temp" ? "temp_c" : "humidity",
+        modalMetric || (chartMode === "temp" ? "temp_c" : "humidity"),
+        modalHours,
       );
     toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
     toggle.hidden = !fields.length;
+    rangeToggle.innerHTML = sensorRangeButtons(modalHours);
+    rangeToggle.hidden = false;
+    empty.textContent = `No readings in the ${historyRange(modalHours).title} yet.`;
     empty.hidden = fields.length > 0;
     canvas.hidden = !fields.length;
     if (fields.length)
@@ -360,10 +376,12 @@ function renderModalChart() {
         modalSensor,
         modalRows,
         modalMetric,
+        modalHours,
       );
     return;
   }
   toggle.hidden = true;
+  rangeToggle.hidden = true;
   empty.hidden = true;
   canvas.hidden = false;
   const temp = chartMode === "temp";
@@ -378,46 +396,57 @@ function renderModalChart() {
       interaction: { mode: "index", intersect: false },
       scales: {
         x: { ticks: { maxTicksLimit: 8 } },
-        y: { title: { display: true, text: temp ? unitLabel() : "% RH" } },
+        y: {
+          title: { display: true, text: temp ? unitLabel() : "% RH" },
+          min: temp ? undefined : 0,
+          max: temp ? undefined : 100,
+        },
       },
     },
   });
 }
 
+async function loadSensorModalChart(sensor) {
+  const request = ++modalGraphRequest;
+  const hours = modalHours;
+  const rows = await (
+    await fetch(`/api/view/history?location=${sensor.slug}&hours=${hours}`)
+  ).json();
+  if (request !== modalGraphRequest || modalSensor !== sensor) return;
+  modalRows = rows;
+  renderModalChart();
+}
+
 async function showLaCrosseModal(sensor) {
   modalSensor = sensor;
-  modalHours = null;
+  modalHours = sensorInitialHistoryHours(sensor, false);
   modalRows = null;
-  modalMetric = sensorDefaultMetric(sensor, null, false);
+  modalMetric = sensorDefaultMetric(sensor, null, false, null, modalHours);
   document.getElementById("modalTitle").textContent =
-    sensor.display_name + " — last 24 hours";
+    sensor.display_name + " — " + historyRange(modalHours).title;
   document.getElementById("modalInfo").innerHTML = lacrosseDetailRows(sensor);
   document.getElementById("sensorModal").hidden = false;
-  modalRows = await (
-    await fetch(`/api/view/history?location=${sensor.slug}&hours=24`)
-  ).json();
-  renderModalChart();
+  await loadSensorModalChart(sensor);
 }
 
 async function openSensorModal(sensor) {
   if (isLaCrosse(sensor)) return showLaCrosseModal(sensor);
   modalSensor = sensor;
-  modalHours = null;
+  modalHours = sensorInitialHistoryHours(sensor, false);
+  modalRows = null;
   modalMetric = sensorDefaultMetric(
     sensor,
     null,
     false,
     chartMode === "temp" ? "temp_c" : "humidity",
+    modalHours,
   );
   document.getElementById("modalChart").hidden = false;
   document.getElementById("modalInfo").innerHTML = "";
   document.getElementById("modalTitle").textContent =
-    sensor.display_name + " — last 24 hours";
+    sensor.display_name + " — " + historyRange(modalHours).title;
   document.getElementById("sensorModal").hidden = false;
-  modalRows = await (
-    await fetch(`/api/view/history?location=${sensor.slug}&hours=24`)
-  ).json();
-  renderModalChart();
+  await loadSensorModalChart(sensor);
 }
 
 function openAveragesModal(hours) {
@@ -439,6 +468,27 @@ function closeSensorModal() {
   modalRows = null;
   modalMetric = null;
 }
+
+document
+  .getElementById("modalRangeToggle")
+  .addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn || !modalSensor) return;
+    modalHours = Number(btn.dataset.hours);
+    modalRows = null;
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      null,
+      false,
+      modalMetric,
+      modalHours,
+    );
+    document.getElementById("modalTitle").textContent =
+      modalSensor.display_name + " — " + historyRange(modalHours).title;
+    document.getElementById("modalRangeToggle").innerHTML =
+      sensorRangeButtons(modalHours);
+    await loadSensorModalChart(modalSensor);
+  });
 
 document.getElementById("modalMetricToggle").addEventListener("click", (e) => {
   const btn = e.target.closest("button");

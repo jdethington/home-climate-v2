@@ -8,10 +8,11 @@ ingestion, in UTC ISO format: never trust a deep-sleep node's clock
 (the nodes do not even send one).
 """
 
+import json
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-import json
 
 # Seed data for migration 7 (#63). The five locations (D5) and the
 # gateway device. The three ESP-NOW node devices are NOT seeded here —
@@ -65,6 +66,10 @@ GATEWAY_MAC = "04:B2:47:97:E4:34"
 # the zone of the thermostat it is paired with (issue #65); this is
 # only the first-sight default, so a later dashboard change stands.
 ECOBEE_ZONES = {"Home": "zone1", "Hall": "zone2"}
+
+# Individual-sensor graph ranges (#68, Module 3C): hours -> bucket
+# width in seconds. The counts are exact: 144, 168, and 120.
+HISTORY_BUCKET_SECONDS = {24: 600, 168: 3600, 720: 21600}
 
 # Editable system settings (issue #60 Phase 3): dotted key ->
 # default. Seeded from config.yaml, stored as JSON, applied live.
@@ -649,43 +654,195 @@ class Database:
         is not a substitute. Column names come only from the
         whitelist below.
         """
+        return self.get_history_metrics_by_range(
+            location_id, fields, node_prefix=node_prefix,
+            ranges=(hours,))[str(hours)]
+
+    def get_history_metrics_by_range(self, location_id, fields,
+                                    node_prefix=None,
+                                    ranges=tuple(
+                                        HISTORY_BUCKET_SECONDS)):
+        """Graph-metric availability for each supported range.
+
+        Keys are strings because the dashboard sends this mapping
+        as JSON. Current and La Crosse rows are source-separated:
+        a cloud row can never make a Current metric available,
+        and vice versa.
+        """
         allowed = {
             "temp_c", "humidity", "batt_v", "battery_percent",
             "pressure_mbar", "wind_speed_kmh", "wind_heading_deg",
             "rain_value",
         }
         fields = [field for field in fields if field in allowed]
+        result = {str(hours): [] for hours in ranges}
         if not fields:
-            return []
-        selects = ", ".join(f"MAX({field} IS NOT NULL)" for field in fields)
-        node_clause = " AND node_id LIKE ?" if node_prefix else ""
-        params = [location_id, f"-{hours} hours"]
+            return result
+        selects = []
+        params = []
+        for hours in ranges:
+            for field in fields:
+                selects.append(
+                    "MAX(CASE WHEN datetime(ts) >= "
+                    f"datetime('now', ?) "
+                    "AND datetime(ts) <= datetime('now') "
+                    f"AND {field} IS NOT NULL "
+                    "THEN 1 ELSE 0 END)")
+                params.append(f"-{hours} hours")
+        where_params = [location_id]
         if node_prefix:
-            params.append(node_prefix + "%")
+            node_clause = " AND node_id LIKE ?"
+            where_params.append(node_prefix + "%")
+        else:
+            node_clause = " AND node_id NOT LIKE 'lacrosse-%'"
         row = self.conn.execute(
-            f"""SELECT {selects} FROM readings
-                WHERE location_id = ?
-                    AND datetime(ts) >= datetime('now', ?){node_clause}""",
-            params,
+            f"""SELECT {", ".join(selects)} FROM readings
+                WHERE location_id = ?{node_clause}""",
+            params + where_params,
         ).fetchone()
-        return [field for field, present in zip(fields, row) if present]
+        index = 0
+        for hours in ranges:
+            for field in fields:
+                if row[index]:
+                    result[str(hours)].append(field)
+                index += 1
+        return result
+
+    def _bucketed_history(self, location_id, hours, lacrosse=False):
+        """Bucketed raw history for one individual sensor.
+
+        The window is the exact last `hours`, divided into the
+        fixed buckets in HISTORY_BUCKET_SECONDS. Empty buckets
+        stay in the result as all-null rows when the sensor has
+        any reading in the window, so the chart breaks across a
+        gap and keeps the selected range's time scale. A sensor
+        with no readings in the window returns [].
+
+        Temperature, humidity, and pressure average their actual
+        samples. Wind speed averages and gust is the bucket
+        maximum. Direction is a circular/vector mean; opposing
+        headings that cancel return null instead of an invented
+        arithmetic mean. Rain and battery keep their last raw
+        value in the bucket: rain semantics are unproved, so it
+        is never summed or averaged.
+        """
+        bucket_seconds = HISTORY_BUCKET_SECONDS[hours]
+        bucket_count = hours * 3600 // bucket_seconds
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=hours)
+        node_clause = (
+            "node_id LIKE 'lacrosse-%'" if lacrosse
+            else "node_id NOT LIKE 'lacrosse-%'")
+        rows = self.conn.execute(
+            f"""SELECT ts, temp_c, humidity, pressure_mbar,
+                    wind_speed_kmh, wind_heading_deg,
+                    rain_value, rain_unit, batt_v,
+                    battery_percent FROM readings
+                WHERE location_id = ? AND {node_clause}
+                    AND datetime(ts) >= datetime('now', ?)
+                    AND datetime(ts) <= datetime('now')
+                ORDER BY ts""",
+            (location_id, f"-{hours} hours"),
+        ).fetchall()
+        if not rows:
+            return []
+
+        fields = (
+            "temp_c", "humidity", "pressure_mbar", "wind_speed_kmh",
+            "wind_heading_deg", "rain_value", "rain_unit", "batt_v",
+            "battery_percent", "wind_speed_avg_kmh", "wind_gust_kmh",
+        )
+        buckets = []
+        for index in range(bucket_count):
+            bucket = dict.fromkeys(fields)
+            bucket["ts"] = (
+                start + timedelta(seconds=index * bucket_seconds)
+            ).isoformat(timespec="seconds")
+            bucket["_sums"] = {}
+            bucket["_counts"] = {}
+            bucket["_wind_total"] = 0.0
+            bucket["_wind_count"] = 0
+            bucket["_heading_x"] = 0.0
+            bucket["_heading_y"] = 0.0
+            bucket["_heading_count"] = 0
+            buckets.append(bucket)
+
+        for row in rows:
+            stamp = datetime.fromisoformat(row[0])
+            index = int((stamp - start).total_seconds()
+                        // bucket_seconds)
+            index = min(max(index, 0), bucket_count - 1)
+            bucket = buckets[index]
+            for field, value in zip(fields[:3], row[1:4]):
+                if value is not None:
+                    bucket["_sums"][field] = (
+                        bucket["_sums"].get(field, 0.0) + value)
+                    bucket["_counts"][field] = (
+                        bucket["_counts"].get(field, 0) + 1)
+            if row[4] is not None:
+                bucket["wind_speed_kmh"] = row[4]
+                bucket["_wind_total"] += row[4]
+                bucket["_wind_count"] += 1
+                if (bucket["wind_gust_kmh"] is None
+                        or row[4] > bucket["wind_gust_kmh"]):
+                    bucket["wind_gust_kmh"] = row[4]
+            if row[5] is not None:
+                radians = math.radians(row[5])
+                bucket["_heading_x"] += math.cos(radians)
+                bucket["_heading_y"] += math.sin(radians)
+                bucket["_heading_count"] += 1
+            if row[6] is not None:
+                bucket["rain_value"] = row[6]
+                bucket["rain_unit"] = row[7]
+            if row[8] is not None:
+                bucket["batt_v"] = row[8]
+            if row[9] is not None:
+                bucket["battery_percent"] = row[9]
+
+        for bucket in buckets:
+            for field in fields[:3]:
+                if bucket["_counts"].get(field):
+                    bucket[field] = (
+                        bucket["_sums"][field]
+                        / bucket["_counts"][field])
+            if bucket["_wind_count"]:
+                bucket["wind_speed_avg_kmh"] = (
+                    bucket["_wind_total"] / bucket["_wind_count"])
+            if bucket["_heading_count"]:
+                resultant = math.hypot(
+                    bucket["_heading_x"], bucket["_heading_y"])
+                if resultant / bucket["_heading_count"] > 1e-9:
+                    heading = (
+                        math.degrees(math.atan2(
+                            bucket["_heading_y"],
+                            bucket["_heading_x"])) % 360)
+                    bucket["wind_heading_deg"] = (
+                        0.0 if heading > 360 - 1e-12 else heading)
+            for key in list(bucket):
+                if key.startswith("_"):
+                    del bucket[key]
+        return buckets
 
     def get_history(self, location_id, hours):
-        """History for one location over the last `hours` hours, picking
-        the table by range (issue #62, D6): raw readings <= 72h,
-        hourly <= 90 days (2160h), daily beyond. Raw is capped at 72h
-        by the table choice. Returns a list of dicts ordered by ts;
-        the ts is ISO with +00:00 in every branch. Hourly rows add
-       temp_min/temp_max, daily rows add temp_high/temp_low.
-        Raw rows also carry the La Crosse weather fields (#68);
-        hourly/daily aggregates remain temperature/humidity only."""
+        """History for one Current location.
+
+        The dashboard's individual-sensor ranges (24, 168, and
+        720 hours, #68 Module 3C) use bucketed raw readings and
+        exclude La Crosse rows. Other ranges keep the retention
+        behavior from #62: raw <= 72h, hourly <= 90 days, daily
+        beyond.
+        """
+        if hours in HISTORY_BUCKET_SECONDS:
+            return self._bucketed_history(location_id, hours)
         if hours <= 72:
             rows = self.conn.execute(
                 """SELECT ts, temp_c, humidity, pressure_mbar,
                     wind_speed_kmh, wind_heading_deg,
                     rain_value, rain_unit, batt_v,
                     battery_percent FROM readings
-                WHERE location_id = ? AND datetime(ts) >= datetime('now', ?)
+                WHERE location_id = ?
+                    AND node_id NOT LIKE 'lacrosse-%'
+                    AND datetime(ts) >= datetime('now', ?)
                 ORDER BY ts""",
                 (location_id, f"-{hours} hours"),
             ).fetchall()
@@ -720,162 +877,15 @@ class Database:
             for r in rows
         ]
 
-    def get_lacrosse_history(self, location_id, hours, max_points=720):
-        """Raw La Crosse history for one location (#68, Module 3B).
+    def get_lacrosse_history(self, location_id, hours):
+        """Bucketed La Crosse history for one location (#68).
 
         Separate from get_history() so cloud rows can never be
-        mistaken for Current history. The caller validates hours
-        (1-72); weather fields only exist in raw readings, so this
-        never falls back to temperature/humidity aggregates.
-
-        Partial rows stay partial: a wind-only timestamp has null
-        temperature, and the chart breaks that line instead of
-        inventing a value. A gap over an hour gets an all-null
-        marker row for the same reason. Frequent sensors (the
-        backyard fence reports wind about every 40 seconds) are
-        bounded to max_points by keeping the last non-null value
-        of each field in each time bucket. Wind heading and raw
-        rain are never averaged. Wind speed is the one exception,
-        matching the La Crosse app graph: wind_speed_kmh stays the
-        raw sample, while wind_speed_avg_kmh and wind_gust_kmh are
-        derived fields on the last wind sample in each 10-minute
-        bucket -- the mean and maximum of that bucket's actual
-        wind samples -- and null on every other row. That gives
-        the chart a smooth 10-minute average line with one gust
-        dot per 10 minutes at the same cadence. Chart buckets
-        nest inside those 10-minute buckets, so downsampling
-        keeps exactly one average/gust pair per 10 minutes (its
-        timestamp may shift to the chart bucket's last row); a
-        chart bucket forced wider than 10 minutes combines the
-        averages weighted by sample count and keeps the maximum
-        gust.
+        mistaken for Current history. Weather fields only exist
+        in raw readings, so this never falls back to the
+        temperature/humidity aggregates.
         """
-
-        fields = ("temp_c", "humidity", "pressure_mbar",
-                "wind_speed_kmh", "wind_heading_deg", "rain_value")
-        rows = self.conn.execute(
-            """SELECT ts, temp_c, humidity, pressure_mbar,
-                    wind_speed_kmh, wind_heading_deg,
-                    rain_value, rain_unit FROM readings
-            WHERE location_id = ? AND node_id LIKE 'lacrosse-%'
-                AND datetime(ts) >= datetime('now', ?)
-            ORDER BY ts""",
-            (location_id, f"-{hours} hours"),
-        ).fetchall()
-        points = [
-            dict(zip(("ts",) + fields + ("rain_unit",), row))
-            for row in rows
-        ]
-
-        for point in points:
-            point["wind_speed_avg_kmh"] = None
-            point["wind_gust_kmh"] = None
-            point["_wind_count"] = 0
-
-        wind_buckets = {}
-
-        for point in points:
-
-            if point["wind_speed_kmh"] is None:
-                continue
-
-            stamp = datetime.fromisoformat(point["ts"])
-            bucket = int(stamp.timestamp()) // 600
-            stats = wind_buckets.get(bucket)
-
-            if stats is None:
-                stats = wind_buckets[bucket] = [0.0, 0, None, None]
-
-            stats[0] += point["wind_speed_kmh"]
-            stats[1] += 1
-
-            if stats[2] is None or point["wind_speed_kmh"] > stats[2]:
-                stats[2] = point["wind_speed_kmh"]
-
-            stats[3] = point
-            
-        for total, count, gust, point in wind_buckets.values():
-            point["wind_speed_avg_kmh"] = total / count
-            point["wind_gust_kmh"] = gust
-            point["_wind_count"] = count
-
-        if len(points) > max_points:
-            bucket_seconds = max(
-                60, -(-hours * 3600 // max_points // 60) * 60)
-            # Nest chart buckets inside the 10-minute wind buckets
-            # (sizes that divide 600), so a chart bucket can hold
-            # at most one average/gust pair and downsampling cannot
-            # lose or merge them. A bucket over 10 minutes only
-            # happens when max_points is too small to show one row
-            # per wind bucket; then the averages combine weighted
-            # by sample count and the strongest gust survives.
-            if bucket_seconds <= 600:
-                bucket_seconds = next(
-                    size for size in (60, 100, 120, 150, 200, 300, 600)
-                    if size >= bucket_seconds)
-            else:
-                bucket_seconds = -(-bucket_seconds // 600) * 600
-            buckets = {}
-
-            for point in points:
-                stamp = datetime.fromisoformat(point["ts"])
-                bucket = int(stamp.timestamp()) // bucket_seconds
-                kept = buckets.get(bucket)
-
-                if kept is None:
-                    kept = dict.fromkeys(
-                        ("ts",) + fields + ("rain_unit",
-                                            "wind_speed_avg_kmh",
-                                            "wind_gust_kmh"))
-                    kept["_wind_count"] = 0
-                    buckets[bucket] = kept
-                kept["ts"] = point["ts"]
-
-                if point["wind_speed_avg_kmh"] is not None:
-                    total = (kept["wind_speed_avg_kmh"]
-                            * kept["_wind_count"]
-
-                            if kept["wind_speed_avg_kmh"] is not None
-
-                            else 0.0)
-                    kept["_wind_count"] += point["_wind_count"]
-                    kept["wind_speed_avg_kmh"] = (
-                        total + point["wind_speed_avg_kmh"]
-                        * point["_wind_count"]) / kept["_wind_count"]
-
-                if point["wind_gust_kmh"] is not None and (
-                             kept["wind_gust_kmh"] is None
-                             or point["wind_gust_kmh"] > kept["wind_gust_kmh"]):
-
-                    kept["wind_gust_kmh"] = point["wind_gust_kmh"]
-
-                for field in fields:
-
-                    if point[field] is not None:
-                        kept[field] = point[field]
-
-                        if field == "rain_value":
-                            kept["rain_unit"] = point["rain_unit"]
-
-            points = [buckets[key] for key in sorted(buckets)]
-            
-        with_gaps = []
-        previous = None
-        for point in points:
-            stamp = datetime.fromisoformat(point["ts"])
-            if previous is not None and stamp - previous > timedelta(hours=1):
-                marker = dict.fromkeys(
-                    ("ts",) + fields + ("rain_unit",
-                                        "wind_speed_avg_kmh",
-                                        "wind_gust_kmh"))
-                marker["ts"] = (previous + timedelta(hours=1)).isoformat(
-                    timespec="seconds")
-                with_gaps.append(marker)
-            with_gaps.append(point)
-            previous = stamp
-        for point in with_gaps:
-            point.pop("_wind_count", None)
-        return with_gaps
+        return self._bucketed_history(location_id, hours, lacrosse=True)
 
     def get_locations(self):
         """All locations as dicts, slug order (export form, #61)."""
@@ -1247,8 +1257,13 @@ class Database:
         ]
 
         for sensor in sensors:
-            sensor["history_metrics"] = self.get_history_metrics(
-                sensor["location_id"], ("temp_c", "humidity", "batt_v", "battery_percent"))
+            sensor["history_metrics_by_range"] = (
+                self.get_history_metrics_by_range(
+                    sensor["location_id"],
+                    ("temp_c", "humidity", "batt_v",
+                    "battery_percent")))
+            sensor["history_metrics"] = (
+                sensor["history_metrics_by_range"]["24"])
             
         return sensors
 
@@ -1319,7 +1334,11 @@ class Database:
             stamps = [sensor[c + "_ts"] for c in fields
                     if sensor[c + "_ts"]]
             sensor["ts"] = max(stamps) if stamps else None
-            sensor["history_metrics"] = self.get_history_metrics(row[0], fields, node_prefix="lacrosse-")
+            sensor["history_metrics_by_range"] = (
+                self.get_history_metrics_by_range(
+                    row[0], fields, node_prefix="lacrosse-"))
+            sensor["history_metrics"] = (
+                sensor["history_metrics_by_range"]["24"])
             sensors.append(sensor)
         return sensors
 

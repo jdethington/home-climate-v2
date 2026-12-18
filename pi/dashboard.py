@@ -28,7 +28,7 @@ from functools import wraps
 
 from flask import Flask, Response, render_template, jsonify, redirect, request, send_from_directory, abort, session, url_for
 from werkzeug.security import check_password_hash
-from database import Database, EXPORT_COLUMNS, SETTING_DEFAULTS
+from database import (Database, EXPORT_COLUMNS, HISTORY_BUCKET_SECONDS, SETTING_DEFAULTS)
 from paho.mqtt import publish as mqtt_publish
 
 from healthcheck import load_state, acknowledge_episode, save_state, load_nan_state, format_nan_duration, parse_ts
@@ -42,6 +42,24 @@ try:
 except ConfigError as e:
     print(f"Config error: {e}", flush=True)
     raise SystemExit(1)
+
+
+@app.context_processor
+def _static_url():
+    """Version static assets by file modification time.
+
+    Editing a CSS or JavaScript file changes its URL, so local
+    previews and Pi deploys never serve a stale cached copy and
+    nobody has to remember a manual version bump.
+    """
+    def static_url(filename):
+        path = os.path.join(app.static_folder, filename)
+        try:
+            version = int(os.path.getmtime(path))
+        except OSError:
+            version = 0
+        return url_for("static", filename=filename, v=version)
+    return {"static_url": static_url}
 
 def load_manifest(filename="version.json"):
     """Read a published firmware manifest from pi/firmware.
@@ -454,6 +472,12 @@ def api_view():
                 # Battery history stays admin-only.
                 "history_metrics": [ metric for metric in s["history_metrics"] 
                                     if metric in ("temp_c", "humidity")],
+                "history_metrics_by_range": {
+                    hours: [metric for metric in metrics
+                            if metric in ("temp_c", "humidity")]
+                    for hours, metrics in
+                    s["history_metrics_by_range"].items()
+                },
             }
             for s in db.get_location_sensors()
             # La Crosse is not a Current sensor (#68). The view
@@ -471,7 +495,7 @@ def api_view():
             "wind_speed_kmh", "wind_speed_kmh_ts",
             "wind_heading_deg", "wind_heading_deg_ts",
             "rain_value", "rain_unit", "rain_value_ts",
-            "history_metrics",
+            "history_metrics", "history_metrics_by_range"
         )
         lacrosse_sensors = [
             {key: s[key] for key in public_keys}
@@ -484,6 +508,17 @@ def api_view():
     finally:
         db.close()
 
+def _history_hours():
+    """Validated individual-sensor graph range, or None.
+
+    Only the three Module 3C ranges are accepted; the averages
+    endpoint keeps its separate 8/24-hour behavior.
+    """
+    try:
+        hours = int(request.args.get("hours", 24))
+    except ValueError:
+        return None
+    return hours if hours in HISTORY_BUCKET_SECONDS else None
 
 @app.route("/api/view/history")
 def api_view_history():
@@ -496,13 +531,13 @@ def api_view_history():
     from /api/view."""
     slug = request.args.get("location", "")
     try:
-        hours = int(request.args.get("hours", 24))
+        hours = _history_hours()
+        if hours is None:
+            return jsonify({"ok": False,
+                            "error": "hours must be 24, 168, or 720"}), 400
     except ValueError:
         return jsonify({"ok": False,
                         "error": "hours must be an integer"}), 400
-    if not 1 <= hours <= 72:
-        return jsonify({"ok": False,
-                        "error": "hours must be 1-72"}), 400
     db = Database(DB_PATH)
     try:
         location = db.get_location_by_slug(slug)
@@ -616,33 +651,26 @@ def api_status():
 @require_admin(api=True)
 def history():
     node_id = request.args.get("node_id")
-    try:
-        hours = int(request.args.get("hours", 24))
-    except ValueError:
+    hours = _history_hours()
+    if hours is None:
         return jsonify({"ok": False,
-                        "error": "hours must be an integer"}), 400
+                        "error": "hours must be 24, 168, or 720"}), 400
     db = Database(DB_PATH)
     try:
         if (node_id or "").startswith("lacrosse-"):
             # La Crosse weather fields live only in raw readings
-            # (#68, Module 3B), so cloud history is 1-72h and
-            # source-separated. All five sensors are allowed here,
-            # including admin-only Backyard Rain. A sensor with no
-            # readings yet returns an empty list, not an error.
-            if not 1 <= hours <= 72:
-                return jsonify({"ok": False,
-                                "error": "hours must be 1-72"}), 400
+            # (#68), so cloud history is bucketed from raw rows
+            # and source-separated. All five sensors are allowed
+            # here, including admin-only Backyard Rain. A sensor
+            # with no readings in the range returns an empty
+            # list, not an error.
             location = db.get_location_by_slug(node_id)
             if location is None:
                 return jsonify([])
             return jsonify(db.get_lacrosse_history(location["id"], hours))
-        if hours < 1:
-            return jsonify({"ok": False,
-                            "error": "hours must be at least 1"}), 400
-        # Aggregates are per location, not per node: map the node to
-        # its location from its latest reading, then let get_history
-        # pick the table by range (raw <= 72h, hourly <= 90d, daily
-        # beyond). A node that never reported has no history.
+        # History is per location, not per node: map the node to
+        # its location from its latest reading. A node that never
+        # reported has no history.
         location_id = db.get_location_id_for_node(node_id)
         if location_id is None:
             return jsonify([])

@@ -5,12 +5,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Home Climate Admin</title>
-  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=13) }}">
+  <link rel="icon" href="{{ static_url('favicon.svg') }}">
+  <link rel="stylesheet" href="{{ static_url('style.css') }}">
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-  <script defer src="{{ url_for('static', filename='seasonal.js', v=1) }}"></script>
-  <script defer src="{{ url_for('static', filename='lacrosse.js', v=4) }}"></script>
-  <script defer src="{{ url_for('static', filename='admin.js', v=16) }}"></script>
+  <script defer src="{{ static_url('seasonal.js') }}"></script>
+  <script defer src="{{ static_url('lacrosse.js') }}"></script>
+  <script defer src="{{ static_url('admin.js') }}"></script>
 </head>
 
 <body>
@@ -117,16 +117,17 @@
   <div class="modal-backdrop" id="nodeModal" hidden>
     <div class="modal card">
       <div class="modal-head">
-        <h2 id="modalTitle">Node settings</h2>
+        <h2 id="modalTitle">Node Settings</h2>
         <button id="modalClose" aria-label="Close">✕</button>
       </div>
       <div>
-        <button class="btn-ghost" id="modalGraphBtn">Show 24h graph</button>
+        <button class="btn-ghost" id="modalGraphBtn">Show Graph</button>
       </div>
       <div id="modalGraph" hidden>
         <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>
+        <div class="segmented metric-toggle" id="modalRangeToggle" hidden></div>
         <p class="phase-note" id="modalGraphEmpty" hidden>
-          No readings in the last 24 hours yet.
+          No readings in this range yet.
         </p>
         <canvas id="modalChart"></canvas>
       </div>

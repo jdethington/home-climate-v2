@@ -9,6 +9,8 @@ let modalSensor = null;
 let modalChart = null;
 let modalRows = null;
 let modalMetric = null;
+let modalHours = 24;
+let modalGraphRequest = 0;
 let assignMac = null;
 const pendingUpdates = new Set();
 const otaPollers = {};
@@ -699,11 +701,14 @@ function fillModalInfo(s) {
   document.getElementById("firmwareNote").hidden = isEcobee(s) || isLaCrosse(s);
   document.getElementById("fieldOffsetRow").hidden =
     isLaCrosse(s) && !s.fields.includes("temp_c");
-  // No graph information in the last 24 hours, no graph button.
-  // history_metrics is the backend availability check, so a stale
-  // sensor with history still gets the button.
-  document.getElementById("modalGraphBtn").hidden = !(s.history_metrics || [])
-    .length;
+  // No graph information in the last 30 days, no graph button.
+  // Per-range availability is the backend check, so a stale
+  // sensor with older history still gets the button.
+  document.getElementById("modalGraphBtn").hidden = !sensorHistoryMetrics(
+    s,
+    720,
+  ).length;
+
   const updateBtn = document.getElementById("modalUpdate");
 
   if (updateBtn) {
@@ -728,33 +733,55 @@ async function openNodeModal(s) {
   ).toFixed(1);
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
+  modalHours = sensorInitialHistoryHours(s, true);
   fillModalInfo(s);
   modalRows = null;
-  modalMetric = sensorDefaultMetric(s, null, true);
+  modalMetric = sensorDefaultMetric(s, null, true, null, modalHours);
   document.getElementById("nodeModal").hidden = false;
   document.getElementById("modalGraph").hidden = true;
-  const graphBtn = document.getElementById("modalGraphBtn");
-  graphBtn.textContent = "Show 24h graph";
+  updateModalGraphLabels(false);
   if (modalChart) {
     modalChart.destroy();
     modalChart = null;
   }
 }
 
+function updateModalGraphLabels(graphVisible) {
+  const range = historyRange(modalHours);
+  document.getElementById("modalGraphBtn").textContent = graphVisible
+    ? "Hide Graph"
+    : "Show Graph";
+  if (modalSensor)
+    document.getElementById("modalTitle").textContent =
+      modalSensor.display_name +
+      " settings" +
+      (graphVisible ? ` — ${range.title}` : "");
+}
+
 function renderModalChart() {
   if (!modalSensor || !modalRows) return;
   const toggle = document.getElementById("modalMetricToggle");
+  const rangeToggle = document.getElementById("modalRangeToggle");
   const empty = document.getElementById("modalGraphEmpty");
   const canvas = document.getElementById("modalChart");
   if (modalChart) {
     modalChart.destroy();
     modalChart = null;
   }
-  const fields = sensorMetricFields(modalSensor, modalRows, true);
+  const fields = sensorMetricFields(modalSensor, modalRows, true, modalHours);
   if (!fields.includes(modalMetric))
-    modalMetric = sensorDefaultMetric(modalSensor, modalRows, true);
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      modalRows,
+      true,
+      modalMetric,
+      modalHours,
+    );
   toggle.innerHTML = sensorMetricButtons(fields, modalMetric);
   toggle.hidden = !fields.length;
+  rangeToggle.innerHTML = sensorRangeButtons(modalHours);
+  rangeToggle.hidden = false;
+  empty.textContent = `No readings in the ${historyRange(modalHours).title} yet.`;
   empty.hidden = fields.length > 0;
   canvas.hidden = !fields.length;
   if (fields.length)
@@ -763,13 +790,18 @@ function renderModalChart() {
       modalSensor,
       modalRows,
       modalMetric,
+      modalHours,
     );
 }
 
 async function loadModalChart(s) {
-  modalRows = await (
-    await fetch(`/api/history?node_id=${s.node_id}&hours=24`)
+  const request = ++modalGraphRequest;
+  const hours = modalHours;
+  const rows = await (
+    await fetch(`/api/history?node_id=${s.node_id}&hours=${hours}`)
   ).json();
+  if (request !== modalGraphRequest || modalSensor !== s) return;
+  modalRows = rows;
   renderModalChart();
 }
 
@@ -779,8 +811,28 @@ document
     const graphEl = document.getElementById("modalGraph");
     const hidden = graphEl.hidden;
     graphEl.hidden = !hidden;
-    e.target.textContent = hidden ? "Hide 24h graph" : "Show 24h graph";
+    updateModalGraphLabels(hidden);
     if (hidden && modalSensor && !modalRows) await loadModalChart(modalSensor);
+  });
+
+document
+  .getElementById("modalRangeToggle")
+  .addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn || !modalSensor) return;
+    modalHours = Number(btn.dataset.hours);
+    modalRows = null;
+    modalMetric = sensorDefaultMetric(
+      modalSensor,
+      null,
+      true,
+      modalMetric,
+      modalHours,
+    );
+    document.getElementById("modalRangeToggle").innerHTML =
+      sensorRangeButtons(modalHours);
+    updateModalGraphLabels(true);
+    await loadModalChart(modalSensor);
   });
 
 document.getElementById("modalMetricToggle").addEventListener("click", (e) => {
@@ -795,6 +847,8 @@ function closeNodeModal() {
   modalSensor = null;
   modalRows = null;
   modalMetric = null;
+  modalGraphRequest++;
+  modalHours = 24;
 }
 
 async function requestUpdate(s) {
@@ -1042,6 +1096,7 @@ document.getElementById("modalRemove").addEventListener("click", (e) => {
 document
   .getElementById("assignClose")
   .addEventListener("click", closeAssignModal);
+
 document.getElementById("assignModal").addEventListener("click", (e) => {
   if (e.target.id === "assignModal") closeAssignModal();
 });
@@ -1081,9 +1136,11 @@ document.getElementById("assignForm").addEventListener("submit", async (e) => {
 document.getElementById("exportBtn").addEventListener("click", () => {
   document.getElementById("exportModal").hidden = false;
 });
+
 document.getElementById("exportClose").addEventListener("click", () => {
   document.getElementById("exportModal").hidden = true;
 });
+
 document.getElementById("exportModal").addEventListener("click", (e) => {
   if (e.target.id === "exportModal") e.target.hidden = true;
 });
