@@ -768,20 +768,11 @@ async function openNodeModal(s) {
   ).toFixed(1);
   document.getElementById("fieldDisplayNumber").value =
     s.display_number != null ? s.display_number : "";
-  // Show Graph is normally known from background preload. If
-  // this card was opened first, keep the row's reserved height
-  // and fill the button in when availability arrives. No graph
-  // information in the last 30 days means no button at all.
   cachedGraphAvailability(s);
-  const graphBtn = document.getElementById("modalGraphBtn");
-  const graphStatus = document.getElementById("modalGraphStatus");
-  if (!s.history_metrics_by_range) {
-    graphBtn.hidden = true;
-    graphStatus.textContent = "";
-  } else {
-    graphBtn.hidden = !sensorHistoryMetrics(s, 720).length;
-    graphStatus.textContent = "";
-  }
+  modalHours = s.history_metrics_by_range
+    ? sensorInitialHistoryHours(s, true)
+    : 24;
+  fillModalInfo(s);
   modalRows = null;
   modalMetric = sensorDefaultMetric(s, null, true, null, modalHours);
   document.getElementById("nodeModal").hidden = false;
@@ -811,9 +802,11 @@ async function openNodeModal(s) {
         fillModalInfo(modalSensor);
         updateModalGraphLabels(!document.getElementById("modalGraph").hidden);
         if (sensorHistoryMetrics(modalSensor, modalHours).length) {
-          loadGraphHistory(modalSensor, modalHours, graphOptions, true).catch(
-            console.error,
-          );
+          loadGraphHistory(modalSensor, modalHours, graphOptions, true)
+            .then(() =>
+              preloadSensorGraphRanges(modalSensor, graphOptions, modalHours),
+            )
+            .catch(console.error);
         }
       })
       .catch((error) => {
@@ -822,6 +815,12 @@ async function openNodeModal(s) {
           document.getElementById("modalGraphStatus").textContent =
             "Could not load graph availability.";
       });
+  } else if (sensorHistoryMetrics(s, modalHours).length) {
+    // Modal opened with availability already cached: default
+    // history first, then the other ranges in background.
+    loadGraphHistory(s, modalHours, graphOptions, true)
+      .then(() => preloadSensorGraphRanges(s, graphOptions, modalHours))
+      .catch(console.error);
   }
 }
 

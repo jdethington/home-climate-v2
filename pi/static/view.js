@@ -630,3 +630,4 @@ loadView()
     queueGraphPreload(visibleGraphSensors, graphOptions);
   });
 setInterval(() => loadView().catch(console.error), 60 * 1000);
+setInterval(() => loadCharts().catch(console.error), 5 * 60 * 1000);
