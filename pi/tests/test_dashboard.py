@@ -640,6 +640,8 @@ def test_plants_api_admin_status(monkeypatch, tmp_path):
         "slug": "back_porch", "display_name": "Back Porch"}
     assert data["enabled"] is True
     assert data["yard_sample_count"] == 0
+    assert data["correction_mode"] == "auto"
+    assert data["yard_correction_c"] == -8 * 5 / 9
     assert data["latest"] is None
     page = client.get("/admin", environ_base=LAN).get_data(as_text=True)
     assert "Plants" in page
@@ -663,6 +665,9 @@ def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
         "Plants",
         'data-key="plants.sensor_slug"',
         'id="plantSensor"',
+        'id="plantCorrectionCurrent"',
+        'data-key="plants.correction_mode"',
+        'data-key="plants.manual_correction_c"',
         "Home: unavailable",
         'data-suggestion="heating"',
     ):

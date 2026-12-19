@@ -21,11 +21,13 @@ wall, tree, pots, and possible cold-air pooling.
   From the warning hour until 10 PM it records tonight's NWS
   forecast snapshot for the 6 PM to 8 AM night window.
 - Predicted plant low is the NWS overnight low plus a yard
-  correction. The correction starts at −2°F. Once three
+  correction. The correction starts at −8°F. Once three
   comparable nights are recorded it is the median
   actual-minus-forecast low from the last 14 recorded nights,
   with no clamp: a sheltered or cold-pooling yard can differ by
-  more than 5°F.
+  more than 5°F. Settings shows the correction actually used
+  and the auto value; Manual mode uses a Settings correction
+  instead of the learned one.
 - The first warning sends when the predicted low reaches the
   warn or urgent temperature. Later checks send only on
   escalation or when the predicted low drops at least 1°F.

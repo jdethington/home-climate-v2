@@ -58,7 +58,7 @@ def test_afternoon_warning_records_and_deduplicates(tmp_path):
         lambda title, message: sent.append((title, message)) or True)
     assert len(sent) == 1
     assert sent[0][0] == "Plant freeze warning"
-    assert "Predicted plant low 36F" in sent[0][1]
+    assert "Predicted plant low 30F" in sent[0][1]
 
     # Same forecast at the update hour: recorded, not resent.
     later = datetime(2026, 12, 22, 19, 5, tzinfo=LOCAL_TZ)

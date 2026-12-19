@@ -162,11 +162,27 @@ function renderPlantSensors(sensors) {
   }
 }
 
+let plantCorrection = null;
+
+function renderPlantCorrection() {
+  const field = document.getElementById("plantCorrectionCurrent");
+  if (!field || !plantCorrection) return;
+  const effective =
+    unit === "F"
+      ? plantCorrection.effective_c * 1.8
+      : plantCorrection.effective_c;
+  const auto =
+    unit === "F" ? plantCorrection.auto_c * 1.8 : plantCorrection.auto_c;
+  field.value = `${effective.toFixed(1)} (auto ${auto.toFixed(1)}, ${plantCorrection.sample_count} night(s))`;
+}
+
 async function loadSettings() {
   const data = await (await fetch("/api/settings")).json();
   defaults = data.defaults || {};
   loadedSettings = data.settings || {};
   renderPlantSensors(data.plant_sensors);
+  plantCorrection = data.plant_correction || null;
+  renderPlantCorrection();
   for (const field of fields()) {
     showValue(field, data.settings[field.dataset.key]);
   }
@@ -287,6 +303,7 @@ document.getElementById("unitSwitch").addEventListener("change", (e) => {
   }
   unit = newUnit;
   localStorage.setItem("homeclimate-unit", unit);
+  renderPlantCorrection();
   applyUnit();
   renderThermostats();
 });

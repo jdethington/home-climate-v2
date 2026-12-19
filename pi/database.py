@@ -103,6 +103,8 @@ SETTING_DEFAULTS = {
     "plants.urgent_temp_c": (36 - 32) * 5 / 9,
     "plants.warning_hour": 16,
     "plants.update_hour": 19,
+    "plants.correction_mode": "auto",
+    "plants.manual_correction_c": -8 * 5 / 9,
 }
 
 def _migrate_7(conn):
