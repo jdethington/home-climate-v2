@@ -1571,6 +1571,16 @@ class Database:
             nights.append(night)
         return nights
 
+    def get_plant_readings(self, sensor_slug, start_ts, end_ts):
+        """(ts, temp_c) for one location in a UTC window (#94)."""
+        return self.conn.execute(
+            """SELECT r.ts, r.temp_c FROM readings r
+                JOIN locations l ON l.id = r.location_id
+                WHERE l.slug = ? AND r.temp_c IS NOT NULL
+                AND r.ts >= ? AND r.ts < ?
+                ORDER BY r.ts""",
+            (sensor_slug, start_ts, end_ts)).fetchall()
+
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
         Returns True if the slug exists."""
