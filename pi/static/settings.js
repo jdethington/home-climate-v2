@@ -44,10 +44,24 @@ function storedTemp(field, value, displayUnit = unit) {
   return (difference * 5) / 9;
 }
 
+function exactStoredTemp(field, displayUnit = unit) {
+  const value = Number(field.value);
+  const stored = Number(field.dataset.celsius);
+  if (
+    field.dataset.celsius !== undefined &&
+    !Number.isNaN(stored) &&
+    field.value === formatTemp(displayTemp(field, stored, displayUnit))
+  ) {
+    return stored;
+  }
+  return storedTemp(field, value, displayUnit);
+}
+
 function showValue(field, value) {
   if (field.type === "checkbox") {
     field.checked = Boolean(value);
   } else if (isTemp(field)) {
+    field.dataset.celsius = value;
     field.value = formatTemp(displayTemp(field, value));
   } else {
     field.value = value;
@@ -137,10 +151,22 @@ async function loadThermostats() {
   renderThermostats();
 }
 
+function renderPlantSensors(sensors) {
+  const select = document.getElementById("plantSensor");
+  select.replaceChildren();
+  for (const sensor of sensors || []) {
+    const option = document.createElement("option");
+    option.value = sensor.slug;
+    option.textContent = sensor.display_name;
+    select.append(option);
+  }
+}
+
 async function loadSettings() {
   const data = await (await fetch("/api/settings")).json();
   defaults = data.defaults || {};
   loadedSettings = data.settings || {};
+  renderPlantSensors(data.plant_sensors);
   for (const field of fields()) {
     showValue(field, data.settings[field.dataset.key]);
   }
@@ -222,7 +248,7 @@ document
         return;
       }
       values[field.dataset.key] = isTemp(field)
-        ? storedTemp(field, value)
+        ? exactStoredTemp(field)
         : value;
     }
 
@@ -254,9 +280,9 @@ document.getElementById("unitSwitch").addEventListener("change", (e) => {
     if (!isTemp(field) || field.value.trim() === "") continue;
     const value = Number(field.value);
     if (!Number.isNaN(value)) {
-      field.value = formatTemp(
-        displayTemp(field, storedTemp(field, value, unit), newUnit),
-      );
+      const stored = exactStoredTemp(field, unit);
+      field.dataset.celsius = stored;
+      field.value = formatTemp(displayTemp(field, stored, newUnit));
     }
   }
   unit = newUnit;

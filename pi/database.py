@@ -97,6 +97,12 @@ SETTING_DEFAULTS = {
     "ntfy.enabled": True,
     "ntfy.quiet_start": 22,
     "ntfy.quiet_end": 7,
+    "plants.enabled": True,
+    "plants.sensor_slug": "back_porch",
+    "plants.warn_temp_c": (40 - 32) * 5 / 9,
+    "plants.urgent_temp_c": (36 - 32) * 5 / 9,
+    "plants.warning_hour": 16,
+    "plants.update_hour": 19,
 }
 
 def _migrate_7(conn):
@@ -480,6 +486,34 @@ MIGRATIONS = {
         """CREATE INDEX IF NOT EXISTS
             idx_comparison_snapshots_id_ts
             ON comparison_snapshots (comparison_id, ts)""",
+    ],
+    
+    20: [
+        # Plant freeze warnings (issue #94). One row per local
+        # night and assigned sensor location. The forecast is
+        # stored as judged before the night; the actual outcome
+        # is filled in after the night so the yard correction
+        # can be learned from forecast-versus-actual lows.
+        """CREATE TABLE IF NOT EXISTS plant_nights (
+            night_date TEXT NOT NULL,
+            sensor_slug TEXT NOT NULL,
+            forecast_fetched_at TEXT,
+            forecast_low_c REAL,
+            forecast_hourly_c TEXT NOT NULL DEFAULT '[]',
+            predicted_low_c REAL,
+            yard_correction_c REAL,
+            warning_level TEXT,
+            warning_sent_at TEXT,
+            actual_low_c REAL,
+            actual_low_at TEXT,
+            hours_below_warn REAL,
+            hours_below_urgent REAL,
+            hours_below_freezing REAL,
+            outcome_recorded_at TEXT,
+            PRIMARY KEY (night_date, sensor_slug)
+        )""",
+        """CREATE INDEX IF NOT EXISTS idx_plant_nights_sensor_date
+            ON plant_nights (sensor_slug, night_date)""",
     ],
 
 }
@@ -1438,6 +1472,104 @@ class Database:
             saved.append(key)
         self.conn.commit()
         return saved
+
+    def get_plant_sensor_choices(self):
+        """Outdoor locations that can be assigned to plants (#94).
+
+        Assignment is by location slug: renaming the location
+        keeps the assignment, and moving the assignment later is
+        a settings change. The default back_porch slug is outdoor2.
+        """
+        return [
+            {"slug": slug, "display_name": display_name}
+            for slug, display_name in self.conn.execute(
+                """SELECT slug, display_name FROM locations
+                    WHERE type = 'outdoor' ORDER BY display_name, slug""")
+        ]
+
+    def record_plant_forecast(self, night_date, sensor_slug,
+                            forecast_fetched_at, forecast_low_c,
+                            forecast_hourly_c, predicted_low_c,
+                            yard_correction_c, warning_level=None,
+                            warning_sent_at=None):
+        """Store or refresh one night's plant forecast (#94).
+
+        A later forecast refresh may replace the forecast fields
+        before the night, but it never erases an actual outcome
+        already recorded for that night.
+        """
+        self.conn.execute(
+            """INSERT INTO plant_nights (
+                    night_date, sensor_slug, forecast_fetched_at,
+                    forecast_low_c, forecast_hourly_c,
+                    predicted_low_c, yard_correction_c,
+                    warning_level, warning_sent_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(night_date, sensor_slug) DO UPDATE SET
+                    forecast_fetched_at = excluded.forecast_fetched_at,
+                    forecast_low_c = excluded.forecast_low_c,
+                    forecast_hourly_c = excluded.forecast_hourly_c,
+                    predicted_low_c = excluded.predicted_low_c,
+                    yard_correction_c = excluded.yard_correction_c,
+                    warning_level = COALESCE(
+                        excluded.warning_level, plant_nights.warning_level),
+                    warning_sent_at = COALESCE(
+                        excluded.warning_sent_at,
+                        plant_nights.warning_sent_at)""",
+            (night_date, sensor_slug, forecast_fetched_at,
+            forecast_low_c, json.dumps(list(forecast_hourly_c)),
+            predicted_low_c, yard_correction_c, warning_level,
+            warning_sent_at))
+        self.conn.commit()
+
+    def record_plant_outcome(self, night_date, sensor_slug,
+                            actual_low_c, actual_low_at,
+                            hours_below_warn, hours_below_urgent,
+                            hours_below_freezing, recorded_at):
+        """Fill in one plant night's actual outcome (#94)."""
+        cur = self.conn.execute(
+            """UPDATE plant_nights SET actual_low_c = ?,
+                    actual_low_at = ?, hours_below_warn = ?,
+                    hours_below_urgent = ?,
+                    hours_below_freezing = ?,
+                    outcome_recorded_at = ?
+                WHERE night_date = ? AND sensor_slug = ?""",
+            (actual_low_c, actual_low_at, hours_below_warn,
+            hours_below_urgent, hours_below_freezing, recorded_at,
+            night_date, sensor_slug))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_plant_nights(self, sensor_slug, limit=30):
+        """Recent plant nights for one assigned sensor (#94)."""
+        rows = self.conn.execute(
+            """SELECT night_date, sensor_slug, forecast_fetched_at,
+                    forecast_low_c, forecast_hourly_c,
+                    predicted_low_c, yard_correction_c,
+                    warning_level, warning_sent_at, actual_low_c,
+                    actual_low_at, hours_below_warn,
+                    hours_below_urgent, hours_below_freezing,
+                    outcome_recorded_at
+                FROM plant_nights WHERE sensor_slug = ?
+                ORDER BY night_date DESC LIMIT ?""",
+            (sensor_slug, max(1, int(limit)))).fetchall()
+        keys = ("night_date", "sensor_slug", "forecast_fetched_at",
+                "forecast_low_c", "forecast_hourly_c",
+                "predicted_low_c", "yard_correction_c",
+                "warning_level", "warning_sent_at", "actual_low_c",
+                "actual_low_at", "hours_below_warn",
+                "hours_below_urgent", "hours_below_freezing",
+                "outcome_recorded_at")
+        nights = []
+        for row in rows:
+            night = dict(zip(keys, row))
+            try:
+                night["forecast_hourly_c"] = json.loads(
+                    night["forecast_hourly_c"])
+            except ValueError:
+                night["forecast_hourly_c"] = []
+            nights.append(night)
+        return nights
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).

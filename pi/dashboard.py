@@ -279,11 +279,17 @@ SETTING_RANGES = {
     "data_quality.suspect_stuck_c": (0, 5),
     "ntfy.quiet_start": (0, 23),
     "ntfy.quiet_end": (0, 23),
+    "plants.warn_temp_c": (-20, 25),
+    "plants.urgent_temp_c": (-20, 25),
+    "plants.warning_hour": (0, 23),
+    "plants.update_hour": (0, 23),
 }
 SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
     "ntfy.quiet_start",
     "ntfy.quiet_end",
+    "plants.warning_hour",
+    "plants.update_hour",
 }
 SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
@@ -627,7 +633,8 @@ def system_settings():
         db.seed_settings(config)
         if request.method == "GET":
             return jsonify({"ok": True, "settings": db.get_settings(),
-                            "defaults": SETTING_DEFAULTS})
+                            "defaults": SETTING_DEFAULTS,
+                            "plant_sensors": db.get_plant_sensor_choices()})
         data = request.get_json(silent=True) or {}
         if set(data) != set(SETTING_DEFAULTS):
             return jsonify({"ok": False,
@@ -638,6 +645,16 @@ def system_settings():
         if not isinstance(data["seasonal.use_thermostat_mode"], bool):
             return jsonify({"ok": False,
                             "error": "use thermostat mode must be true or false"}), 400
+
+        if not isinstance(data["plants.enabled"], bool):
+            return jsonify({"ok": False,
+                            "error": "plants enabled must be true or false"}), 400
+        plant_slugs = {choice["slug"]
+                       for choice in db.get_plant_sensor_choices()}
+        if data["plants.sensor_slug"] not in plant_slugs:
+            return jsonify({"ok": False,
+                            "error": "plant sensor must be an outdoor sensor"}), 400
+        
         for key, choices in SETTING_CHOICES.items():
             if data[key] not in choices:
                 return jsonify({"ok": False,
@@ -670,6 +687,15 @@ def system_settings():
             "Summer Cooling Setpoint must be above Summer Comfort Low"),
         )
         for valid, error in seasonal_rules:
+            if not valid:
+                return jsonify({"ok": False, "error": error}), 400
+        plant_rules = (
+            (data["plants.warn_temp_c"] > data["plants.urgent_temp_c"],
+            "Plant Warn Temperature must be above Plant Urgent Temperature"),
+            (data["plants.warning_hour"] < data["plants.update_hour"],
+            "Plant Warning Hour must be before Plant Update Hour"),
+)
+        for valid, error in plant_rules:
             if not valid:
                 return jsonify({"ok": False, "error": error}), 400
         db.set_settings(data)
