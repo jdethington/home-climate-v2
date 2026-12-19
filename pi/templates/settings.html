@@ -225,6 +225,21 @@
                             Urgent Temperature</span> (<span class="unit"></span>)
                         <input data-key="plants.urgent_temp_c" data-absolute-temp inputmode="decimal"></label>
                     <label><span class="setting-name" tabindex="0"
+                            data-help="Current Yard Correction: Correction actually used tonight. Auto starts at -8 degrees Fahrenheit, then learns the median from recorded nights.">Current
+                            Yard Correction</span>
+                        <input id="plantCorrectionCurrent" disabled></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Yard Correction Mode: Auto learns from recorded nights. Manual uses the manual correction below instead.">Yard
+                            Correction Mode</span>
+                        <select data-key="plants.correction_mode">
+                            <option value="auto">Auto (learned)</option>
+                            <option value="manual">Manual</option>
+                        </select></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Manual Yard Correction: Added to the forecast low when Manual mode is selected. Negative means plants run colder than forecast.">Manual
+                            Yard Correction</span> (<span class="unit"></span>)
+                        <input data-key="plants.manual_correction_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
                             data-help="Plant Warning Hour (0–23): Afternoon hour for the first plant warning, using a 24-hour clock.">Plant
                             Warning Hour (0–23)</span>
                         <input data-key="plants.warning_hour" data-int inputmode="numeric"></label>

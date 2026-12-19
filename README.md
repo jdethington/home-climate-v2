@@ -741,7 +741,7 @@ One outdoor sensor is assigned to the potted plants in Settings
 (default Back Porch, node `outdoor1`; assignment can move).
 From the warning hour (default 4 PM) until 10 PM, the logging
 service records tonight's NWS overnight forecast and predicts
-the plant low with a yard correction: −2°F until three recorded
+the plant low with a yard correction: −8°F until three recorded
 nights exist, then the median actual-minus-forecast low from
 the last 14 nights, unclamped. A warning sends before dark at
 the warn temperature (default 40°F) or urgently at 36°F; later

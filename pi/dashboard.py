@@ -36,7 +36,7 @@ from healthcheck import load_state, acknowledge_episode, save_state, load_nan_st
 from config import ConfigError, load_config
 from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
-from plants import yard_correction_c
+from plants import effective_correction_c
 
 
 app = Flask(__name__)
@@ -284,6 +284,7 @@ SETTING_RANGES = {
     "plants.urgent_temp_c": (-20, 25),
     "plants.warning_hour": (0, 23),
     "plants.update_hour": (0, 23),
+    "plants.manual_correction_c": (-20, 20),
 }
 SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
@@ -295,6 +296,7 @@ SETTING_INTEGERS = {
 SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
     "seasonal.overriding_thermostat": ("Home", "Hall"),
+    "plants.correction_mode": ("auto", "manual"),
 }
 
 
@@ -552,7 +554,8 @@ def plants_api():
         nights = db.get_plant_nights(slug, limit=30)
     finally:
         db.close()
-    correction_c, sample_count = yard_correction_c(nights)
+    correction_c, sample_count, auto_c = effective_correction_c(
+        settings, nights)
     return jsonify({
         "ok": True,
         "enabled": settings["plants.enabled"],
@@ -562,6 +565,8 @@ def plants_api():
         "warning_hour": settings["plants.warning_hour"],
         "update_hour": settings["plants.update_hour"],
         "yard_correction_c": correction_c,
+        "auto_correction_c": auto_c,
+        "correction_mode": settings["plants.correction_mode"],
         "yard_sample_count": sample_count,
         "latest": nights[0] if nights else None,
         "recent": nights[:7],
@@ -663,9 +668,22 @@ def system_settings():
     try:
         db.seed_settings(config)
         if request.method == "GET":
-            return jsonify({"ok": True, "settings": db.get_settings(),
-                            "defaults": SETTING_DEFAULTS,
-                            "plant_sensors": db.get_plant_sensor_choices()})
+            settings = db.get_settings()
+            nights = db.get_plant_nights(
+                settings["plants.sensor_slug"], limit=30)
+            correction_c, sample_count, auto_c = effective_correction_c(
+                settings, nights)
+            return jsonify({
+                "ok": True, "settings": settings,
+                "defaults": SETTING_DEFAULTS,
+                "plant_sensors": db.get_plant_sensor_choices(),
+                "plant_correction": {
+                    "effective_c": correction_c,
+                    "auto_c": auto_c,
+                    "sample_count": sample_count,
+                    "mode": settings["plants.correction_mode"],
+                },
+            })
         data = request.get_json(silent=True) or {}
         if set(data) != set(SETTING_DEFAULTS):
             return jsonify({"ok": False,

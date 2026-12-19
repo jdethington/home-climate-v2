@@ -13,9 +13,7 @@ from zoneinfo import ZoneInfo
 LOCAL_TZ = ZoneInfo("America/Phoenix")
 NIGHT_START_HOUR = 18
 NIGHT_END_HOUR = 8
-INITIAL_CORRECTION_C = -2 * 5 / 9
-# MIN_CORRECTION_C = -5 * 5 / 9
-# MAX_CORRECTION_C = 5 * 5 / 9
+INITIAL_CORRECTION_C = -8 * 5 / 9
 WORSENING_C = 1 * 5 / 9
 FREEZING_C = 0.0
 LEVELS = {None: 0, "warn": 1, "urgent": 2}
@@ -42,7 +40,9 @@ def yard_correction_c(nights):
     """Median actual-minus-forecast low from recent recorded nights.
 
     Until three comparable nights exist, assume the plants run
-    2 degrees Fahrenheit colder than forecast. The median keeps
+    8 degrees Fahrenheit colder than forecast. The first recorded
+    night (2026-12-18) was 7.6 degrees colder, with the sensor
+    under the plant cover. The median keeps
     one bad night from moving warnings very far, but there is no
     clamp: a sheltered or cold-pooling yard can differ from the
     forecast by more than 5 degrees Fahrenheit.
@@ -56,6 +56,18 @@ def yard_correction_c(nights):
     if len(differences) < 3:
         return INITIAL_CORRECTION_C, len(differences)
     return statistics.median(differences), len(differences)
+
+def effective_correction_c(settings, nights):
+    """(correction_c, sample_count, auto_correction_c).
+
+    Auto learns from recorded nights. Manual uses the Settings
+    value instead, while the auto value is still reported so the
+    two can be compared.
+    """
+    auto_c, sample_count = yard_correction_c(nights)
+    if settings.get("plants.correction_mode") == "manual":
+        return settings["plants.manual_correction_c"], sample_count, auto_c
+    return auto_c, sample_count, auto_c
 
 def warning_level(predicted_low_c, settings):
     if predicted_low_c <= settings["plants.urgent_temp_c"]:
@@ -183,7 +195,8 @@ def check_plants_once(db, settings, forecast, now, notify):
     previous = next(
         (item for item in nights if item["night_date"] == night_date),
         None)
-    correction_c, sample_count = yard_correction_c(nights)
+    correction_c, sample_count, _auto_c = effective_correction_c(
+        settings, nights)
     predicted_low_c = forecast_low_c + correction_c
     level = warning_level(predicted_low_c, settings)
 
