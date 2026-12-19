@@ -630,6 +630,22 @@ def test_plant_settings_defaults_and_validation(monkeypatch, tmp_path):
         ).status_code == 400
 
 
+def test_plants_api_admin_status(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    assert client.get("/api/plants", environ_base=LAN).status_code == 401
+    login(client)
+    data = client.get("/api/plants", environ_base=LAN).get_json()
+    assert data["sensor"] == {
+        "slug": "back_porch", "display_name": "Back Porch"}
+    assert data["enabled"] is True
+    assert data["yard_sample_count"] == 0
+    assert data["latest"] is None
+    page = client.get("/admin", environ_base=LAN).get_data(as_text=True)
+    assert "Plants" in page
+    assert 'id="plantStats"' in page
+
+
 def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
     dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
     client = dashboard.app.test_client()

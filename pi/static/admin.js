@@ -5,6 +5,7 @@
 let unit = localStorage.getItem("homeclimate-unit") || "F";
 let nodeView = localStorage.getItem("homeclimate-nodeview") || "rows";
 let lastStatus = null;
+let lastPlants = null;
 let modalSensor = null;
 let modalChart = null;
 let modalRows = null;
@@ -643,9 +644,61 @@ function renderStatus(data) {
   queueGraphPreload(visibleGraphSensors, graphOptions);
 }
 
+function renderPlants(data) {
+  lastPlants = data;
+  const box = document.getElementById("plantStats");
+  if (!box || !data) return;
+  const latest = data.latest;
+  const correction =
+    unit === "F" ? (data.yard_correction_c * 9) / 5 : data.yard_correction_c;
+  const rows = [
+    ["Sensor", data.sensor ? data.sensor.display_name : "—"],
+    ["Warnings", data.enabled ? "On" : "Off"],
+    [
+      "Warn / urgent",
+      `${toDisplay(data.warn_temp_c)} / ${toDisplay(data.urgent_temp_c)} ${unitLabel()}`,
+    ],
+    [
+      "Yard correction",
+      `${correction >= 0 ? "+" : ""}${correction.toFixed(1)} ${unitLabel()} (${data.yard_sample_count} night(s))`,
+    ],
+  ];
+  if (latest) {
+    rows.push(["Latest night", latest.night_date]);
+    rows.push([
+      "Forecast / predicted low",
+      `${toDisplay(latest.forecast_low_c)} / ${toDisplay(latest.predicted_low_c)} ${unitLabel()}`,
+    ]);
+    rows.push(["Warning", latest.warning_level || "none"]);
+    rows.push([
+      "Actual low",
+      latest.actual_low_c === null
+        ? "pending"
+        : `${toDisplay(latest.actual_low_c)} ${unitLabel()}`,
+    ]);
+  } else {
+    rows.push(["Latest night", "none recorded yet"]);
+  }
+  box.innerHTML = rows
+    .map(
+      ([label, value]) =>
+        `<div class="stat"><div class="lbl">${label}</div><div class="num">${value}</div></div>`,
+    )
+    .join("");
+}
+
+async function loadPlants() {
+  try {
+    renderPlants(await (await fetch("/api/plants")).json());
+  } catch (e) {
+    console.error(e);
+  }
+}
+
 async function loadStatus() {
   const data = await (await fetch("/api/status")).json();
   renderStatus(data);
+  await loadPlants();
 }
 
 function scheduleStatus() {
@@ -1074,6 +1127,7 @@ document.getElementById("unitSwitch").addEventListener("change", (e) => {
   localStorage.setItem("homeclimate-unit", unit);
   applyUnitUI();
   if (lastStatus) renderStatus(lastStatus);
+  if (lastPlants) renderPlants(lastPlants);
   if (modalSensor && modalRows && !document.getElementById("modalGraph").hidden)
     renderModalChart();
 });

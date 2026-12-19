@@ -36,6 +36,7 @@ from healthcheck import load_state, acknowledge_episode, save_state, load_nan_st
 from config import ConfigError, load_config
 from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
+from plants import yard_correction_c
 
 
 app = Flask(__name__)
@@ -535,6 +536,36 @@ def _comparison_disagreements(snapshots):
         "truncated": len(periods) > len(recent),
         "periods": recent,
     }
+
+
+@app.route("/api/plants")
+@require_admin(api=True)
+def plants_api():
+    """Admin plant status (#94): assignment, tonight, recent nights."""
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        slug = settings["plants.sensor_slug"]
+        choices = db.get_plant_sensor_choices()
+        sensor = next(
+            (item for item in choices if item["slug"] == slug), None)
+        nights = db.get_plant_nights(slug, limit=30)
+    finally:
+        db.close()
+    correction_c, sample_count = yard_correction_c(nights)
+    return jsonify({
+        "ok": True,
+        "enabled": settings["plants.enabled"],
+        "sensor": sensor,
+        "warn_temp_c": settings["plants.warn_temp_c"],
+        "urgent_temp_c": settings["plants.urgent_temp_c"],
+        "warning_hour": settings["plants.warning_hour"],
+        "update_hour": settings["plants.update_hour"],
+        "yard_correction_c": correction_c,
+        "yard_sample_count": sample_count,
+        "latest": nights[0] if nights else None,
+        "recent": nights[:7],
+    })
 
 
 @app.route("/comparisons")
