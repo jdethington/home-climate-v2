@@ -602,6 +602,50 @@ def test_seasonal_settings_defaults_and_validation(monkeypatch, tmp_path):
     ).status_code == 400
 
 
+def test_plant_settings_defaults_and_validation(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    login(client)
+    data = client.get("/api/settings", environ_base=LAN).get_json()
+    settings = data["settings"]
+    assert settings["plants.sensor_slug"] == "back_porch"
+    assert data["plant_sensors"] == [
+        {"slug": "back_porch", "display_name": "Back Porch"},
+        {"slug": "backyard", "display_name": "Backyard"},
+    ]
+    settings["plants.sensor_slug"] = "backyard"
+    assert client.post(
+        "/api/settings", json=settings, environ_base=LAN
+    ).status_code == 200
+    for key, value in (
+        ("plants.sensor_slug", "pantry"),
+        ("plants.enabled", "yes"),
+        ("plants.warn_temp_c", settings["plants.urgent_temp_c"]),
+        ("plants.warning_hour", settings["plants.update_hour"]),
+    ):
+        invalid = dict(settings)
+        invalid[key] = value
+        assert client.post(
+            "/api/settings", json=invalid, environ_base=LAN
+        ).status_code == 400
+
+
+def test_plants_api_admin_status(monkeypatch, tmp_path):
+    dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
+    client = dashboard.app.test_client()
+    assert client.get("/api/plants", environ_base=LAN).status_code == 401
+    login(client)
+    data = client.get("/api/plants", environ_base=LAN).get_json()
+    assert data["sensor"] == {
+        "slug": "back_porch", "display_name": "Back Porch"}
+    assert data["enabled"] is True
+    assert data["yard_sample_count"] == 0
+    assert data["latest"] is None
+    page = client.get("/admin", environ_base=LAN).get_data(as_text=True)
+    assert "Plants" in page
+    assert 'id="plantStats"' in page
+
+
 def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
     dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
     client = dashboard.app.test_client()
@@ -616,12 +660,20 @@ def test_settings_page_has_seasonal_cards(monkeypatch, tmp_path):
         'data-key="seasonal.season"',
         'data-key="seasonal.winter_heating_setpoint_c"',
         'data-key="seasonal.rain_chance_limit"',
+        "Plants",
+        'data-key="plants.sensor_slug"',
+        'id="plantSensor"',
         "Home: unavailable",
         'data-suggestion="heating"',
     ):
         assert text in page
-    assert page.count('class="card settings-card collapsed"') == 5
+    assert page.count('class="card settings-card collapsed"') == 6
     assert 'data-key="recommendation.open_margin_c"' not in page
+    settings_js = (
+        Path(dashboard.__file__).parent / "static" / "settings.js"
+    ).read_text(encoding="utf-8")
+    for token in ("renderPlantSensors", "exactStoredTemp", "dataset.celsius"):
+        assert token in settings_js
 
 
 def test_seasonal_details_public_trimmed_admin_full(monkeypatch, tmp_path):

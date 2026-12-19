@@ -33,6 +33,7 @@ from recommendation import (
 )
 
 from notifier import send_flip, send_notification
+from plants import check_plants_once, record_outcome_if_due
 import os
 
 import threading
@@ -70,6 +71,7 @@ ECOBEE_POLL_SECONDS = 300
 # message makes paho's callback thread drain and recalculate it.
 ECOBEE_READY_TOPIC = "homeclimate/ecobee/ready"
 LACROSSE_POLL_SECONDS = 300
+PLANT_POLL_SECONDS = 300
 
 
 def save_suspects(path, suspects):
@@ -717,6 +719,37 @@ def nws_poller(db_path, client, ntfy_cfg, nws_cfg, stop_event):
     finally:
         db.close()
 
+def plant_poller(db_path, ntfy_cfg, stop_event):
+    """Plant freeze warnings (#94): before dark, never overnight.
+
+    Own database connection, like the other pollers. Settings are
+    read every check so the Plants card applies without a restart.
+    A failed check prints and waits for the next one; it must never
+    stop the logging service.
+    """
+    db = Database(db_path)
+    try:
+        while not stop_event.is_set():
+            try:
+                settings = db.get_settings()
+                now = datetime.now(timezone.utc)
+                record_outcome_if_due(db, settings, now)
+                def notify(title, message):
+                    if not settings["ntfy.enabled"]:
+                        return False
+                    return send_notification(
+                        ntfy_cfg.get("topic", ""), title, message,
+                        settings["ntfy.quiet_start"],
+                        settings["ntfy.quiet_end"])
+                check_plants_once(
+                    db, settings, get_forecast(now), now, notify)
+            except Exception as error:
+                print(f"plants: check failed ({type(error).__name__})",
+                      flush=True)
+            stop_event.wait(PLANT_POLL_SECONDS)
+    finally:
+        db.close()
+
 def handle_status(userdata, msg):
     """Node status message (issue #18): {"node_id": ..., "status": "ota_ready",
     "ip": ...}. Stored in node_status for the dashboard; NOT a reading."""
@@ -806,6 +839,12 @@ def main():
     threading.Thread(
         target=ecobee_poller,
         args=(config["database"]["path"], client, ecobee_updates, stop_event),
+        daemon=True,
+    ).start()
+
+    threading.Thread(
+        target=plant_poller,
+        args=(config["database"]["path"], ntfy_cfg, stop_event),
         daemon=True,
     ).start()
 

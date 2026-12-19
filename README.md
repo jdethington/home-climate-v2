@@ -735,6 +735,24 @@ outdoor sensor while With La Crosse was OPEN with two. Rain
 semantics and long-range agreement statistics await data.
 See `docs/design/68-lacrosse-cloud.md`.
 
+## Plant freeze warnings (#94)
+
+One outdoor sensor is assigned to the potted plants in Settings
+(default Back Porch, node `outdoor1`; assignment can move).
+From the warning hour (default 4 PM) until 10 PM, the logging
+service records tonight's NWS overnight forecast and predicts
+the plant low with a yard correction: −2°F until three recorded
+nights exist, then the median actual-minus-forecast low from
+the last 14 nights, unclamped. A warning sends before dark at
+the warn temperature (default 40°F) or urgently at 36°F; later
+checks send only on escalation or a forecast at least 1°F
+colder. Nothing sends overnight. After 8 AM the actual low and
+hours below warn, urgent, and freezing are recorded. The admin
+page shows the assigned sensor, correction, and latest night;
+the public page is unchanged.
+
+See `docs/design/94-plant-freeze-warnings.md`.
+
 ## MQTT topics
 
 - `homeclimate/sensor/<node-id>` — node readings (JSON from gateway; each reading carries the sender's `mac`)

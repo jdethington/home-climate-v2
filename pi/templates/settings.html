@@ -200,6 +200,41 @@
                 </div>
             </section>
 
+            <section class="card settings-card collapsed">
+                <div class="settings-card-head">
+                    <h2><button class="card-toggle" type="button" aria-expanded="false"><span
+                                aria-hidden="true">▸</span>
+                            Plants</button></h2>
+                    <button class="btn-ghost reset-card" type="button">Reset</button>
+                </div>
+                <div class="settings-grid">
+                    <label class="check-label">
+                        <input type="checkbox" data-key="plants.enabled"><span class="setting-name" tabindex="0"
+                            data-help="Plant warnings enabled: Warn before a cold night when the assigned plant sensor is predicted to get too cold. No warnings are sent overnight.">Plant
+                            warnings enabled</span></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Plant sensor: Outdoor sensor assigned to the plants. Its actual overnight lows are compared with the National Weather Service forecast to learn the yard correction.">Plant
+                            sensor</span>
+                        <select data-key="plants.sensor_slug" id="plantSensor"></select></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Plant Warn Temperature: Warn before dark when the predicted plant temperature reaches this.">Plant
+                            Warn Temperature</span> (<span class="unit"></span>)
+                        <input data-key="plants.warn_temp_c" data-absolute-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Plant Urgent Temperature: Urgent warning when the predicted plant temperature reaches this.">Plant
+                            Urgent Temperature</span> (<span class="unit"></span>)
+                        <input data-key="plants.urgent_temp_c" data-absolute-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Plant Warning Hour (0–23): Afternoon hour for the first plant warning, using a 24-hour clock.">Plant
+                            Warning Hour (0–23)</span>
+                        <input data-key="plants.warning_hour" data-int inputmode="numeric"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Plant Update Hour (0–23): Early-evening hour for an update only if the forecast worsens. No plant warnings are sent overnight.">Plant
+                            Update Hour (0–23)</span>
+                        <input data-key="plants.update_hour" data-int inputmode="numeric"></label>
+                </div>
+            </section>
+
             <div class="settings-actions">
                 <button class="btn-accent" type="submit">Save settings</button>
                 <span id="saveStatus" role="status"></span>

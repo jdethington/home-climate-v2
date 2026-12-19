@@ -36,6 +36,7 @@ from healthcheck import load_state, acknowledge_episode, save_state, load_nan_st
 from config import ConfigError, load_config
 from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
+from plants import yard_correction_c
 
 
 app = Flask(__name__)
@@ -279,11 +280,17 @@ SETTING_RANGES = {
     "data_quality.suspect_stuck_c": (0, 5),
     "ntfy.quiet_start": (0, 23),
     "ntfy.quiet_end": (0, 23),
+    "plants.warn_temp_c": (-20, 25),
+    "plants.urgent_temp_c": (-20, 25),
+    "plants.warning_hour": (0, 23),
+    "plants.update_hour": (0, 23),
 }
 SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
     "ntfy.quiet_start",
     "ntfy.quiet_end",
+    "plants.warning_hour",
+    "plants.update_hour",
 }
 SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
@@ -531,6 +538,36 @@ def _comparison_disagreements(snapshots):
     }
 
 
+@app.route("/api/plants")
+@require_admin(api=True)
+def plants_api():
+    """Admin plant status (#94): assignment, tonight, recent nights."""
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        slug = settings["plants.sensor_slug"]
+        choices = db.get_plant_sensor_choices()
+        sensor = next(
+            (item for item in choices if item["slug"] == slug), None)
+        nights = db.get_plant_nights(slug, limit=30)
+    finally:
+        db.close()
+    correction_c, sample_count = yard_correction_c(nights)
+    return jsonify({
+        "ok": True,
+        "enabled": settings["plants.enabled"],
+        "sensor": sensor,
+        "warn_temp_c": settings["plants.warn_temp_c"],
+        "urgent_temp_c": settings["plants.urgent_temp_c"],
+        "warning_hour": settings["plants.warning_hour"],
+        "update_hour": settings["plants.update_hour"],
+        "yard_correction_c": correction_c,
+        "yard_sample_count": sample_count,
+        "latest": nights[0] if nights else None,
+        "recent": nights[:7],
+    })
+
+
 @app.route("/comparisons")
 @require_admin()
 def comparisons_page():
@@ -627,7 +664,8 @@ def system_settings():
         db.seed_settings(config)
         if request.method == "GET":
             return jsonify({"ok": True, "settings": db.get_settings(),
-                            "defaults": SETTING_DEFAULTS})
+                            "defaults": SETTING_DEFAULTS,
+                            "plant_sensors": db.get_plant_sensor_choices()})
         data = request.get_json(silent=True) or {}
         if set(data) != set(SETTING_DEFAULTS):
             return jsonify({"ok": False,
@@ -638,6 +676,16 @@ def system_settings():
         if not isinstance(data["seasonal.use_thermostat_mode"], bool):
             return jsonify({"ok": False,
                             "error": "use thermostat mode must be true or false"}), 400
+
+        if not isinstance(data["plants.enabled"], bool):
+            return jsonify({"ok": False,
+                            "error": "plants enabled must be true or false"}), 400
+        plant_slugs = {choice["slug"]
+                       for choice in db.get_plant_sensor_choices()}
+        if data["plants.sensor_slug"] not in plant_slugs:
+            return jsonify({"ok": False,
+                            "error": "plant sensor must be an outdoor sensor"}), 400
+        
         for key, choices in SETTING_CHOICES.items():
             if data[key] not in choices:
                 return jsonify({"ok": False,
@@ -670,6 +718,15 @@ def system_settings():
             "Summer Cooling Setpoint must be above Summer Comfort Low"),
         )
         for valid, error in seasonal_rules:
+            if not valid:
+                return jsonify({"ok": False, "error": error}), 400
+        plant_rules = (
+            (data["plants.warn_temp_c"] > data["plants.urgent_temp_c"],
+            "Plant Warn Temperature must be above Plant Urgent Temperature"),
+            (data["plants.warning_hour"] < data["plants.update_hour"],
+            "Plant Warning Hour must be before Plant Update Hour"),
+)
+        for valid, error in plant_rules:
             if not valid:
                 return jsonify({"ok": False, "error": error}), 400
         db.set_settings(data)
