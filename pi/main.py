@@ -396,6 +396,11 @@ def publish_recommendation(client, userdata):
     drain_ecobee_updates(userdata)
     hidden = userdata["db"].get_retired_node_ids()
     evaluation = seasonal_evaluation(userdata, hidden)
+    try:
+        userdata["db"].record_nws_forecast(evaluation["forecast"])
+    except Exception as error:
+        print(f"NWS forecast store failed ({type(error).__name__})",
+            flush=True)
     decision = evaluation["decision"]
     verdict, reasons = decision.state, decision.reasons
     userdata["db"].set_latest_recommendation(

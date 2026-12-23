@@ -534,6 +534,22 @@ MIGRATIONS = {
         "ALTER TABLE plant_nights ADD COLUMN average_actual_low_c REAL",
     ],
 
+    22: [
+        # NWS forecast collection: every hourly fetch kept, so
+        # forecast-versus-local highs/lows can be judged later.
+        """CREATE TABLE IF NOT EXISTS nws_forecast_periods (
+            fetched_at TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            temp_c REAL NOT NULL,
+            dewpoint_c REAL,
+            rain_chance REAL,
+            PRIMARY KEY (fetched_at, period_start)
+        )""",
+        """CREATE INDEX IF NOT EXISTS idx_nws_forecast_start
+            ON nws_forecast_periods (period_start)""",
+    ],
+
 }
 
 def _now_iso():
@@ -1627,6 +1643,24 @@ class Database:
                 AND (? IS NULL OR l.slug != ?)
                 GROUP BY l.slug ORDER BY l.slug""",
             (start_ts, end_ts, exclude_slug, exclude_slug)).fetchall()
+
+    def record_nws_forecast(self, forecast):
+        """Store one hourly forecast fetch; return rows inserted."""
+        if forecast is None:
+            return 0
+        fetched = _utc_iso(forecast.fetched_at)
+        rows = [
+            (fetched, _utc_iso(period.start), _utc_iso(period.end),
+            period.temp_c, period.dewpoint_c, period.rain_chance)
+            for period in forecast.periods
+        ]
+        cur = self.conn.executemany(
+            """INSERT OR IGNORE INTO nws_forecast_periods (
+                    fetched_at, period_start, period_end, temp_c,
+                    dewpoint_c, rain_chance)
+                VALUES (?, ?, ?, ?, ?, ?)""", rows)
+        self.conn.commit()
+        return cur.rowcount
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).
