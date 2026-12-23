@@ -702,7 +702,12 @@ def system_settings():
                             "error": "plants enabled must be true or false"}), 400
         plant_slugs = {choice["slug"]
                        for choice in db.get_plant_sensor_choices()}
-        if data["plants.sensor_slug"] not in plant_slugs or data["plants.sensor_slug"] not in plant_slugs:
+        if not any(data[key] for key in (
+                "recommendation.use_nodes",
+                "recommendation.use_ecobee",
+                "recommendation.use_lacrosse")):
+            return jsonify({"error": "Choose at least one recommendation source group"}), 400
+        if (data["plants.sensor_slug"] not in plant_slugs or data["plants.warning_sensor_slug"] not in plant_slugs):
             return jsonify({"ok": False,
                             "error": "plant sensor must be an outdoor sensor"}), 400
         

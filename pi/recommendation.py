@@ -268,6 +268,7 @@ class ZoneSample:
     temp_c: float
     humidity: float | None = None
     humidity_temp_c: float | None = None
+    source: str = "nodes"
 
 
 @dataclass(frozen=True)
@@ -355,13 +356,15 @@ class NodeAverage:
         # Ecobee remotes are temperature-only (#65). Humidity and dew
         # point come only from readings that actually reported it.
         humid = [r for r in self.readings if r[2] is not None]
+        source = "ecobee" if key.startswith("ecobee-") else "nodes"
         if not humid:
-            return ZoneSample(key, temp)
+            return ZoneSample(key, temp, source=source)
         return ZoneSample(
             key,
             temp,
             sum(r[2] for r in humid) / len(humid),
             sum(r[1] for r in humid) / len(humid),
+            source,
         )
 
     def average(self, now=None):

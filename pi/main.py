@@ -114,6 +114,11 @@ def refresh_settings(userdata):
         return
     r = userdata["recommender"]
     userdata["seasonal_settings"] = settings_from_values(s)
+    userdata["recommendation_sources"] = {
+        "nodes": s.get("recommendation.use_nodes", True),
+        "ecobee": s.get("recommendation.use_ecobee", True),
+        "lacrosse": s.get("recommendation.use_lacrosse", True),
+    }
     d = userdata["detector"]
     d.indoor_threshold_c = s["data_quality.suspect_indoor_c"]
     d.outdoor_threshold_c = s["data_quality.suspect_outdoor_c"]
@@ -170,8 +175,24 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
         # Never carry an OPEN latch into a new season.
         state, direction = "CLOSED", None
 
+    sources = userdata.get("recommendation_sources") or {
+        "nodes": True, "ecobee": True, "lacrosse": True}
     indoor_samples, outdoor_samples = (
         userdata["recommender"].zone_samples(hidden=hidden))
+    indoor_samples = tuple(
+        sample for sample in indoor_samples
+        if sources.get(sample.source, True))
+    outdoor_samples = tuple(
+        sample for sample in outdoor_samples
+        if sources.get(sample.source, True))
+    if sources.get("lacrosse", True):
+        lacrosse_indoor, lacrosse_outdoor = (
+            userdata["db"].get_lacrosse_recommendation_samples(
+                LACROSSE_SENSORS, now,
+                max_age_seconds=userdata["recommender"].max_age_seconds,
+                window=userdata["recommender"].window))
+        indoor_samples += lacrosse_indoor
+        outdoor_samples += lacrosse_outdoor
     indoor = average_zone_samples(indoor_samples)
     outdoor = average_zone_samples(outdoor_samples)
     dust_alert, dust_expires = active_dust_alert(
@@ -351,10 +372,15 @@ def drain_ecobee_updates(userdata):
                 age = max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds())
             except (KeyError, TypeError, ValueError):
                 pass
+            location_type = item.get("type") or "none"
+            if (location_type == "other"
+                    and item["node_id"].endswith("-thermostat")):
+                # Thermostats count in the Ecobee group (#94 build).
+                location_type = "indoor"
             userdata["recommender"].update(
                 item["node_id"], item["temp_c"], None,
                 ts=time.monotonic() - age,
-                location_type=item.get("type") or "none",
+                location_type=location_type,
             )
         changed = True
 

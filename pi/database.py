@@ -108,6 +108,9 @@ SETTING_DEFAULTS = {
     "plants.warning_sensor_slug": "backyard",
     "plants.warning_basis": "sensor",
     "plants.starting_correction_c": 0.0,
+    "recommendation.use_nodes": True,
+    "recommendation.use_ecobee": True,
+    "recommendation.use_lacrosse": True,
 }
 
 def _migrate_7(conn):
@@ -1903,6 +1906,7 @@ class Database:
                     sum(reading[0] for reading in humid) / len(humid)
                     if humid else None
                 ),
+                source="lacrosse",
             )
             (indoor if row[1] == "indoor" else outdoor).append(sample)
         return tuple(indoor), tuple(outdoor)
