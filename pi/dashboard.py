@@ -285,6 +285,7 @@ SETTING_RANGES = {
     "plants.warning_hour": (0, 23),
     "plants.update_hour": (0, 23),
     "plants.manual_correction_c": (-20, 20),
+    "plants.starting_correction_c": (-20, 20),
 }
 SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
@@ -297,6 +298,7 @@ SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
     "seasonal.overriding_thermostat": ("Home", "Hall"),
     "plants.correction_mode": ("auto", "manual"),
+    "plants.warning_basis": ("sensor", "average"),
 }
 
 
@@ -700,7 +702,7 @@ def system_settings():
                             "error": "plants enabled must be true or false"}), 400
         plant_slugs = {choice["slug"]
                        for choice in db.get_plant_sensor_choices()}
-        if data["plants.sensor_slug"] not in plant_slugs:
+        if data["plants.sensor_slug"] not in plant_slugs or data["plants.sensor_slug"] not in plant_slugs:
             return jsonify({"ok": False,
                             "error": "plant sensor must be an outdoor sensor"}), 400
         

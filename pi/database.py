@@ -104,7 +104,10 @@ SETTING_DEFAULTS = {
     "plants.warning_hour": 16,
     "plants.update_hour": 19,
     "plants.correction_mode": "auto",
-    "plants.manual_correction_c": -8 * 5 / 9,
+    "plants.manual_correction_c": 0.0 * 5 / 9,
+    "plants.warning_sensor_slug": "backyard",
+    "plants.warning_basis": "sensor",
+    "plants.starting_correction_c": 0.0,
 }
 
 def _migrate_7(conn):
@@ -516,6 +519,16 @@ MIGRATIONS = {
         )""",
         """CREATE INDEX IF NOT EXISTS idx_plant_nights_sensor_date
             ON plant_nights (sensor_slug, night_date)""",
+    ],
+
+    21: [
+        # Plant tracking split: sensor_slug is the plant sensor;
+        # warnings judge a non-plant sensor or outdoor average.
+        "ALTER TABLE plant_nights ADD COLUMN warning_sensor_slug TEXT",
+        "ALTER TABLE plant_nights ADD COLUMN warning_basis TEXT",
+        "ALTER TABLE plant_nights ADD COLUMN plant_actual_low_c REAL",
+        "ALTER TABLE plant_nights ADD COLUMN warning_actual_low_c REAL",
+        "ALTER TABLE plant_nights ADD COLUMN average_actual_low_c REAL",
     ],
 
 }
@@ -1493,7 +1506,9 @@ class Database:
                             forecast_fetched_at, forecast_low_c,
                             forecast_hourly_c, predicted_low_c,
                             yard_correction_c, warning_level=None,
-                            warning_sent_at=None):
+                            warning_sent_at=None,
+                            warning_sensor_slug=None,
+                            warning_basis=None):
         """Store or refresh one night's plant forecast (#94).
 
         A later forecast refresh may replace the forecast fields
@@ -1505,8 +1520,9 @@ class Database:
                     night_date, sensor_slug, forecast_fetched_at,
                     forecast_low_c, forecast_hourly_c,
                     predicted_low_c, yard_correction_c,
-                    warning_level, warning_sent_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    warning_level, warning_sent_at,
+                    warning_sensor_slug, warning_basis)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(night_date, sensor_slug) DO UPDATE SET
                     forecast_fetched_at = excluded.forecast_fetched_at,
                     forecast_low_c = excluded.forecast_low_c,
@@ -1517,27 +1533,37 @@ class Database:
                         excluded.warning_level, plant_nights.warning_level),
                     warning_sent_at = COALESCE(
                         excluded.warning_sent_at,
-                        plant_nights.warning_sent_at)""",
+                        plant_nights.warning_sent_at),
+                    warning_sensor_slug = excluded.warning_sensor_slug,
+                    warning_basis = excluded.warning_basis""",
             (night_date, sensor_slug, forecast_fetched_at,
             forecast_low_c, json.dumps(list(forecast_hourly_c)),
             predicted_low_c, yard_correction_c, warning_level,
-            warning_sent_at))
+            warning_sent_at, warning_sensor_slug, warning_basis))
         self.conn.commit()
 
     def record_plant_outcome(self, night_date, sensor_slug,
                             actual_low_c, actual_low_at,
                             hours_below_warn, hours_below_urgent,
-                            hours_below_freezing, recorded_at):
+                            hours_below_freezing, recorded_at,
+                            plant_actual_low_c=None,
+                            warning_actual_low_c=None,
+                            average_actual_low_c=None):
         """Fill in one plant night's actual outcome (#94)."""
         cur = self.conn.execute(
             """UPDATE plant_nights SET actual_low_c = ?,
                     actual_low_at = ?, hours_below_warn = ?,
                     hours_below_urgent = ?,
                     hours_below_freezing = ?,
+                    plant_actual_low_c = ?,
+                    warning_actual_low_c = ?,
+                    average_actual_low_c = ?,
                     outcome_recorded_at = ?
                 WHERE night_date = ? AND sensor_slug = ?""",
             (actual_low_c, actual_low_at, hours_below_warn,
-            hours_below_urgent, hours_below_freezing, recorded_at,
+            hours_below_urgent, hours_below_freezing,
+            plant_actual_low_c, warning_actual_low_c,
+            average_actual_low_c, recorded_at,
             night_date, sensor_slug))
         self.conn.commit()
         return cur.rowcount > 0
@@ -1551,8 +1577,11 @@ class Database:
                     warning_level, warning_sent_at, actual_low_c,
                     actual_low_at, hours_below_warn,
                     hours_below_urgent, hours_below_freezing,
-                    outcome_recorded_at
-                FROM plant_nights WHERE sensor_slug = ?
+                    outcome_recorded_at, warning_sensor_slug,
+                    warning_basis, plant_actual_low_c,
+                    warning_actual_low_c, average_actual_low_c
+                FROM plant_nights
+                WHERE sensor_slug = ?
                 ORDER BY night_date DESC LIMIT ?""",
             (sensor_slug, max(1, int(limit)))).fetchall()
         keys = ("night_date", "sensor_slug", "forecast_fetched_at",
@@ -1561,7 +1590,9 @@ class Database:
                 "warning_level", "warning_sent_at", "actual_low_c",
                 "actual_low_at", "hours_below_warn",
                 "hours_below_urgent", "hours_below_freezing",
-                "outcome_recorded_at")
+                "outcome_recorded_at", "warning_sensor_slug",
+                "warning_basis", "plant_actual_low_c",
+                "warning_actual_low_c", "average_actual_low_c")
         nights = []
         for row in rows:
             night = dict(zip(keys, row))
@@ -1582,6 +1613,17 @@ class Database:
                 AND r.ts >= ? AND r.ts < ?
                 ORDER BY r.ts""",
             (sensor_slug, start_ts, end_ts)).fetchall()
+
+    def get_outdoor_lows(self, start_ts, end_ts, exclude_slug=None):
+        """(slug, low_c) per outdoor location in a UTC window."""
+        return self.conn.execute(
+            """SELECT l.slug, MIN(r.temp_c) FROM readings r
+                JOIN locations l ON l.id = r.location_id
+                WHERE l.type = 'outdoor' AND r.temp_c IS NOT NULL
+                AND r.ts >= ? AND r.ts < ?
+                AND (? IS NULL OR l.slug != ?)
+                GROUP BY l.slug ORDER BY l.slug""",
+            (start_ts, end_ts, exclude_slug, exclude_slug)).fetchall()
 
     def rename_location(self, slug, display_name):
         """Rename a location's display name (issue #60, Phase 2).

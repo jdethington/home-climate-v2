@@ -76,7 +76,7 @@ def _add_reading(db, node_id, ts, temp_c, location_id, humidity=50.0):
 
 def test_fresh_db_has_locations_devices_and_columns(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 20
+    assert db.version == 21
     locations = db.conn.execute(
         "SELECT slug, display_name, type, zone_role FROM locations"
     ).fetchall()
@@ -102,7 +102,7 @@ def test_backfill_assigns_locations(tmp_path):
     path = str(tmp_path / "test.db")
     make_v6_db(path, [(n, 22.0) for n in NODE_LOCATION])
     db = Database(path)
-    assert db.version == 20
+    assert db.version == 21
     rows = db.conn.execute(
         """SELECT r.node_id, l.slug FROM readings r
             JOIN locations l ON r.location_id = l.id ORDER BY r.node_id"""
@@ -146,7 +146,7 @@ def test_migration_is_idempotent(tmp_path):
     db.close()
     # Second open re-runs _migrate; nothing should duplicate or fail.
     db = Database(path)
-    assert db.version == 20
+    assert db.version == 21
     assert db.conn.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 5
     assert db.conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     assert db.conn.execute(
@@ -361,7 +361,7 @@ def test_retired_device_keeps_display_number(tmp_path):
 
 def test_migration_9_creates_aggregate_tables(tmp_path):
     db = Database(str(tmp_path / "test.db"))
-    assert db.version == 20
+    assert db.version == 21
     hourly_cols = {
         r[1]: r[2]
         for r in db.conn.execute("PRAGMA table_info(readings_hourly)")
@@ -402,12 +402,12 @@ def test_migration_9_creates_aggregate_tables(tmp_path):
 def test_migration_9_is_idempotent(tmp_path):
     path = str(tmp_path / "test.db")
     db = Database(path)
-    assert db.version == 20
+    assert db.version == 21
     db.close()
     # Second open re-runs _migrate; CREATE TABLE IF NOT EXISTS makes
     # the second pass a no-op.
     db = Database(path)
-    assert db.version == 20
+    assert db.version == 21
     db.close()
 
 
@@ -770,7 +770,7 @@ def test_settings_seed_get_set(tmp_path):
 
 def test_plant_settings_choices_and_nights(tmp_path):
     db = Database(str(tmp_path / "t.db"))
-    assert db.version == 20
+    assert db.version == 21
     settings = db.get_settings()
     assert settings["plants.enabled"] is True
     assert settings["plants.sensor_slug"] == "back_porch"
@@ -1147,7 +1147,7 @@ def test_lacrosse_migration_17_keeps_existing_history(tmp_path):
     conn.commit()
     conn.close()
     db = Database(path)
-    assert db.version == 20
+    assert db.version == 21
     assert db.conn.execute(
         """SELECT node_id, temp_c, pressure_mbar, rain_unit
             FROM readings""").fetchall() == [
@@ -1383,7 +1383,7 @@ def test_history_ranges_older_only_and_battery_last(tmp_path):
 
 def test_hybrid_loading_indexes_and_single_location_sensor(tmp_path):
     db = Database(str(tmp_path / "t.db"))
-    assert db.version == 20
+    assert db.version == 21
     indexes = {
         row[1] for row in db.conn.execute(
             "PRAGMA index_list(readings)").fetchall()
@@ -1407,7 +1407,7 @@ def test_comparison_snapshot_bucket_definition_and_prune(tmp_path):
     from seasonal import Decision
 
     db = Database(str(tmp_path / "t.db"))
-    assert db.version == 20
+    assert db.version == 21
     definition = COMPARISONS[0]
     result = ComparisonResult(
         definition=definition,

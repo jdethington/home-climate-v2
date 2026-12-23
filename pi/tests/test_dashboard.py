@@ -641,7 +641,7 @@ def test_plants_api_admin_status(monkeypatch, tmp_path):
     assert data["enabled"] is True
     assert data["yard_sample_count"] == 0
     assert data["correction_mode"] == "auto"
-    assert data["yard_correction_c"] == -8 * 5 / 9
+    assert data["yard_correction_c"] == 0.0
     assert data["latest"] is None
     page = client.get("/admin", environ_base=LAN).get_data(as_text=True)
     assert "Plants" in page

@@ -213,9 +213,20 @@
                             data-help="Plant warnings enabled: Warn before a cold night when the assigned plant sensor is predicted to get too cold. No warnings are sent overnight.">Plant
                             warnings enabled</span></label>
                     <label><span class="setting-name" tabindex="0"
-                            data-help="Plant sensor: Outdoor sensor assigned to the plants. Its actual overnight lows are compared with the National Weather Service forecast to learn the yard correction.">Plant
+                            data-help="Plant sensor: Sensor at the plants, under the cover when covered. Tracked to see whether covering helps; warnings judge the non-plant warning sensor or outdoor average.">Plant
                             sensor</span>
                         <select data-key="plants.sensor_slug" id="plantSensor"></select></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Warning sensor: Non-plant outdoor sensor compared with the National Weather Service forecast to decide whether to cover.">Warning
+                            sensor</span>
+                        <select data-key="plants.warning_sensor_slug" id="plantWarningSensor"></select></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Warning basis: Judge warnings by the warning sensor alone, or by the average of outdoor sensor lows excluding the plant sensor.">Warning
+                            basis</span>
+                        <select data-key="plants.warning_basis">
+                            <option value="sensor">Warning sensor</option>
+                            <option value="average">Outdoor average</option>
+                        </select></label>
                     <label><span class="setting-name" tabindex="0"
                             data-help="Plant Warn Temperature: Warn before dark when the predicted plant temperature reaches this.">Plant
                             Warn Temperature</span> (<span class="unit"></span>)
@@ -239,6 +250,10 @@
                             data-help="Manual Yard Correction: Added to the forecast low when Manual mode is selected. Negative means plants run colder than forecast.">Manual
                             Yard Correction</span> (<span class="unit"></span>)
                         <input data-key="plants.manual_correction_c" data-temp inputmode="decimal"></label>
+                    <label><span class="setting-name" tabindex="0"
+                            data-help="Recommended Starting Correction: Used by Auto until three nights are recorded. Starts at 0; enter a recommended value such as -8 if your yard runs colder than forecast.">Recommended
+                            Starting Correction</span> (<span class="unit"></span>)
+                        <input data-key="plants.starting_correction_c" data-temp inputmode="decimal"></label>
                     <label><span class="setting-name" tabindex="0"
                             data-help="Plant Warning Hour (0–23): Afternoon hour for the first plant warning, using a 24-hour clock.">Plant
                             Warning Hour (0–23)</span>

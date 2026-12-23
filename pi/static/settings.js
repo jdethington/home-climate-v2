@@ -152,13 +152,16 @@ async function loadThermostats() {
 }
 
 function renderPlantSensors(sensors) {
-  const select = document.getElementById("plantSensor");
-  select.replaceChildren();
-  for (const sensor of sensors || []) {
-    const option = document.createElement("option");
-    option.value = sensor.slug;
-    option.textContent = sensor.display_name;
-    select.append(option);
+  for (const id of ["plantSensor", "plantWarningSensor"]) {
+    const select = document.getElementById(id);
+    if (!select) continue;
+    select.replaceChildren();
+    for (const sensor of sensors || []) {
+      const option = document.createElement("option");
+      option.value = sensor.slug;
+      option.textContent = sensor.display_name;
+      select.append(option);
+    }
   }
 }
 
