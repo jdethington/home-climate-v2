@@ -185,6 +185,41 @@ function renderLatest(data) {
 }
 
 function renderSummary(data) {
+  if (comparisonMode === "individual") {
+    const diffs = (data.points || [])
+      .map((p) => p.indoor_temp_diff_c ?? p.outdoor_temp_diff_c)
+      .filter((v) => v !== null && v !== undefined);
+    const avg = diffs.length
+      ? diffs.reduce((a, b) => a + b, 0) / diffs.length
+      : null;
+    const cards = [
+      ["Average difference", formatDifference(avg), "Side A − Side B"],
+      [
+        "High difference",
+        formatDifference(diffs.length ? Math.max(...diffs) : null),
+        "",
+      ],
+      [
+        "Low difference",
+        formatDifference(diffs.length ? Math.min(...diffs) : null),
+        "",
+      ],
+      [
+        "Coverage",
+        formatPercent(data.summary.coverage_percent),
+        `${data.summary.observed_buckets} snapshots`,
+      ],
+      ["Missing", formatDuration(data.summary.unknown_minutes), "unknown"],
+    ];
+    document.getElementById("comparisonSummary").innerHTML = cards
+      .map(
+        ([label, value, note]) => `<article class="card stat">
+      <h3>${label}</h3><p class="stat-value">${value}</p>
+      <p class="phase-note">${note}</p></article>`,
+      )
+      .join("");
+    return;
+  }
   const summary = data.summary;
   const definition = data.definition || {};
   const cards = [
@@ -228,9 +263,9 @@ function renderSummary(data) {
   document.getElementById("comparisonSummary").innerHTML = cards
     .map(
       ([label, value, note]) => `<div class="stat">
-      <div class="num">${escapeHtml(value)}</div>
-      <div class="lbl">${escapeHtml(label)} · ${escapeHtml(note)}</div>
-    </div>`,
+        <div class="num">${escapeHtml(value)}</div>
+        <div class="lbl">${escapeHtml(label)} · ${escapeHtml(note)}</div>
+        </div>`,
     )
     .join("");
 }
@@ -279,7 +314,10 @@ function renderTimeline(data) {
         labels: chartLabels(data.points),
         datasets: [
           {
-            label: definition.baseline_label || "Baseline",
+            label:
+              comparisonMode === "individual"
+                ? "Side A"
+                : definition.baseline_label || "Baseline",
             data: data.points.map((point) => point.baseline_open_fraction),
             borderColor: "#38bdf8",
             backgroundColor: "#38bdf8",
@@ -289,7 +327,10 @@ function renderTimeline(data) {
             borderWidth: 2,
           },
           {
-            label: definition.candidate_label || "Candidate",
+            label:
+              comparisonMode === "individual"
+                ? "Side B"
+                : definition.candidate_label || "Candidate",
             data: data.points.map((point) => point.candidate_open_fraction),
             borderColor: "#f59e0b",
             backgroundColor: "#f59e0b",
@@ -307,15 +348,21 @@ function renderTimeline(data) {
 
 function metricDatasets(data) {
   const definition = data.definition || {};
-  const baseline = definition.baseline_label || "Baseline";
-  const candidate = definition.candidate_label || "Candidate";
+  const baseline =
+    comparisonMode === "individual"
+      ? "Side A"
+      : definition.baseline_label || "Baseline";
+  const candidate =
+    comparisonMode === "individual"
+      ? "Side B"
+      : definition.candidate_label || "Candidate";
   if (comparisonMetric === "difference") {
     return {
       note: "Candidate minus baseline temperature. Positive means the candidate average is warmer.",
       title: `Difference °${comparisonUnit}`,
       datasets: [
-        ["Indoor difference", "indoor_temp_diff_c", "#38bdf8"],
-        ["Outdoor difference", "outdoor_temp_diff_c", "#f59e0b"],
+        ["Indoor", "indoor_temp_diff_c", "#38bdf8"],
+        ["Outdoor", "outdoor_temp_diff_c", "#f59e0b"],
       ].map(([label, field, color]) => ({
         label,
         data: data.points.map((point) => displayDifference(point[field])),
@@ -328,7 +375,6 @@ function metricDatasets(data) {
     };
   }
   const field = comparisonMetric === "dewpoint" ? "dewpoint_c" : "temp_c";
-  const noun = comparisonMetric === "dewpoint" ? "dew point" : "temp";
   return {
     note:
       comparisonMetric === "dewpoint"
@@ -336,10 +382,10 @@ function metricDatasets(data) {
         : "Indoor and outdoor temperature averages for both verdicts.",
     title: `°${comparisonUnit}`,
     datasets: [
-      [`${baseline} indoor ${noun}`, `baseline_indoor_${field}`, "#38bdf8"],
-      [`${candidate} indoor ${noun}`, `candidate_indoor_${field}`, "#4ade80"],
-      [`${baseline} outdoor ${noun}`, `baseline_outdoor_${field}`, "#f59e0b"],
-      [`${candidate} outdoor ${noun}`, `candidate_outdoor_${field}`, "#f87171"],
+      [`${baseline} indoor`, `baseline_indoor_${field}`, "#38bdf8"],
+      [`${candidate} indoor`, `candidate_indoor_${field}`, "#4ade80"],
+      [`${baseline} outdoor`, `baseline_outdoor_${field}`, "#f59e0b"],
+      [`${candidate} outdoor`, `candidate_outdoor_${field}`, "#f87171"],
     ].map(([label, key, color]) => ({
       label,
       data: data.points.map((point) => displayTemp(point[key])),
@@ -403,6 +449,15 @@ function renderComparison(data) {
   comparisonData = data;
   renderComparisonGroups(data.groups);
   renderComparisonSensors(data);
+  const individual = comparisonMode === "individual";
+  document.getElementById("comparisonSummaryTitle").textContent = individual
+    ? "Differences"
+    : "Agreement in range";
+  document.getElementById("comparisonMetricTitle").textContent = individual
+    ? "Sensor averages"
+    : "Temperature averages";
+  document.getElementById("comparisonTimelineSection").hidden = individual;
+  document.getElementById("comparisonDisagreementSection").hidden = individual;
   if (data.definition) {
     comparisonId = data.definition.id;
     const names = {
@@ -410,15 +465,7 @@ function renderComparison(data) {
       ecobee: "Ecobee",
       lacrosse: "La Crosse",
     };
-    const sideLabel = (side) =>
-      "Side " +
-      side.toUpperCase() +
-      " (" +
-      Object.keys(names)
-        .filter((group) => data.groups?.[`${side}_${group}`])
-        .map((group) => names[group])
-        .join(" + ") +
-      ")";
+    const sideLabel = (side) => "Side " + side.toUpperCase();
     data.definition.baseline_label = sideLabel("a");
     data.definition.candidate_label = sideLabel("b");
     document.getElementById("comparisonDescription").textContent =

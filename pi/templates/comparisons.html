@@ -106,7 +106,7 @@
         </section>
 
         <section>
-            <h2>Agreement in range</h2>
+            <h2 id="comparisonSummaryTitle">Agreement in range</h2>
             <div class="stats" id="comparisonSummary"></div>
             <p class="phase-note">
                 Agreement uses observed five-minute snapshots only. Missing
@@ -114,14 +114,14 @@
             </p>
         </section>
 
-        <section class="card chart-card">
+        <section class="card chart-card" id="comparisonTimelineSection">
             <h2>OPEN / CLOSED timeline</h2>
             <p class="phase-note" id="comparisonTimelineNote"></p>
             <canvas id="comparisonTimelineChart"></canvas>
         </section>
 
         <section class="card chart-card">
-            <h2>Temperature averages</h2>
+            <h2 id="comparisonMetricTitle">Temperature averages</h2>
             <div class="segmented metric-toggle" id="comparisonMetricToggle">
                 <button data-metric="temperature" class="active">Temperature</button>
                 <button data-metric="dewpoint">Dew point</button>
@@ -131,7 +131,7 @@
             <canvas id="comparisonMetricChart"></canvas>
         </section>
 
-        <section>
+        <section id="comparisonDisagreementSection">
             <h2>Disagreement periods</h2>
             <p class="phase-note" id="comparisonDisagreementNote"></p>
             <div class="comparison-disagreements" id="comparisonDisagreements"></div>

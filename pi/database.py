@@ -559,6 +559,12 @@ MIGRATIONS = {
             ON nws_forecast_periods (period_start)""",
     ],
 
+    23: [
+        # Comparison snapshots tagged by mode, so Group and
+        # Individual histories never mix.
+        "ALTER TABLE comparison_snapshots ADD COLUMN mode TEXT NOT NULL DEFAULT 'group'",
+    ],
+
 }
 
 def _now_iso():
@@ -709,7 +715,7 @@ class Database:
         )
         self.conn.commit()
 
-    def record_comparison_snapshot(self, definition, result, ts, season):
+    def record_comparison_snapshot(self, definition, result, ts, season, mode="group"):
         """Store one five-minute comparison snapshot (#68).
 
         ``ts`` is the actual judgment time; ``bucket_ts`` is its
@@ -740,6 +746,7 @@ class Database:
             _utc_iso(ts),
             _utc_iso(bucket),
             season,
+            mode,
             result.baseline.state,
             result.baseline.direction,
             json.dumps(result.baseline.reasons),
@@ -754,7 +761,7 @@ class Database:
         cur = self.conn.execute(
             """INSERT OR IGNORE INTO comparison_snapshots (
                     comparison_id, ts, bucket_ts, season,
-                    baseline_state, baseline_direction, baseline_reasons,
+                    mode, baseline_state, baseline_direction, baseline_reasons,
                     candidate_state, candidate_direction, candidate_reasons,
                     baseline_indoor_temp_c, baseline_indoor_humidity,
                     baseline_indoor_dewpoint_c,
@@ -770,7 +777,7 @@ class Database:
                     candidate_outdoor_sensor_count
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             values,
         )
         self.conn.commit()

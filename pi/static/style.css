@@ -1115,3 +1115,7 @@ select:disabled {
 .comparison-side-groups[hidden] {
   display: none;
 }
+
+section[hidden] {
+  display: none;
+}

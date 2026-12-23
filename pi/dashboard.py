@@ -637,6 +637,9 @@ def comparisons_api():
             if bucket is not None and start_bucket <= bucket <= end_bucket:
                 snapshots.append(row)
         snapshots.sort(key=lambda row: row["bucket_ts"])
+        mode = _comparison_mode()
+        snapshots = [s for s in snapshots
+                    if (s.get("mode") or "group") == mode]
         latest = db.get_latest_comparison_snapshot(definition["id"])
     finally:
         db.close()

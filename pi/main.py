@@ -359,7 +359,8 @@ def record_comparison_snapshots(userdata, evaluation):
             dust_alert=evaluation["dust_alert"],
         )
         if userdata["db"].record_comparison_snapshot(
-                definition, result, now, evaluation["season"]):
+                definition, result, now, evaluation["season"],
+                userdata.get("comparison_mode", "group")):
             inserted += 1
     userdata["comparison_snapshot_bucket"] = bucket
     return inserted
