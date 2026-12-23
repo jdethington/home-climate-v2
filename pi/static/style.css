@@ -1006,7 +1006,8 @@ select:disabled {
 .comparison-controls select {
   width: 100%;
 }
-#comparisonGroups {
+#comparisonGroups,
+#comparisonIndividual {
   flex-basis: 100%;
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1015,7 +1016,8 @@ select:disabled {
   border-radius: 0.75rem;
   padding: 0.75rem 1rem;
 }
-#comparisonGroups legend {
+#comparisonGroups legend,
+#comparisonIndividual legend {
   color: var(--muted);
   font-size: 0.85rem;
   padding: 0 0.25rem;
@@ -1025,13 +1027,15 @@ select:disabled {
   flex-direction: column;
   gap: 0.35rem;
 }
-#comparisonGroups label {
+#comparisonGroups label,
+#comparisonIndividual label {
   flex: none;
   flex-direction: row;
   align-items: center;
   font-size: 1rem;
 }
-#comparisonGroupsSave {
+#comparisonGroupsSave,
+#comparisonSensorsSave {
   grid-column: 1 / -1;
   justify-self: start;
 }
@@ -1104,4 +1108,10 @@ select:disabled {
 }
 .comparison-verdict-closed {
   color: var(--closed);
+}
+
+#comparisonGroups[hidden],
+#comparisonIndividual[hidden],
+.comparison-side-groups[hidden] {
+  display: none;
 }

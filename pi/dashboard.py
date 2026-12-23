@@ -655,6 +655,8 @@ def comparisons_api():
         "disagreements": _comparison_disagreements(snapshots),
         "groups": _comparison_groups(),
         "live": _live_comparison_sides(),
+        "mode": _comparison_mode(),
+        "sensors": _comparison_sensors(),
     })
 
 def _live_comparison_sides():
@@ -668,9 +670,17 @@ def _live_comparison_sides():
         db.close()
     now = datetime.now(timezone.utc)
     sides = {}
+    seen = set()
+    unique_sensors = []
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if node in seen:
+            continue
+        seen.add(node)
+        unique_sensors.append(sensor)
     for side in ("a", "b"):
         zones = {"indoor": [], "outdoor": []}
-        for sensor in sensors:
+        for sensor in unique_sensors:
             if sensor.get("temp_c") is None:
                 continue
             try:
@@ -684,7 +694,12 @@ def _live_comparison_sides():
             source = ("ecobee" if node.startswith("ecobee-")
                       else "lacrosse" if node.startswith("lacrosse-")
                       else "nodes")
-            if not settings[f"comparison.{side}_{source}"]:
+            if settings.get("comparison.mode") == "individual":
+                chosen = [x for x in settings.get(
+                    f"comparison.{side}_sensors", "").split(",") if x]
+                if node not in chosen:
+                    continue
+            elif not settings[f"comparison.{side}_{source}"]:
                 continue
             zone = sensor.get("type")
             if zone == "other" and node.endswith("-thermostat"):
@@ -692,8 +707,6 @@ def _live_comparison_sides():
             if zone not in zones:
                 continue
             humidity = sensor.get("humidity")
-            if source == "ecobee":
-                humidity = None
             zones[zone].append(ZoneSample(
                 node, sensor["temp_c"], humidity,
                 sensor["temp_c"] if humidity is not None else None,
@@ -709,6 +722,48 @@ def _live_comparison_sides():
             }
     return sides
 
+def _comparison_mode():
+    db = Database(DB_PATH)
+    try:
+        return db.get_settings().get("comparison.mode", "group")
+    finally:
+        db.close()
+
+
+def _comparison_sensors():
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        sensors = db.get_location_sensors()
+        sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    finally:
+        db.close()
+    chosen = {
+        side: [x for x in settings.get(
+            f"comparison.{side}_sensors", "").split(",") if x]
+        for side in ("a", "b")
+    }
+    result = []
+    seen = set()
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if node in seen:
+            continue
+        seen.add(node)
+        zone = sensor.get("type")
+        if zone == "other" and node.endswith("-thermostat"):
+            zone = "indoor"
+        if zone not in ("indoor", "outdoor") or not node:
+            continue
+        result.append({
+            "node_id": node,
+            "name": sensor.get("display_name") or node,
+            "type": zone,
+            "selected_a": node in chosen["a"],
+            "selected_b": node in chosen["b"],
+        })
+    return result
+
 def _comparison_groups():
     db = Database(DB_PATH)
     try:
@@ -720,6 +775,28 @@ def _comparison_groups():
         for side in ("a", "b")
         for group in ("nodes", "ecobee", "lacrosse")
     }
+
+
+@app.route("/api/comparisons/individual", methods=["POST"])
+@require_admin(api=True)
+def comparisons_individual_api():
+    data = request.get_json(silent=True) or {}
+    mode = data.get("mode")
+    if mode not in ("group", "individual"):
+        return jsonify({"ok": False, "error": "invalid mode"}), 400
+    values = {"comparison.mode": mode}
+    for side in ("a", "b"):
+        chosen = data.get(f"{side}_sensors") or []
+        if mode == "individual" and data.get("validate") and not chosen:
+            return jsonify({"ok": False,
+                            "error": f"Side {side.upper()} needs a sensor"}), 400
+        values[f"comparison.{side}_sensors"] = ",".join(chosen)
+    db = Database(DB_PATH)
+    try:
+        db.set_settings(values)
+    finally:
+        db.close()
+    return jsonify({"ok": True, "mode": mode})
 
 
 @app.route("/api/comparisons/groups", methods=["POST"])
@@ -737,6 +814,7 @@ def comparisons_groups_api():
         for group, value in zip(
                 ("nodes", "ecobee", "lacrosse"), chosen):
             values[f"comparison.{side}_{group}"] = value
+    values["comparison.mode"] = "group"
     db = Database(DB_PATH)
     try:
         db.set_settings(values)

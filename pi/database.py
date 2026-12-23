@@ -117,6 +117,9 @@ SETTING_DEFAULTS = {
     "comparison.b_nodes": True,
     "comparison.b_ecobee": True,
     "comparison.b_lacrosse": True,
+    "comparison.mode": "group",
+    "comparison.a_sensors": "",
+    "comparison.b_sensors": "",
 }
 
 def _migrate_7(conn):

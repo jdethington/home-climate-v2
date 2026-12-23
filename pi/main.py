@@ -122,6 +122,11 @@ def refresh_settings(userdata):
                 f"comparison.{side}_lacrosse", side == "b"),
         } for side in ("a", "b")
     }
+    userdata["comparison_mode"] = s.get("comparison.mode", "group")
+    userdata["comparison_sensors"] = {
+        side: [x for x in s.get(f"comparison.{side}_sensors", "").split(",") if x]
+        for side in ("a", "b")
+    }
     userdata["recommendation_sources"] = {
         "nodes": s.get("recommendation.use_nodes", True),
         "ecobee": s.get("recommendation.use_ecobee", True),
@@ -329,6 +334,12 @@ def record_comparison_snapshots(userdata, evaluation):
         all_indoor, all_outdoor = evaluation.get(
             "all_samples", evaluation["baseline_samples"])
         def side_samples(side):
+            if userdata.get("comparison_mode") == "individual":
+                chosen = (userdata.get("comparison_sensors") or {}).get(side, [])
+                return (
+                    tuple(s for s in all_indoor if s.node_id in chosen),
+                    tuple(s for s in all_outdoor if s.node_id in chosen),
+                )
             chosen = groups[side]
             return (
                 tuple(sample for sample in all_indoor
@@ -407,7 +418,7 @@ def drain_ecobee_updates(userdata):
                 # Thermostats count in the Ecobee group (#94 build).
                 location_type = "indoor"
             userdata["recommender"].update(
-                item["node_id"], item["temp_c"], None,
+                item["node_id"], item["temp_c"], item.get("humidity"),
                 ts=time.monotonic() - age,
                 location_type=location_type,
             )

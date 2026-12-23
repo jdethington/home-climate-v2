@@ -135,8 +135,8 @@ function renderLatest(data) {
       ["baseline", data.live.a],
       ["candidate", data.live.b],
     ]) {
-      if (live?.indoor) latest[side].indoor = live.indoor;
-      if (live?.outdoor) latest[side].outdoor = live.outdoor;
+      latest[side].indoor = live?.indoor || null;
+      latest[side].outdoor = live?.outdoor || null;
     }
   }
   const a = latest?.baseline || {};
@@ -402,6 +402,7 @@ function renderDisagreements(data) {
 function renderComparison(data) {
   comparisonData = data;
   renderComparisonGroups(data.groups);
+  renderComparisonSensors(data);
   if (data.definition) {
     comparisonId = data.definition.id;
     const names = {
@@ -532,3 +533,119 @@ async function saveComparisonGroups() {
 document
   .getElementById("comparisonGroupsSave")
   ?.addEventListener("click", saveComparisonGroups);
+
+let comparisonMode = "group";
+
+function renderComparisonSensors(data) {
+  comparisonMode = data?.mode || "group";
+  document.getElementById("comparisonGroups").hidden =
+    comparisonMode !== "group";
+  document.getElementById("comparisonIndividual").hidden =
+    comparisonMode !== "individual";
+  document
+    .querySelectorAll("[data-mode]")
+    .forEach((b) =>
+      b.classList.toggle("active", b.dataset.mode === comparisonMode),
+    );
+  for (const side of ["a", "b"]) {
+    for (const zone of ["indoor", "outdoor"]) {
+      const box = document.getElementById(
+        `sensors${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
+      );
+      box.innerHTML = (data.sensors || [])
+        .filter((s) => s.type === zone)
+        .map(
+          (s) => `<label><input type="checkbox" data-side="${side}"
+          value="${escapeHtml(s.node_id)}"
+          ${
+            s[`selected_${side}`] ||
+            localStorage.getItem(`comparison-check-${side}-${s.node_id}`) ===
+              "1"
+              ? "checked"
+              : ""
+          }> ${escapeHtml(s.name)}</label>`,
+        )
+        .join("");
+    }
+  }
+  for (const side of ["a", "b"]) {
+    const zone = localStorage.getItem(`comparison-zone-${side}`) || "indoor";
+    document
+      .querySelector(`[data-side-zone="${side}"] button[data-zone="${zone}"]`)
+      ?.click();
+  }
+  document
+    .querySelectorAll("#comparisonIndividual input[type=checkbox]")
+    .forEach((input) =>
+      input.addEventListener("change", () =>
+        localStorage.setItem(
+          `comparison-check-${input.dataset.side}-${input.value}`,
+          input.checked ? "1" : "0",
+        ),
+      ),
+    );
+}
+
+async function saveComparisonSensors(mode, validate = false) {
+  const chosen = (side) => {
+    const zone =
+      document.querySelector(`[data-side-zone="${side}"] button.active`)
+        ?.dataset.zone || "indoor";
+    const box = document.getElementById(
+      `side${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
+    );
+    return [...box.querySelectorAll("input:checked")].map(
+      (input) => input.value,
+    );
+  };
+  const response = await fetch("/api/comparisons/individual", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode,
+      a_sensors: chosen("a"),
+      b_sensors: chosen("b"),
+    }),
+  });
+  const data = await response.json();
+  document.getElementById("comparisonStatus").textContent = response.ok
+    ? "Sensors saved."
+    : data.error || "Save failed.";
+  if (response.ok) loadComparison();
+}
+
+document.querySelectorAll("[data-mode]").forEach((button) =>
+  button.addEventListener("click", () => {
+    comparisonMode = button.dataset.mode;
+    document.getElementById("comparisonGroups").hidden =
+      comparisonMode !== "group";
+    document.getElementById("comparisonIndividual").hidden =
+      comparisonMode !== "individual";
+    document
+      .querySelectorAll("[data-mode]")
+      .forEach((b) =>
+        b.classList.toggle("active", b.dataset.mode === comparisonMode),
+      );
+    saveComparisonSensors(comparisonMode);
+  }),
+);
+document
+  .getElementById("comparisonSensorsSave")
+  ?.addEventListener("click", () => saveComparisonSensors("individual", true));
+
+document.querySelectorAll("[data-side-zone]").forEach((toggle) => {
+  toggle.querySelectorAll("button").forEach((button) =>
+    button.addEventListener("click", () => {
+      const side = toggle.dataset.sideZone.toUpperCase();
+      const zone = button.dataset.zone;
+      toggle
+        .querySelectorAll("button")
+        .forEach((b) => b.classList.toggle("active", b === button));
+      localStorage.setItem(`comparison-zone-${toggle.dataset.sideZone}`, zone);
+      for (const z of ["Indoor", "Outdoor"]) {
+        const box = document.getElementById(`side${side}${z}`);
+        box.hidden = z.toLowerCase() !== zone;
+      }
+    }),
+  );
+});

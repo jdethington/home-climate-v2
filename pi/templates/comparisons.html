@@ -34,9 +34,10 @@
     <main>
         <section class="card comparison-controls">
             <div class="segmented" id="comparisonModeToggle" aria-label="Comparison mode">
-                <button data-mode="group" class="active">Group</button>
-                <button data-mode="individual" disabled>Individual</button>
+                <button data-mode="group" class="active" data-mode="group">Group</button>
+                <button data-mode="individual" data-mode="individual">Individual</button>
             </div>
+
             <fieldset id="comparisonGroups">
                 <legend>Comparison Groups</legend>
                 <div class="comparison-side-groups">
@@ -53,6 +54,42 @@
                 </div>
                 <button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>
             </fieldset>
+
+            <fieldset id="comparisonIndividual" hidden>
+                <legend>Comparison Sensors</legend>
+
+                <div data-side-zone="a">
+                    <p><strong>Side A</strong></p>
+                    <div class="segmented">
+                        <button type="button" data-zone="indoor" class="active">Indoor</button>
+                        <button type="button" data-zone="outdoor">Outdoor</button>
+                    </div>
+
+                    <div class="comparison-side-groups" id="sideAIndoor">
+                        <div id="sensorsAIndoor"></div>
+                    </div>
+                    <div class="comparison-side-groups" id="sideAOutdoor" hidden>
+                        <div id="sensorsAOutdoor"></div>
+                    </div>
+                </div>
+
+                <div data-side-zone="b">
+                    <p><strong>Side B</strong></p>
+                    <div class="segmented">
+                        <button type="button" data-zone="indoor" class="active">Indoor</button>
+                        <button type="button" data-zone="outdoor">Outdoor</button>
+                    </div>
+                    <div class="comparison-side-groups" id="sideBIndoor">
+                        <div id="sensorsBIndoor"></div>
+                    </div>
+                    <div class="comparison-side-groups" id="sideBOutdoor" hidden>
+                        <div id="sensorsBOutdoor"></div>
+                    </div>
+                </div>
+
+                <button class="btn-ghost" id="comparisonSensorsSave" type="button">Save sensors</button>
+            </fieldset>
+
             <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
                 <button data-hours="24" class="active">1 DAY</button>
                 <button data-hours="168">7 DAY</button>
