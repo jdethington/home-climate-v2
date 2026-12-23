@@ -130,17 +130,58 @@ function sideCard(label, side, latest) {
 function renderLatest(data) {
   const definition = data.definition || {};
   const latest = data.latest;
-  document.getElementById("comparisonLatest").innerHTML =
-    sideCard(
-      definition.baseline_label || "Baseline",
-      latest && latest.baseline,
-      latest || {},
+  if (latest && data.live) {
+    for (const [side, live] of [
+      ["baseline", data.live.a],
+      ["candidate", data.live.b],
+    ]) {
+      if (live?.indoor) latest[side].indoor = live.indoor;
+      if (live?.outdoor) latest[side].outdoor = live.outdoor;
+    }
+  }
+  const a = latest?.baseline || {};
+  const b = latest?.candidate || {};
+  const row = (label, va, vb) =>
+    `<div class="row"><span class="label">${label}</span>
+      <span class="val">${va}</span><span class="val">${vb}</span></div>`;
+  const zone = (name, za, zb) =>
+    row(`${name} temp`, formatTemp(za?.temp_c), formatTemp(zb?.temp_c)) +
+    row(
+      `${name} dew point`,
+      formatTemp(za?.dewpoint_c),
+      formatTemp(zb?.dewpoint_c),
     ) +
-    sideCard(
-      definition.candidate_label || "Candidate",
-      latest && latest.candidate,
-      latest || {},
-    );
+    row(
+      `${name} humidity`,
+      za?.humidity == null ? "—" : `${Math.round(za.humidity)}%`,
+      zb?.humidity == null ? "—" : `${Math.round(zb.humidity)}%`,
+    ) +
+    row(`${name} sensors`, za?.sensor_count ?? "—", zb?.sensor_count ?? "—");
+  document.getElementById("comparisonLatest").innerHTML =
+    `<article class="card comparison-snapshot">
+      ${row(
+        "",
+        `<strong class="comparison-side-label">Side A</strong>`,
+        `<strong class="comparison-side-label">Side B</strong>`,
+      )}
+      ${row(
+        "Verdict",
+        `<strong class="comparison-verdict-${(a.state || "").toLowerCase()}">${escapeHtml(a.state || "—")}</strong>`,
+        `<strong class="comparison-verdict-${(b.state || "").toLowerCase()}">${escapeHtml(b.state || "—")}</strong>`,
+      )}
+      ${row(
+        "Direction",
+        escapeHtml(directionLabel(a.direction)),
+        escapeHtml(directionLabel(b.direction)),
+      )}
+      ${row(
+        "Season",
+        escapeHtml(latest?.season || "—"),
+        escapeHtml(latest?.season || "—"),
+      )}
+      ${zone("Indoor", a.indoor, b.indoor)}
+      ${zone("Outdoor", a.outdoor, b.outdoor)}
+    </article>`;
 }
 
 function renderSummary(data) {
@@ -360,16 +401,25 @@ function renderDisagreements(data) {
 
 function renderComparison(data) {
   comparisonData = data;
-  const select = document.getElementById("comparisonSelect");
-  select.innerHTML = data.definitions
-    .map(
-      (definition) => `<option value="${escapeHtml(definition.id)}">
-      ${escapeHtml(definition.title)}</option>`,
-    )
-    .join("");
+  renderComparisonGroups(data.groups);
   if (data.definition) {
     comparisonId = data.definition.id;
-    select.value = comparisonId;
+    const names = {
+      nodes: "Sensor nodes",
+      ecobee: "Ecobee",
+      lacrosse: "La Crosse",
+    };
+    const sideLabel = (side) =>
+      "Side " +
+      side.toUpperCase() +
+      " (" +
+      Object.keys(names)
+        .filter((group) => data.groups?.[`${side}_${group}`])
+        .map((group) => names[group])
+        .join(" + ") +
+      ")";
+    data.definition.baseline_label = sideLabel("a");
+    data.definition.candidate_label = sideLabel("b");
     document.getElementById("comparisonDescription").textContent =
       data.definition.description || "";
   }
@@ -390,7 +440,7 @@ function renderComparison(data) {
     ? `Latest snapshot ${formatTime(data.latest.ts, true)}.`
     : "No snapshots yet; the first five-minute bucket will appear here.";
   document.getElementById("comparisonStatus").textContent =
-    `${latestText} Current is official; the candidate never sends alerts.`;
+    `${latestText} Official recommendation is Settings source groups; comparisons never send alerts.`;
 }
 
 async function loadComparison() {
@@ -425,13 +475,6 @@ document.getElementById("unitSwitch").addEventListener("change", (event) => {
   if (comparisonData) renderComparison(comparisonData);
 });
 
-document
-  .getElementById("comparisonSelect")
-  .addEventListener("change", (event) => {
-    comparisonId = event.target.value;
-    loadComparison();
-  });
-
 document.querySelectorAll("#comparisonRangeToggle button").forEach((button) => {
   button.addEventListener("click", () => {
     comparisonHours = Number(button.dataset.hours);
@@ -458,3 +501,34 @@ document
 applyComparisonUnit();
 loadComparison();
 setInterval(loadComparison, 5 * 60 * 1000);
+
+function renderComparisonGroups(groups) {
+  if (!groups) return;
+  document.querySelectorAll("[data-group]").forEach((box) => {
+    box.checked = groups[box.dataset.group] === true;
+  });
+}
+
+async function saveComparisonGroups() {
+  const groups = {};
+  document.querySelectorAll("[data-group]").forEach((box) => {
+    groups[box.dataset.group] = box.checked;
+  });
+  const response = await fetch("/api/comparisons/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(groups),
+  });
+  const data = await response.json();
+  document.getElementById("comparisonStatus").textContent = response.ok
+    ? "Groups saved."
+    : data.error;
+  if (response.ok) {
+    renderComparisonGroups(data.groups);
+    loadComparison();
+  }
+}
+
+document
+  .getElementById("comparisonGroupsSave")
+  ?.addEventListener("click", saveComparisonGroups);

@@ -1413,7 +1413,7 @@ def test_comparisons_page_template_and_nav_links(monkeypatch, tmp_path):
             encoding="utf-8").split())
     for token in ("static_url('style.css')",
                   "static_url('comparisons.js')",
-                  "chart.js@4.4.1", 'id="comparisonSelect"',
+                  "chart.js@4.4.1", 'id="comparisonGroups"',
                   'id="comparisonTimelineChart"',
                   'id="comparisonMetricChart"'):
         assert token in template
@@ -1426,12 +1426,12 @@ def test_comparisons_javascript_wiring_is_bounded_and_escaped():
     script = " ".join(
         (PI_DIR / "static/comparisons.js").read_text(
             encoding="utf-8").split())
-    for token in ("/api/comparisons", "comparisonSelect",
+    for token in ("/api/comparisons", "comparisonGroupsSave",
                   "comparisonRangeToggle", "comparisonMetricToggle",
                   "baseline_open_fraction", "candidate_open_fraction",
                   "indoor_temp_diff_c", "outdoor_temp_diff_c",
                   "escapeHtml", "spanGaps: false",
-                  "Current is official"):
+                  "Official recommendation is Settings"):
         assert token in script
     assert "lacrosse_identities" not in script
     assert "DASHBOARD_PASSWORD" not in script

@@ -37,6 +37,7 @@ from config import ConfigError, load_config
 from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
 from plants import effective_correction_c
+from recommendation import ZoneSample, average_zone_samples
 
 
 app = Flask(__name__)
@@ -622,7 +623,6 @@ def comparisons_api():
                     "truncated": False, "periods": [],
                 },
             })
-
         now = datetime.now(timezone.utc)
         end_bucket = now.replace(
             minute=(now.minute // 5) * 5, second=0, microsecond=0)
@@ -653,7 +653,96 @@ def comparisons_api():
         "summary": _comparison_summary(snapshots, expected),
         "points": _comparison_points(snapshots, start_bucket, hours),
         "disagreements": _comparison_disagreements(snapshots),
+        "groups": _comparison_groups(),
+        "live": _live_comparison_sides(),
     })
+
+def _live_comparison_sides():
+    """Current Side A/B averages from freshest readings."""
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        sensors = db.get_location_sensors()
+        sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    finally:
+        db.close()
+    now = datetime.now(timezone.utc)
+    sides = {}
+    for side in ("a", "b"):
+        zones = {"indoor": [], "outdoor": []}
+        for sensor in sensors:
+            if sensor.get("temp_c") is None:
+                continue
+            try:
+                age = (now - datetime.fromisoformat(
+                    sensor["ts"])).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if age > 900:
+                continue
+            node = sensor.get("node_id") or ""
+            source = ("ecobee" if node.startswith("ecobee-")
+                      else "lacrosse" if node.startswith("lacrosse-")
+                      else "nodes")
+            if not settings[f"comparison.{side}_{source}"]:
+                continue
+            zone = sensor.get("type")
+            if zone == "other" and node.endswith("-thermostat"):
+                zone = "indoor"
+            if zone not in zones:
+                continue
+            humidity = sensor.get("humidity")
+            if source == "ecobee":
+                humidity = None
+            zones[zone].append(ZoneSample(
+                node, sensor["temp_c"], humidity,
+                sensor["temp_c"] if humidity is not None else None,
+                source))
+        sides[side] = {}
+        for zone, samples in zones.items():
+            average = average_zone_samples(samples)
+            sides[side][zone] = None if average is None else {
+                "temp_c": average.temp_c,
+                "humidity": average.humidity,
+                "dewpoint_c": average.dewpoint_c,
+                "sensor_count": average.sensor_count,
+            }
+    return sides
+
+def _comparison_groups():
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+    finally:
+        db.close()
+    return {
+        f"{side}_{group}": settings[f"comparison.{side}_{group}"]
+        for side in ("a", "b")
+        for group in ("nodes", "ecobee", "lacrosse")
+    }
+
+
+@app.route("/api/comparisons/groups", methods=["POST"])
+@require_admin(api=True)
+def comparisons_groups_api():
+    data = request.get_json(silent=True) or {}
+    values = {}
+    for side in ("a", "b"):
+        chosen = [data.get(f"{side}_{group}") is True
+                  for group in ("nodes", "ecobee", "lacrosse")]
+        if not any(chosen):
+            return jsonify({
+                "ok": False,
+                "error": "Choose at least one group per side"}), 400
+        for group, value in zip(
+                ("nodes", "ecobee", "lacrosse"), chosen):
+            values[f"comparison.{side}_{group}"] = value
+    db = Database(DB_PATH)
+    try:
+        db.set_settings(values)
+    finally:
+        db.close()
+    return jsonify({"ok": True, "groups": _comparison_groups()})
 
 
 @app.route("/settings")
@@ -706,7 +795,10 @@ def system_settings():
                 "recommendation.use_nodes",
                 "recommendation.use_ecobee",
                 "recommendation.use_lacrosse")):
-            return jsonify({"error": "Choose at least one recommendation source group"}), 400
+            for side in ("a", "b"):
+                if not any(data[f"comparison.{side}_{group}"]
+                        for group in ("nodes", "ecobee", "lacrosse")):
+                    return jsonify({"error": "Choose at least one group per comparison side"}), 400
         if (data["plants.sensor_slug"] not in plant_slugs or data["plants.warning_sensor_slug"] not in plant_slugs):
             return jsonify({"ok": False,
                             "error": "plant sensor must be an outdoor sensor"}), 400

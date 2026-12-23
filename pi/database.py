@@ -111,6 +111,12 @@ SETTING_DEFAULTS = {
     "recommendation.use_nodes": True,
     "recommendation.use_ecobee": True,
     "recommendation.use_lacrosse": True,
+    "comparison.a_nodes": True,
+    "comparison.a_ecobee": True,
+    "comparison.a_lacrosse": False,
+    "comparison.b_nodes": True,
+    "comparison.b_ecobee": True,
+    "comparison.b_lacrosse": True,
 }
 
 def _migrate_7(conn):

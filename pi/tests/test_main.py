@@ -426,10 +426,10 @@ def test_comparison_snapshot_uses_lacrosse_without_changing_official(
     snapshots = userdata["db"].get_comparison_snapshots(
         "current-vs-lacrosse-v1")
     assert len(snapshots) == 1
-    assert snapshots[0]["baseline_state"] == "OPEN"
+    assert snapshots[0]["baseline_state"] == "CLOSED"
     assert snapshots[0]["candidate_state"] == "OPEN"
-    assert snapshots[0]["baseline_outdoor_sensor_count"] == 2
-    assert snapshots[0]["candidate_outdoor_sensor_count"] == 3
+    assert snapshots[0]["baseline_outdoor_sensor_count"] == 1
+    assert snapshots[0]["candidate_outdoor_sensor_count"] == 2
     assert "fake-private" not in str(snapshots)
     # Snapshot work never writes the official verdict or flips.
     assert userdata["db"].get_latest_recommendation() == ("CLOSED", [])

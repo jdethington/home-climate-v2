@@ -97,6 +97,30 @@ class ComparisonEngine:
         candidate_indoor = average_zone_samples(candidate_samples[0])
         candidate_outdoor = average_zone_samples(candidate_samples[1])
 
+        # Judge Side A from its own samples/latch, not official.
+        previous_a = self._state.get(definition.id + ":a", {})
+        state_a = previous_a.get("state", "CLOSED")
+        direction_a = previous_a.get("direction")
+        if season != previous_a.get("season"):
+            state_a, direction_a = "CLOSED", None
+        if baseline_indoor is None or baseline_outdoor is None:
+            baseline = Decision(
+                "CLOSED", None,
+                ["staying closed: no fresh readings"])
+        else:
+            baseline = decide(
+                settings, season,
+                Conditions(
+                    baseline_indoor.temp_c,
+                    baseline_indoor.dewpoint_c,
+                    baseline_outdoor.temp_c,
+                    baseline_outdoor.dewpoint_c),
+                forecast, now, state=state_a,
+                direction=direction_a, dust_alert=dust_alert)
+        self._state[definition.id + ":a"] = {
+            "season": season, "state": baseline.state,
+            "direction": baseline.direction}
+
         previous = self._state.get(definition.id, {})
         state = previous.get("state", "CLOSED")
         direction = previous.get("direction")

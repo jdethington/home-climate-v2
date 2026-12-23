@@ -33,9 +33,26 @@
 
     <main>
         <section class="card comparison-controls">
-            <label>Comparison
-                <select id="comparisonSelect" aria-label="Comparison"></select>
-            </label>
+            <div class="segmented" id="comparisonModeToggle" aria-label="Comparison mode">
+                <button data-mode="group" class="active">Group</button>
+                <button data-mode="individual" disabled>Individual</button>
+            </div>
+            <fieldset id="comparisonGroups">
+                <legend>Comparison Groups</legend>
+                <div class="comparison-side-groups">
+                    <strong>Side A</strong>
+                    <label><input type="checkbox" data-group="a_nodes"> Sensor nodes</label>
+                    <label><input type="checkbox" data-group="a_ecobee"> Ecobee</label>
+                    <label><input type="checkbox" data-group="a_lacrosse"> La Crosse</label>
+                </div>
+                <div class="comparison-side-groups">
+                    <strong>Side B</strong>
+                    <label><input type="checkbox" data-group="b_nodes"> Sensor nodes</label>
+                    <label><input type="checkbox" data-group="b_ecobee"> Ecobee</label>
+                    <label><input type="checkbox" data-group="b_lacrosse"> La Crosse</label>
+                </div>
+                <button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>
+            </fieldset>
             <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
                 <button data-hours="24" class="active">1 DAY</button>
                 <button data-hours="168">7 DAY</button>

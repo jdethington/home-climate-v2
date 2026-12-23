@@ -114,6 +114,14 @@ def refresh_settings(userdata):
         return
     r = userdata["recommender"]
     userdata["seasonal_settings"] = settings_from_values(s)
+    userdata["comparison_groups"] = {
+        side: {
+            "nodes": s.get(f"comparison.{side}_nodes", True),
+            "ecobee": s.get(f"comparison.{side}_ecobee", True),
+            "lacrosse": s.get(
+                f"comparison.{side}_lacrosse", side == "b"),
+        } for side in ("a", "b")
+    }
     userdata["recommendation_sources"] = {
         "nodes": s.get("recommendation.use_nodes", True),
         "ecobee": s.get("recommendation.use_ecobee", True),
@@ -179,6 +187,8 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
         "nodes": True, "ecobee": True, "lacrosse": True}
     indoor_samples, outdoor_samples = (
         userdata["recommender"].zone_samples(hidden=hidden))
+    all_indoor_samples, all_outdoor_samples = (
+        indoor_samples, outdoor_samples)
     indoor_samples = tuple(
         sample for sample in indoor_samples
         if sources.get(sample.source, True))
@@ -193,6 +203,14 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
                 window=userdata["recommender"].window))
         indoor_samples += lacrosse_indoor
         outdoor_samples += lacrosse_outdoor
+    else:
+        lacrosse_indoor, lacrosse_outdoor = (
+            userdata["db"].get_lacrosse_recommendation_samples(
+                LACROSSE_SENSORS, now,
+                max_age_seconds=userdata["recommender"].max_age_seconds,
+                window=userdata["recommender"].window))
+    all_indoor_samples += lacrosse_indoor
+    all_outdoor_samples += lacrosse_outdoor
     indoor = average_zone_samples(indoor_samples)
     outdoor = average_zone_samples(outdoor_samples)
     dust_alert, dust_expires = active_dust_alert(
@@ -260,6 +278,7 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
         "now": now,
         "dust_alert": dust_alert,
         "baseline_samples": (indoor_samples, outdoor_samples),
+        "all_samples": (all_indoor_samples, all_outdoor_samples),
         "indoor": indoor,
         "outdoor": outdoor,
     }
@@ -303,15 +322,25 @@ def record_comparison_snapshots(userdata, evaluation):
                 window=userdata["recommender"].window,
             )
         )
-        baseline_indoor, baseline_outdoor = evaluation["baseline_samples"]
+        groups = userdata.get("comparison_groups") or {
+            "a": {"nodes": True, "ecobee": True, "lacrosse": False},
+            "b": {"nodes": True, "ecobee": True, "lacrosse": True},
+        }
+        all_indoor, all_outdoor = evaluation.get(
+            "all_samples", evaluation["baseline_samples"])
+        def side_samples(side):
+            chosen = groups[side]
+            return (
+                tuple(sample for sample in all_indoor
+                    if chosen.get(sample.source, True)),
+                tuple(sample for sample in all_outdoor
+                    if chosen.get(sample.source, True)),
+            )
         result = engine.evaluate(
             definition,
             evaluation["decision"],
-            evaluation["baseline_samples"],
-            (
-                baseline_indoor + lacrosse_indoor,
-                baseline_outdoor + lacrosse_outdoor,
-            ),
+            side_samples("a"),
+            side_samples("b"),
             evaluation["settings"],
             evaluation["season"],
             evaluation["forecast"],
