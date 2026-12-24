@@ -337,8 +337,8 @@ def record_comparison_snapshots(userdata, evaluation):
             if userdata.get("comparison_mode") == "individual":
                 chosen = (userdata.get("comparison_sensors") or {}).get(side, [])
                 return (
-                    tuple(s for s in all_indoor if s.node_id in chosen),
-                    tuple(s for s in all_outdoor if s.node_id in chosen),
+                    tuple(s for s in all_indoor if s.key in chosen),
+                    tuple(s for s in all_outdoor if s.key in chosen),
                 )
             chosen = groups[side]
             return (
