@@ -708,6 +708,7 @@ def _raw_comparison_history(db, hours, start, end):
                 zone = meta[node][1]
                 grouped.setdefault((index, side, zone, node), []).append(
                     (temp_c, humidity))
+    last = {}
     points = []
     observed = 0
     for index in range(bucket_count):
@@ -723,6 +724,10 @@ def _raw_comparison_history(db, hours, start, end):
                     if meta[node][1] != zone:
                         continue
                     readings = grouped.get((index, side, zone, node))
+                    if readings:
+                        last[node] = (index, readings[-1])
+                    elif node in last and (index - last[node][0]) * bucket_minutes <= 15:
+                        readings = [last[node][1]]
                     if not readings:
                         continue
                     humid = [r for r in readings if r[1] is not None]
