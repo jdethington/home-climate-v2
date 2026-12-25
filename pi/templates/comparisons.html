@@ -33,10 +33,66 @@
 
     <main>
         <section class="card comparison-controls">
-            <label>Comparison
-                <select id="comparisonSelect" aria-label="Comparison"></select>
-            </label>
+            <div class="segmented" id="comparisonModeToggle" aria-label="Comparison mode">
+                <button data-mode="group" class="active" data-mode="group">Group</button>
+                <button data-mode="individual" data-mode="individual">Individual</button>
+            </div>
+
+            <fieldset id="comparisonGroups">
+                <legend>Comparison Groups</legend>
+                <div class="comparison-side-groups">
+                    <strong>Side A</strong>
+                    <label><input type="checkbox" data-group="a_nodes"> Sensor nodes</label>
+                    <label><input type="checkbox" data-group="a_ecobee"> Ecobee</label>
+                    <label><input type="checkbox" data-group="a_lacrosse"> La Crosse</label>
+                </div>
+                <div class="comparison-side-groups">
+                    <strong>Side B</strong>
+                    <label><input type="checkbox" data-group="b_nodes"> Sensor nodes</label>
+                    <label><input type="checkbox" data-group="b_ecobee"> Ecobee</label>
+                    <label><input type="checkbox" data-group="b_lacrosse"> La Crosse</label>
+                </div>
+                <button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>
+            </fieldset>
+
+            <fieldset id="comparisonIndividual" hidden>
+                <legend>Comparison Sensors</legend>
+
+                <div data-side-zone="a">
+                    <p><strong>Side A</strong></p>
+                    <div class="segmented">
+                        <button type="button" data-zone="indoor" class="active">Indoor</button>
+                        <button type="button" data-zone="outdoor">Outdoor</button>
+                    </div>
+
+                    <div class="comparison-side-groups" id="sideAIndoor">
+                        <div id="sensorsAIndoor"></div>
+                    </div>
+                    <div class="comparison-side-groups" id="sideAOutdoor" hidden>
+                        <div id="sensorsAOutdoor"></div>
+                    </div>
+                </div>
+
+                <div data-side-zone="b">
+                    <p><strong>Side B</strong></p>
+                    <div class="segmented">
+                        <button type="button" data-zone="indoor" class="active">Indoor</button>
+                        <button type="button" data-zone="outdoor">Outdoor</button>
+                    </div>
+                    <div class="comparison-side-groups" id="sideBIndoor">
+                        <div id="sensorsBIndoor"></div>
+                    </div>
+                    <div class="comparison-side-groups" id="sideBOutdoor" hidden>
+                        <div id="sensorsBOutdoor"></div>
+                    </div>
+                </div>
+
+                <button class="btn-ghost" id="comparisonSensorsSave" type="button">Save sensors</button>
+            </fieldset>
+
             <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
+                <button data-hours="4">4 HOUR</button>
+                <button data-hours="8">8 HOUR</button>
                 <button data-hours="24" class="active">1 DAY</button>
                 <button data-hours="168">7 DAY</button>
                 <button data-hours="720">30 DAY</button>
@@ -52,7 +108,7 @@
         </section>
 
         <section>
-            <h2>Agreement in range</h2>
+            <h2 id="comparisonSummaryTitle">Agreement in range</h2>
             <div class="stats" id="comparisonSummary"></div>
             <p class="phase-note">
                 Agreement uses observed five-minute snapshots only. Missing
@@ -60,14 +116,14 @@
             </p>
         </section>
 
-        <section class="card chart-card">
+        <section class="card chart-card" id="comparisonTimelineSection">
             <h2>OPEN / CLOSED timeline</h2>
             <p class="phase-note" id="comparisonTimelineNote"></p>
             <canvas id="comparisonTimelineChart"></canvas>
         </section>
 
         <section class="card chart-card">
-            <h2>Temperature averages</h2>
+            <h2 id="comparisonMetricTitle">Temperature averages</h2>
             <div class="segmented metric-toggle" id="comparisonMetricToggle">
                 <button data-metric="temperature" class="active">Temperature</button>
                 <button data-metric="dewpoint">Dew point</button>
@@ -77,7 +133,7 @@
             <canvas id="comparisonMetricChart"></canvas>
         </section>
 
-        <section>
+        <section id="comparisonDisagreementSection">
             <h2>Disagreement periods</h2>
             <p class="phase-note" id="comparisonDisagreementNote"></p>
             <div class="comparison-disagreements" id="comparisonDisagreements"></div>

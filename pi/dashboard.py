@@ -37,6 +37,7 @@ from config import ConfigError, load_config
 from comparisons import COMPARISONS
 from lacrosse import SENSORS as LACROSSE_SENSORS
 from plants import effective_correction_c
+from recommendation import ZoneSample, average_zone_samples
 
 
 app = Flask(__name__)
@@ -285,6 +286,7 @@ SETTING_RANGES = {
     "plants.warning_hour": (0, 23),
     "plants.update_hour": (0, 23),
     "plants.manual_correction_c": (-20, 20),
+    "plants.starting_correction_c": (-20, 20),
 }
 SETTING_INTEGERS = {
     "data_quality.suspect_stuck_hours",
@@ -297,6 +299,7 @@ SETTING_CHOICES = {
     "seasonal.season": ("auto", "winter", "spring_fall", "summer"),
     "seasonal.overriding_thermostat": ("Home", "Hall"),
     "plants.correction_mode": ("auto", "manual"),
+    "plants.warning_basis": ("sensor", "average"),
 }
 
 
@@ -306,7 +309,7 @@ SETTING_CHOICES = {
 # snapshots beside it. Five-minute snapshots are summarized from
 # the full range, while chart points are downsampled so a 30-day
 # request stays bounded on the Pi.
-COMPARISON_RANGES = {24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
+COMPARISON_RANGES = {4: 5, 8: 5, 24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
 COMPARISON_DISAGREEMENT_LIMIT = 50
 
 
@@ -615,12 +618,9 @@ def comparisons_api():
                 "latest": None,
                 "summary": _comparison_summary([], hours * 12),
                 "points": [],
-                "disagreements": {
-                    "total": 0, "returned": 0,
-                    "truncated": False, "periods": [],
+                "disagreements": {"total": 0, "returned": 0, "truncated": False, "periods": []
                 },
             })
-
         now = datetime.now(timezone.utc)
         end_bucket = now.replace(
             minute=(now.minute // 5) * 5, second=0, microsecond=0)
@@ -630,11 +630,8 @@ def comparisons_api():
             definition["id"], since=start_bucket, until=now,
             limit=expected + 12)
         snapshots = []
-        for row in rows:
-            bucket = _parse_snapshot_ts(row.get("bucket_ts"))
-            if bucket is not None and start_bucket <= bucket <= end_bucket:
-                snapshots.append(row)
-        snapshots.sort(key=lambda row: row["bucket_ts"])
+        points, summary = _raw_comparison_history(
+            db, hours, start_bucket, end_bucket)
         latest = db.get_latest_comparison_snapshot(definition["id"])
     finally:
         db.close()
@@ -648,10 +645,297 @@ def comparisons_api():
         "window_end": end_bucket.isoformat(timespec="seconds"),
         "chart_bucket_minutes": COMPARISON_RANGES[hours],
         "latest": _latest_comparison_snapshot(latest),
-        "summary": _comparison_summary(snapshots, expected),
-        "points": _comparison_points(snapshots, start_bucket, hours),
-        "disagreements": _comparison_disagreements(snapshots),
+        "summary": summary,
+        "points": points,
+        "disagreements": {"total": 0, "returned": 0, "truncated": False, "periods": []},
+        "groups": _comparison_groups(),
+        "live": _live_comparison_sides(),
+        "mode": _comparison_mode(),
+        "sensors": _comparison_sensors(),
     })
+
+def _raw_comparison_history(db, hours, start, end):
+    """Differences/graph points from raw readings for current selection."""
+    settings = db.get_settings()
+    sensors = db.get_location_sensors()
+    sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    meta = {}
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if not node or node in meta:
+            continue
+        source = ("ecobee" if node.startswith("ecobee-")
+                  else "lacrosse" if node.startswith("lacrosse-")
+                  else "nodes")
+        zone = sensor.get("type")
+        if zone == "other" and node.endswith("-thermostat"):
+            zone = "indoor"
+        if zone in ("indoor", "outdoor"):
+            meta[node] = (source, zone)
+    sides = {}
+    for side in ("a", "b"):
+        if settings.get("comparison.mode") == "individual":
+            chosen = [x for x in settings.get(
+                f"comparison.{side}_sensors", "").split(",") if x]
+            sides[side] = [n for n in chosen if n in meta]
+        else:
+            sides[side] = [n for n, (source, zone) in meta.items()
+                           if settings[f"comparison.{side}_{source}"]]
+    bucket_minutes = COMPARISON_RANGES[hours]
+    bucket_count = hours * 60 // bucket_minutes
+    grouped = {}
+    nodes = sorted(set(sides["a"]) | set(sides["b"]))
+    if nodes:
+        marks = ",".join("?" for _ in nodes)
+        rows = db.conn.execute(
+            f"""SELECT node_id, ts, temp_c, humidity FROM readings
+                WHERE node_id IN ({marks}) AND ts >= ? AND ts <= ?
+                  AND temp_c IS NOT NULL""",
+            (*nodes, start.isoformat(timespec="seconds"),
+             (end + timedelta(minutes=5)).isoformat(timespec="seconds")),
+        ).fetchall()
+        for node, ts, temp_c, humidity in rows:
+            try:
+                when = datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+            index = int((when - start).total_seconds() // (bucket_minutes * 60))
+            if not 0 <= index < bucket_count:
+                continue
+            for side in ("a", "b"):
+                if node not in sides[side]:
+                    continue
+                zone = meta[node][1]
+                grouped.setdefault((index, side, zone, node), []).append(
+                    (temp_c, humidity))
+    last = {}
+    points = []
+    observed = 0
+    for index in range(bucket_count):
+        ts = start + timedelta(minutes=index * bucket_minutes)
+        point = {"ts": ts.isoformat(timespec="seconds"),
+                 "observed_buckets": 0,
+                 "expected_buckets": bucket_minutes // 5}
+        any_data = False
+        for side, label in (("a", "baseline"), ("b", "candidate")):
+            for zone in ("indoor", "outdoor"):
+                samples = []
+                for node in sides[side]:
+                    if meta[node][1] != zone:
+                        continue
+                    readings = grouped.get((index, side, zone, node))
+                    if readings:
+                        last[node] = (index, readings[-1])
+                    elif node in last and (index - last[node][0]) * bucket_minutes <= 15:
+                        readings = [last[node][1]]
+                    if not readings:
+                        continue
+                    humid = [r for r in readings if r[1] is not None]
+                    samples.append(ZoneSample(
+                        node,
+                        sum(r[0] for r in readings) / len(readings),
+                        sum(r[1] for r in humid) / len(humid) if humid else None,
+                        sum(r[0] for r in humid) / len(humid) if humid else None,
+                        meta[node][0]))
+                average = average_zone_samples(samples)
+                point[f"{label}_{zone}_temp_c"] = (
+                    average.temp_c if average else None)
+                point[f"{label}_{zone}_dewpoint_c"] = (
+                    average.dewpoint_c if average else None)
+                if average:
+                    any_data = True
+            point[f"{label}_open_fraction"] = None
+        for zone in ("indoor", "outdoor"):
+            a = point[f"baseline_{zone}_temp_c"]
+            b = point[f"candidate_{zone}_temp_c"]
+            point[f"{zone}_temp_diff_c"] = (
+                b - a if a is not None and b is not None else None)
+        point["agreement_fraction"] = None
+        if any_data:
+            point["observed_buckets"] = bucket_minutes // 5
+            observed += bucket_minutes // 5
+        points.append(point)
+    expected = hours * 12
+    summary = {
+        "observed_buckets": observed,
+        "expected_buckets": expected,
+        "coverage_percent": 100 * observed / expected if expected else None,
+        "unknown_minutes": max(0, expected - observed) * 5,
+        "unknown_buckets": max(0, expected - observed),
+        "agreement_buckets": 0, "disagreement_buckets": 0,
+        "agreement_percent": None, "agreement_minutes": 0,
+        "disagreement_percent": None, "disagreement_minutes": 0,
+        "baseline_open_percent": None, "baseline_open_minutes": 0,
+        "candidate_open_percent": None, "candidate_open_minutes": 0,
+        "average_indoor_temp_diff_c": _average(
+            [p["indoor_temp_diff_c"] for p in points]),
+        "average_outdoor_temp_diff_c": _average(
+            [p["outdoor_temp_diff_c"] for p in points]),
+    }
+    return points, summary
+
+def _live_comparison_sides():
+    """Current Side A/B averages from freshest readings."""
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        sensors = db.get_location_sensors()
+        sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    finally:
+        db.close()
+    now = datetime.now(timezone.utc)
+    sides = {}
+    seen = set()
+    unique_sensors = []
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if node in seen:
+            continue
+        seen.add(node)
+        unique_sensors.append(sensor)
+    for side in ("a", "b"):
+        zones = {"indoor": [], "outdoor": []}
+        for sensor in unique_sensors:
+            if sensor.get("temp_c") is None:
+                continue
+            try:
+                age = (now - datetime.fromisoformat(
+                    sensor["ts"])).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if age > 900:
+                continue
+            node = sensor.get("node_id") or ""
+            source = ("ecobee" if node.startswith("ecobee-")
+                      else "lacrosse" if node.startswith("lacrosse-")
+                      else "nodes")
+            if settings.get("comparison.mode") == "individual":
+                chosen = [x for x in settings.get(
+                    f"comparison.{side}_sensors", "").split(",") if x]
+                if node not in chosen:
+                    continue
+            elif not settings[f"comparison.{side}_{source}"]:
+                continue
+            zone = sensor.get("type")
+            if zone == "other" and node.endswith("-thermostat"):
+                zone = "indoor"
+            if zone not in zones:
+                continue
+            humidity = sensor.get("humidity")
+            zones[zone].append(ZoneSample(
+                node, sensor["temp_c"], humidity,
+                sensor["temp_c"] if humidity is not None else None,
+                source))
+        sides[side] = {}
+        for zone, samples in zones.items():
+            average = average_zone_samples(samples)
+            sides[side][zone] = None if average is None else {
+                "temp_c": average.temp_c,
+                "humidity": average.humidity,
+                "dewpoint_c": average.dewpoint_c,
+                "sensor_count": average.sensor_count,
+            }
+    return sides
+
+def _comparison_mode():
+    db = Database(DB_PATH)
+    try:
+        return db.get_settings().get("comparison.mode", "group")
+    finally:
+        db.close()
+
+
+def _comparison_sensors():
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+        sensors = db.get_location_sensors()
+        sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    finally:
+        db.close()
+    chosen = {
+        side: [x for x in settings.get(
+            f"comparison.{side}_sensors", "").split(",") if x]
+        for side in ("a", "b")
+    }
+    result = []
+    seen = set()
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if node in seen:
+            continue
+        seen.add(node)
+        zone = sensor.get("type")
+        if zone == "other" and node.endswith("-thermostat"):
+            zone = "indoor"
+        if zone not in ("indoor", "outdoor") or not node:
+            continue
+        result.append({
+            "node_id": node,
+            "name": sensor.get("display_name") or node,
+            "type": zone,
+            "selected_a": node in chosen["a"],
+            "selected_b": node in chosen["b"],
+        })
+    return result
+
+def _comparison_groups():
+    db = Database(DB_PATH)
+    try:
+        settings = db.get_settings()
+    finally:
+        db.close()
+    return {
+        f"{side}_{group}": settings[f"comparison.{side}_{group}"]
+        for side in ("a", "b")
+        for group in ("nodes", "ecobee", "lacrosse")
+    }
+
+
+@app.route("/api/comparisons/individual", methods=["POST"])
+@require_admin(api=True)
+def comparisons_individual_api():
+    data = request.get_json(silent=True) or {}
+    mode = data.get("mode")
+    if mode not in ("group", "individual"):
+        return jsonify({"ok": False, "error": "invalid mode"}), 400
+    values = {"comparison.mode": mode}
+    for side in ("a", "b"):
+        chosen = data.get(f"{side}_sensors") or []
+        if mode == "individual" and data.get("validate") and not chosen:
+            return jsonify({"ok": False,
+                            "error": f"Side {side.upper()} needs a sensor"}), 400
+        values[f"comparison.{side}_sensors"] = ",".join(chosen)
+    db = Database(DB_PATH)
+    try:
+        db.set_settings(values)
+    finally:
+        db.close()
+    return jsonify({"ok": True, "mode": mode})
+
+
+@app.route("/api/comparisons/groups", methods=["POST"])
+@require_admin(api=True)
+def comparisons_groups_api():
+    data = request.get_json(silent=True) or {}
+    values = {}
+    for side in ("a", "b"):
+        chosen = [data.get(f"{side}_{group}") is True
+                  for group in ("nodes", "ecobee", "lacrosse")]
+        if not any(chosen):
+            return jsonify({
+                "ok": False,
+                "error": "Choose at least one group per side"}), 400
+        for group, value in zip(
+                ("nodes", "ecobee", "lacrosse"), chosen):
+            values[f"comparison.{side}_{group}"] = value
+    values["comparison.mode"] = "group"
+    db = Database(DB_PATH)
+    try:
+        db.set_settings(values)
+    finally:
+        db.close()
+    return jsonify({"ok": True, "groups": _comparison_groups()})
 
 
 @app.route("/settings")
@@ -700,7 +984,15 @@ def system_settings():
                             "error": "plants enabled must be true or false"}), 400
         plant_slugs = {choice["slug"]
                        for choice in db.get_plant_sensor_choices()}
-        if data["plants.sensor_slug"] not in plant_slugs:
+        if not any(data[key] for key in (
+                "recommendation.use_nodes",
+                "recommendation.use_ecobee",
+                "recommendation.use_lacrosse")):
+            for side in ("a", "b"):
+                if not any(data[f"comparison.{side}_{group}"]
+                        for group in ("nodes", "ecobee", "lacrosse")):
+                    return jsonify({"error": "Choose at least one group per comparison side"}), 400
+        if (data["plants.sensor_slug"] not in plant_slugs or data["plants.warning_sensor_slug"] not in plant_slugs):
             return jsonify({"ok": False,
                             "error": "plant sensor must be an outdoor sensor"}), 400
         

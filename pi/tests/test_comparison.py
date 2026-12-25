@@ -79,7 +79,7 @@ def test_candidate_latch_is_separate_and_holds_open():
         (sample("indoor1", 65), sample("lacrosse-kitchen", 65)),
         (sample("outdoor1", 68), sample("lacrosse-fence", 68)),
     ))
-    assert opened.baseline.state == "CLOSED"
+    assert opened.baseline.state == "OPEN"
     assert opened.candidate.state == "OPEN"
     assert opened.candidate.direction == "warming"
 

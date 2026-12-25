@@ -554,11 +554,10 @@ function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
       labels: chartRows.map((r) =>
         hours > 24
           ? new Date(r.ts).toLocaleString([], {
-              month: "numeric",
+              month: "short",
               day: "numeric",
-              hour: "numeric",
             })
-          : fmtTime(r.ts),
+          : new Date(r.ts).toLocaleString([], { hour: "numeric" }),
       ),
       datasets,
     },
@@ -566,6 +565,7 @@ function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
       responsive: true,
       interaction: { mode: "index", intersect: false },
       plugins: {
+        legend: { labels: { boxWidth: 10, boxHeight: 10 } },
         tooltip: {
           callbacks: {
             label: (ctx) => {
@@ -591,7 +591,27 @@ function renderSensorChart(canvasId, sensor, rows, metric, hours = 24) {
         },
       },
       scales: {
-        x: { ticks: { maxTicksLimit: 8 } },
+        x: {
+          ticks: {
+            autoSkip: false,
+            maxRotation: 0,
+            minRotation: 0,
+            callback(value, index) {
+              const step = hours <= 24 ? 24 : hours <= 168 ? 24 : 20;
+              return index % step === 0 ? this.getLabelForValue(value) : "";
+            },
+          },
+          grid: {
+            color(context) {
+              const step = hours <= 24 ? 24 : hours <= 168 ? 24 : 20;
+              if (context.index % step === 0)
+                return "rgba(148, 163, 184, 0.35)";
+              if (context.index % (step / 4) === 0)
+                return "rgba(148, 163, 184, 0.12)";
+              return "rgba(0, 0, 0, 0)";
+            },
+          },
+        },
         y: {
           title: { display: true, text: unitText },
           // Hard caps where the physical range is fixed:

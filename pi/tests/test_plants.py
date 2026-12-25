@@ -49,6 +49,7 @@ def test_yard_correction_starts_cold_then_learns_median():
 def test_afternoon_warning_records_and_deduplicates(tmp_path):
     db = Database(str(tmp_path / "plants.db"))
     settings = _settings(db)
+    settings["plants.starting_correction_c"] = -8 * 5 / 9
     sent = []
     now = datetime(2026, 12, 22, 16, 5, tzinfo=LOCAL_TZ)
     forecast = _forecast(38, now.astimezone(timezone.utc))
@@ -58,7 +59,7 @@ def test_afternoon_warning_records_and_deduplicates(tmp_path):
         lambda title, message: sent.append((title, message)) or True)
     assert len(sent) == 1
     assert sent[0][0] == "Plant freeze warning"
-    assert "Predicted plant low 30F" in sent[0][1]
+    assert "Predicted outdoor low 30F" in sent[0][1]
 
     # Same forecast at the update hour: recorded, not resent.
     later = datetime(2026, 12, 22, 19, 5, tzinfo=LOCAL_TZ)
@@ -106,6 +107,13 @@ def test_outcome_recorded_after_eight_am(tmp_path):
     db.insert_reading(
         "outdoor1", 2.0, 30.0, None, "1.1.13", location_id=porch_id,
         ts="2026-12-23T08:10:00+00:00")
+    backyard_id = db.get_location_by_slug("backyard")["id"]
+    db.insert_reading(
+        "outdoor2", -1.0, 30.0, None, "1.1.13",
+        location_id=backyard_id, ts="2026-12-23T08:05:00+00:00")
+    db.insert_reading(
+        "outdoor2", 1.0, 30.0, None, "1.1.13",
+        location_id=backyard_id, ts="2026-12-23T08:10:00+00:00")
     db.record_plant_forecast(
         "2026-12-22", "back_porch", "2026-12-22T23:00:00+00:00",
         2.0, [2.0], 1.0, -1.0)
@@ -113,7 +121,10 @@ def test_outcome_recorded_after_eight_am(tmp_path):
     morning = datetime(2026, 12, 23, 8, 5, tzinfo=LOCAL_TZ)
     assert record_outcome_if_due(db, settings, morning)
     night = db.get_plant_nights("back_porch")[0]
-    assert night["actual_low_c"] == 0.0
+    assert night["actual_low_c"] == -1.0
+    assert night["plant_actual_low_c"] == 0.0
+    assert night["warning_actual_low_c"] == -1.0
+    assert night["average_actual_low_c"] == -1.0
     assert night["hours_below_freezing"] == 5 / 60
     assert night["outcome_recorded_at"] is not None
     assert not record_outcome_if_due(db, settings, morning)

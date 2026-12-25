@@ -130,20 +130,96 @@ function sideCard(label, side, latest) {
 function renderLatest(data) {
   const definition = data.definition || {};
   const latest = data.latest;
-  document.getElementById("comparisonLatest").innerHTML =
-    sideCard(
-      definition.baseline_label || "Baseline",
-      latest && latest.baseline,
-      latest || {},
+  if (latest && data.live) {
+    for (const [side, live] of [
+      ["baseline", data.live.a],
+      ["candidate", data.live.b],
+    ]) {
+      latest[side].indoor = live?.indoor || null;
+      latest[side].outdoor = live?.outdoor || null;
+    }
+  }
+  const a = latest?.baseline || {};
+  const b = latest?.candidate || {};
+  const row = (label, va, vb) =>
+    `<div class="row"><span class="label">${label}</span>
+      <span class="val">${va}</span><span class="val">${vb}</span></div>`;
+  const zone = (name, za, zb) =>
+    row(`${name} temp`, formatTemp(za?.temp_c), formatTemp(zb?.temp_c)) +
+    row(
+      `${name} dew point`,
+      formatTemp(za?.dewpoint_c),
+      formatTemp(zb?.dewpoint_c),
     ) +
-    sideCard(
-      definition.candidate_label || "Candidate",
-      latest && latest.candidate,
-      latest || {},
-    );
+    row(
+      `${name} humidity`,
+      za?.humidity == null ? "—" : `${Math.round(za.humidity)}%`,
+      zb?.humidity == null ? "—" : `${Math.round(zb.humidity)}%`,
+    ) +
+    row(`${name} sensors`, za?.sensor_count ?? "—", zb?.sensor_count ?? "—");
+  document.getElementById("comparisonLatest").innerHTML =
+    `<article class="card comparison-snapshot">
+      ${row(
+        "",
+        `<strong class="comparison-side-label">Side A</strong>`,
+        `<strong class="comparison-side-label">Side B</strong>`,
+      )}
+      ${row(
+        "Verdict",
+        `<strong class="comparison-verdict-${(a.state || "").toLowerCase()}">${escapeHtml(a.state || "—")}</strong>`,
+        `<strong class="comparison-verdict-${(b.state || "").toLowerCase()}">${escapeHtml(b.state || "—")}</strong>`,
+      )}
+      ${row(
+        "Direction",
+        escapeHtml(directionLabel(a.direction)),
+        escapeHtml(directionLabel(b.direction)),
+      )}
+      ${row(
+        "Season",
+        escapeHtml(latest?.season || "—"),
+        escapeHtml(latest?.season || "—"),
+      )}
+      ${zone("Indoor", a.indoor, b.indoor)}
+      ${zone("Outdoor", a.outdoor, b.outdoor)}
+    </article>`;
 }
 
 function renderSummary(data) {
+  if (true) {
+    const diffs = (data.points || [])
+      .map((p) => p.indoor_temp_diff_c ?? p.outdoor_temp_diff_c)
+      .filter((v) => v !== null && v !== undefined);
+    const avg = diffs.length
+      ? diffs.reduce((a, b) => a + b, 0) / diffs.length
+      : null;
+    const cards = [
+      ["Average difference", formatDifference(avg), "Side A − Side B"],
+      [
+        "High difference",
+        formatDifference(diffs.length ? Math.max(...diffs) : null),
+        "",
+      ],
+      [
+        "Low difference",
+        formatDifference(diffs.length ? Math.min(...diffs) : null),
+        "",
+      ],
+      [
+        "Coverage",
+        formatPercent(data.summary.coverage_percent),
+        `${data.summary.observed_buckets} snapshots`,
+      ],
+      ["Missing", formatDuration(data.summary.unknown_minutes), "unknown"],
+    ];
+    document.getElementById("comparisonSummary").innerHTML = cards
+      .map(
+        ([label, value, note]) => `<article class="card stat">
+      <h3>${label}</h3><p class="stat-value">${value}</p>
+      <p class="phase-note">${note}</p></article>`,
+      )
+      .join("");
+    return;
+  }
   const summary = data.summary;
   const definition = data.definition || {};
   const cards = [
@@ -187,16 +263,20 @@ function renderSummary(data) {
   document.getElementById("comparisonSummary").innerHTML = cards
     .map(
       ([label, value, note]) => `<div class="stat">
-      <div class="num">${escapeHtml(value)}</div>
-      <div class="lbl">${escapeHtml(label)} · ${escapeHtml(note)}</div>
-    </div>`,
+        <div class="num">${escapeHtml(value)}</div>
+        <div class="lbl">${escapeHtml(label)} · ${escapeHtml(note)}</div>
+        </div>`,
     )
     .join("");
 }
 
 function chartLabels(points) {
-  const withDate = comparisonHours > 24;
-  return points.map((point) => formatTime(point.ts, withDate));
+  return points.map((point) => {
+    const date = new Date(point.ts);
+    if (comparisonHours > 24)
+      return date.toLocaleString([], { month: "short", day: "numeric" });
+    return date.toLocaleString([], { hour: "numeric" });
+  });
 }
 
 function chartOptions(yTitle, min, max) {
@@ -204,12 +284,31 @@ function chartOptions(yTitle, min, max) {
     responsive: true,
     interaction: { mode: "index", intersect: false },
     plugins: {
-      legend: { labels: { color: "#e2e8f0" } },
+      legend: { labels: { color: "#e2e8f0", boxWidth: 10, boxHeight: 10 } },
     },
     scales: {
       x: {
-        ticks: { color: "#94a3b8", maxTicksLimit: 8 },
-        grid: { color: "rgba(148, 163, 184, 0.15)" },
+        ticks: {
+          color: "#94a3b8",
+          autoSkip: false,
+          maxRotation: 0,
+          minRotation: 0,
+          callback(value, index) {
+            const step =
+              { 4: 12, 8: 24, 24: 48, 168: 48, 720: 40 }[comparisonHours] || 48;
+            return index % step === 0 ? this.getLabelForValue(value) : "";
+          },
+        },
+        grid: {
+          color(context) {
+            const step =
+              { 4: 12, 8: 24, 24: 48, 168: 48, 720: 40 }[comparisonHours] || 48;
+            if (context.index % step === 0) return "rgba(148, 163, 184, 0.35)";
+            if (context.index % (step / 4) === 0)
+              return "rgba(148, 163, 184, 0.12)";
+            return "rgba(0, 0, 0, 0)";
+          },
+        },
       },
       y: {
         min,
@@ -238,7 +337,10 @@ function renderTimeline(data) {
         labels: chartLabels(data.points),
         datasets: [
           {
-            label: definition.baseline_label || "Baseline",
+            label:
+              comparisonMode === "individual"
+                ? "Side A"
+                : definition.baseline_label || "Baseline",
             data: data.points.map((point) => point.baseline_open_fraction),
             borderColor: "#38bdf8",
             backgroundColor: "#38bdf8",
@@ -248,7 +350,10 @@ function renderTimeline(data) {
             borderWidth: 2,
           },
           {
-            label: definition.candidate_label || "Candidate",
+            label:
+              comparisonMode === "individual"
+                ? "Side B"
+                : definition.candidate_label || "Candidate",
             data: data.points.map((point) => point.candidate_open_fraction),
             borderColor: "#f59e0b",
             backgroundColor: "#f59e0b",
@@ -266,28 +371,35 @@ function renderTimeline(data) {
 
 function metricDatasets(data) {
   const definition = data.definition || {};
-  const baseline = definition.baseline_label || "Baseline";
-  const candidate = definition.candidate_label || "Candidate";
+  const baseline =
+    comparisonMode === "individual"
+      ? "A"
+      : definition.baseline_label || "Baseline";
+  const candidate =
+    comparisonMode === "individual"
+      ? "B"
+      : definition.candidate_label || "Candidate";
   if (comparisonMetric === "difference") {
     return {
       note: "Candidate minus baseline temperature. Positive means the candidate average is warmer.",
       title: `Difference °${comparisonUnit}`,
       datasets: [
-        ["Indoor difference", "indoor_temp_diff_c", "#38bdf8"],
-        ["Outdoor difference", "outdoor_temp_diff_c", "#f59e0b"],
-      ].map(([label, field, color]) => ({
-        label,
-        data: data.points.map((point) => displayDifference(point[field])),
-        borderColor: color,
-        backgroundColor: color,
-        spanGaps: false,
-        pointRadius: 0,
-        borderWidth: 2,
-      })),
+        ["Indoor", "indoor_temp_diff_c", "#38bdf8"],
+        ["Outdoor", "outdoor_temp_diff_c", "#f59e0b"],
+      ]
+        .map(([label, field, color]) => ({
+          label,
+          data: data.points.map((point) => displayDifference(point[field])),
+          borderColor: color,
+          backgroundColor: color,
+          spanGaps: false,
+          pointRadius: 0,
+          borderWidth: 2,
+        }))
+        .filter((d) => d.data.some((v) => v !== null)),
     };
   }
   const field = comparisonMetric === "dewpoint" ? "dewpoint_c" : "temp_c";
-  const noun = comparisonMetric === "dewpoint" ? "dew point" : "temp";
   return {
     note:
       comparisonMetric === "dewpoint"
@@ -295,19 +407,21 @@ function metricDatasets(data) {
         : "Indoor and outdoor temperature averages for both verdicts.",
     title: `°${comparisonUnit}`,
     datasets: [
-      [`${baseline} indoor ${noun}`, `baseline_indoor_${field}`, "#38bdf8"],
-      [`${candidate} indoor ${noun}`, `candidate_indoor_${field}`, "#4ade80"],
-      [`${baseline} outdoor ${noun}`, `baseline_outdoor_${field}`, "#f59e0b"],
-      [`${candidate} outdoor ${noun}`, `candidate_outdoor_${field}`, "#f87171"],
-    ].map(([label, key, color]) => ({
-      label,
-      data: data.points.map((point) => displayTemp(point[key])),
-      borderColor: color,
-      backgroundColor: color,
-      spanGaps: false,
-      pointRadius: 0,
-      borderWidth: 2,
-    })),
+      [`${baseline} indoor`, `baseline_indoor_${field}`, "#38bdf8"],
+      [`${candidate} indoor`, `candidate_indoor_${field}`, "#4ade80"],
+      [`${baseline} outdoor`, `baseline_outdoor_${field}`, "#f59e0b"],
+      [`${candidate} outdoor`, `candidate_outdoor_${field}`, "#f87171"],
+    ]
+      .map(([label, key, color]) => ({
+        label,
+        data: data.points.map((point) => displayTemp(point[key])),
+        borderColor: color,
+        backgroundColor: color,
+        spanGaps: false,
+        pointRadius: 0,
+        borderWidth: 2,
+      }))
+      .filter((d) => d.data.some((v) => v !== null)),
   };
 }
 
@@ -360,16 +474,24 @@ function renderDisagreements(data) {
 
 function renderComparison(data) {
   comparisonData = data;
-  const select = document.getElementById("comparisonSelect");
-  select.innerHTML = data.definitions
-    .map(
-      (definition) => `<option value="${escapeHtml(definition.id)}">
-      ${escapeHtml(definition.title)}</option>`,
-    )
-    .join("");
+  renderComparisonGroups(data.groups);
+  renderComparisonSensors(data);
+  const individual = comparisonMode === "individual";
+  document.getElementById("comparisonSummaryTitle").textContent = "Differences";
+  document.getElementById("comparisonMetricTitle").textContent =
+    "Sensor averages";
+  document.getElementById("comparisonTimelineSection").hidden = true;
+  document.getElementById("comparisonDisagreementSection").hidden = true;
   if (data.definition) {
     comparisonId = data.definition.id;
-    select.value = comparisonId;
+    const names = {
+      nodes: "Sensor nodes",
+      ecobee: "Ecobee",
+      lacrosse: "La Crosse",
+    };
+    const sideLabel = (side) => side.toUpperCase();
+    data.definition.baseline_label = sideLabel("a");
+    data.definition.candidate_label = sideLabel("b");
     document.getElementById("comparisonDescription").textContent =
       data.definition.description || "";
   }
@@ -390,7 +512,7 @@ function renderComparison(data) {
     ? `Latest snapshot ${formatTime(data.latest.ts, true)}.`
     : "No snapshots yet; the first five-minute bucket will appear here.";
   document.getElementById("comparisonStatus").textContent =
-    `${latestText} Current is official; the candidate never sends alerts.`;
+    `${latestText} Official recommendation is Settings source groups; comparisons never send alerts.`;
 }
 
 async function loadComparison() {
@@ -425,13 +547,6 @@ document.getElementById("unitSwitch").addEventListener("change", (event) => {
   if (comparisonData) renderComparison(comparisonData);
 });
 
-document
-  .getElementById("comparisonSelect")
-  .addEventListener("change", (event) => {
-    comparisonId = event.target.value;
-    loadComparison();
-  });
-
 document.querySelectorAll("#comparisonRangeToggle button").forEach((button) => {
   button.addEventListener("click", () => {
     comparisonHours = Number(button.dataset.hours);
@@ -458,3 +573,150 @@ document
 applyComparisonUnit();
 loadComparison();
 setInterval(loadComparison, 5 * 60 * 1000);
+
+function renderComparisonGroups(groups) {
+  if (!groups) return;
+  document.querySelectorAll("[data-group]").forEach((box) => {
+    box.checked = groups[box.dataset.group] === true;
+  });
+}
+
+async function saveComparisonGroups() {
+  const groups = {};
+  document.querySelectorAll("[data-group]").forEach((box) => {
+    groups[box.dataset.group] = box.checked;
+  });
+  const response = await fetch("/api/comparisons/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(groups),
+  });
+  const data = await response.json();
+  document.getElementById("comparisonStatus").textContent = response.ok
+    ? "Groups saved."
+    : data.error;
+  if (response.ok) {
+    renderComparisonGroups(data.groups);
+    loadComparison();
+  }
+}
+
+document
+  .getElementById("comparisonGroupsSave")
+  ?.addEventListener("click", saveComparisonGroups);
+
+let comparisonMode = "group";
+
+function renderComparisonSensors(data) {
+  comparisonMode = data?.mode || "group";
+  document.getElementById("comparisonGroups").hidden =
+    comparisonMode !== "group";
+  document.getElementById("comparisonIndividual").hidden =
+    comparisonMode !== "individual";
+  document
+    .querySelectorAll("[data-mode]")
+    .forEach((b) =>
+      b.classList.toggle("active", b.dataset.mode === comparisonMode),
+    );
+  for (const side of ["a", "b"]) {
+    for (const zone of ["indoor", "outdoor"]) {
+      const box = document.getElementById(
+        `sensors${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
+      );
+      box.innerHTML = (data.sensors || [])
+        .filter((s) => s.type === zone)
+        .map(
+          (s) => `<label><input type="checkbox" data-side="${side}"
+          value="${escapeHtml(s.node_id)}"
+          ${
+            s[`selected_${side}`] ||
+            localStorage.getItem(`comparison-check-${side}-${s.node_id}`) ===
+              "1"
+              ? "checked"
+              : ""
+          }> ${escapeHtml(s.name)}</label>`,
+        )
+        .join("");
+    }
+  }
+  for (const side of ["a", "b"]) {
+    const zone = localStorage.getItem(`comparison-zone-${side}`) || "indoor";
+    document
+      .querySelector(`[data-side-zone="${side}"] button[data-zone="${zone}"]`)
+      ?.click();
+  }
+  document
+    .querySelectorAll("#comparisonIndividual input[type=checkbox]")
+    .forEach((input) =>
+      input.addEventListener("change", () =>
+        localStorage.setItem(
+          `comparison-check-${input.dataset.side}-${input.value}`,
+          input.checked ? "1" : "0",
+        ),
+      ),
+    );
+}
+
+async function saveComparisonSensors(mode, validate = false) {
+  const chosen = (side) => {
+    const zone =
+      document.querySelector(`[data-side-zone="${side}"] button.active`)
+        ?.dataset.zone || "indoor";
+    const box = document.getElementById(
+      `side${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
+    );
+    return [...box.querySelectorAll("input:checked")].map(
+      (input) => input.value,
+    );
+  };
+  const response = await fetch("/api/comparisons/individual", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mode,
+      a_sensors: chosen("a"),
+      b_sensors: chosen("b"),
+    }),
+  });
+  const data = await response.json();
+  document.getElementById("comparisonStatus").textContent = response.ok
+    ? "Sensors saved."
+    : data.error || "Save failed.";
+  if (response.ok) loadComparison();
+}
+
+document.querySelectorAll("[data-mode]").forEach((button) =>
+  button.addEventListener("click", () => {
+    comparisonMode = button.dataset.mode;
+    document.getElementById("comparisonGroups").hidden =
+      comparisonMode !== "group";
+    document.getElementById("comparisonIndividual").hidden =
+      comparisonMode !== "individual";
+    document
+      .querySelectorAll("[data-mode]")
+      .forEach((b) =>
+        b.classList.toggle("active", b.dataset.mode === comparisonMode),
+      );
+    saveComparisonSensors(comparisonMode);
+  }),
+);
+document
+  .getElementById("comparisonSensorsSave")
+  ?.addEventListener("click", () => saveComparisonSensors("individual", true));
+
+document.querySelectorAll("[data-side-zone]").forEach((toggle) => {
+  toggle.querySelectorAll("button").forEach((button) =>
+    button.addEventListener("click", () => {
+      const side = toggle.dataset.sideZone.toUpperCase();
+      const zone = button.dataset.zone;
+      toggle
+        .querySelectorAll("button")
+        .forEach((b) => b.classList.toggle("active", b === button));
+      localStorage.setItem(`comparison-zone-${toggle.dataset.sideZone}`, zone);
+      for (const z of ["Indoor", "Outdoor"]) {
+        const box = document.getElementById(`side${side}${z}`);
+        box.hidden = z.toLowerCase() !== zone;
+      }
+    }),
+  );
+});

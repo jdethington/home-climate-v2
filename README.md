@@ -701,6 +701,12 @@ Verified Dec 15, 2026: 293 tests pass; live schema 16, five
 fresh ecobee nodes, remotes at 100% battery, and a real-reading
 Winter verdict from forecast. Summer, Spring/Fall, Cool
 suggestions, and the vetoes are unit-tested, not live-proved.
+
+Settings chooses recommendation source groups (sensor nodes,
+Ecobee including thermostats and thermostat humidity, La Crosse);
+Save recalculates. National Weather Service (NWS) hourly forecasts
+are stored from deploy for forecast-versus-local comparisons.
+
 See `docs/design/65-seasonal-recommendations.md`.
 
 ## La Crosse cloud sensors and comparisons (#68)
@@ -733,6 +739,9 @@ Verified Dec 18, 2026: 350 tests pass; schema 19; snapshots
 recording; first snapshots showed Current CLOSED with no fresh
 outdoor sensor while With La Crosse was OPEN with two. Rain
 semantics and long-range agreement statistics await data.
+
+Comparisons has Group and Individual modes with live Latest Snapshot, Differences, and Sensor averages. History is computed from raw readings for the current selection (carry-forward up to 15 minutes), ranges 4/8/24 hours and 7/30 days. Graphs use fixed aligned ticks, short horizontal labels, major/minor grid, square legend markers.
+
 See `docs/design/68-lacrosse-cloud.md`.
 
 ## Plant freeze warnings (#94)
@@ -750,6 +759,8 @@ colder. Nothing sends overnight. After 8 AM the actual low and
 hours below warn, urgent, and freezing are recorded. The admin
 page shows the assigned sensor, correction, and latest night;
 the public page is unchanged.
+
+Plant sensor is tracked under cover; warnings judge a set non-plant warning sensor or the outdoor average. Auto correction uses the Recommended Starting Correction until three nights are recorded, then the learned median.
 
 See `docs/design/94-plant-freeze-warnings.md`.
 

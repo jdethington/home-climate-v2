@@ -114,6 +114,24 @@ def refresh_settings(userdata):
         return
     r = userdata["recommender"]
     userdata["seasonal_settings"] = settings_from_values(s)
+    userdata["comparison_groups"] = {
+        side: {
+            "nodes": s.get(f"comparison.{side}_nodes", True),
+            "ecobee": s.get(f"comparison.{side}_ecobee", True),
+            "lacrosse": s.get(
+                f"comparison.{side}_lacrosse", side == "b"),
+        } for side in ("a", "b")
+    }
+    userdata["comparison_mode"] = s.get("comparison.mode", "group")
+    userdata["comparison_sensors"] = {
+        side: [x for x in s.get(f"comparison.{side}_sensors", "").split(",") if x]
+        for side in ("a", "b")
+    }
+    userdata["recommendation_sources"] = {
+        "nodes": s.get("recommendation.use_nodes", True),
+        "ecobee": s.get("recommendation.use_ecobee", True),
+        "lacrosse": s.get("recommendation.use_lacrosse", True),
+    }
     d = userdata["detector"]
     d.indoor_threshold_c = s["data_quality.suspect_indoor_c"]
     d.outdoor_threshold_c = s["data_quality.suspect_outdoor_c"]
@@ -170,8 +188,34 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
         # Never carry an OPEN latch into a new season.
         state, direction = "CLOSED", None
 
+    sources = userdata.get("recommendation_sources") or {
+        "nodes": True, "ecobee": True, "lacrosse": True}
     indoor_samples, outdoor_samples = (
         userdata["recommender"].zone_samples(hidden=hidden))
+    all_indoor_samples, all_outdoor_samples = (
+        indoor_samples, outdoor_samples)
+    indoor_samples = tuple(
+        sample for sample in indoor_samples
+        if sources.get(sample.source, True))
+    outdoor_samples = tuple(
+        sample for sample in outdoor_samples
+        if sources.get(sample.source, True))
+    if sources.get("lacrosse", True):
+        lacrosse_indoor, lacrosse_outdoor = (
+            userdata["db"].get_lacrosse_recommendation_samples(
+                LACROSSE_SENSORS, now,
+                max_age_seconds=userdata["recommender"].max_age_seconds,
+                window=userdata["recommender"].window))
+        indoor_samples += lacrosse_indoor
+        outdoor_samples += lacrosse_outdoor
+    else:
+        lacrosse_indoor, lacrosse_outdoor = (
+            userdata["db"].get_lacrosse_recommendation_samples(
+                LACROSSE_SENSORS, now,
+                max_age_seconds=userdata["recommender"].max_age_seconds,
+                window=userdata["recommender"].window))
+    all_indoor_samples += lacrosse_indoor
+    all_outdoor_samples += lacrosse_outdoor
     indoor = average_zone_samples(indoor_samples)
     outdoor = average_zone_samples(outdoor_samples)
     dust_alert, dust_expires = active_dust_alert(
@@ -239,6 +283,7 @@ def seasonal_evaluation(userdata, hidden, now=None, forecast=None):
         "now": now,
         "dust_alert": dust_alert,
         "baseline_samples": (indoor_samples, outdoor_samples),
+        "all_samples": (all_indoor_samples, all_outdoor_samples),
         "indoor": indoor,
         "outdoor": outdoor,
     }
@@ -282,15 +327,31 @@ def record_comparison_snapshots(userdata, evaluation):
                 window=userdata["recommender"].window,
             )
         )
-        baseline_indoor, baseline_outdoor = evaluation["baseline_samples"]
+        groups = userdata.get("comparison_groups") or {
+            "a": {"nodes": True, "ecobee": True, "lacrosse": False},
+            "b": {"nodes": True, "ecobee": True, "lacrosse": True},
+        }
+        all_indoor, all_outdoor = evaluation.get(
+            "all_samples", evaluation["baseline_samples"])
+        def side_samples(side):
+            if userdata.get("comparison_mode") == "individual":
+                chosen = (userdata.get("comparison_sensors") or {}).get(side, [])
+                return (
+                    tuple(s for s in all_indoor if s.key in chosen),
+                    tuple(s for s in all_outdoor if s.key in chosen),
+                )
+            chosen = groups[side]
+            return (
+                tuple(sample for sample in all_indoor
+                    if chosen.get(sample.source, True)),
+                tuple(sample for sample in all_outdoor
+                    if chosen.get(sample.source, True)),
+            )
         result = engine.evaluate(
             definition,
             evaluation["decision"],
-            evaluation["baseline_samples"],
-            (
-                baseline_indoor + lacrosse_indoor,
-                baseline_outdoor + lacrosse_outdoor,
-            ),
+            side_samples("a"),
+            side_samples("b"),
             evaluation["settings"],
             evaluation["season"],
             evaluation["forecast"],
@@ -298,7 +359,8 @@ def record_comparison_snapshots(userdata, evaluation):
             dust_alert=evaluation["dust_alert"],
         )
         if userdata["db"].record_comparison_snapshot(
-                definition, result, now, evaluation["season"]):
+                definition, result, now, evaluation["season"],
+                userdata.get("comparison_mode", "group")):
             inserted += 1
     userdata["comparison_snapshot_bucket"] = bucket
     return inserted
@@ -351,10 +413,15 @@ def drain_ecobee_updates(userdata):
                 age = max(0.0, (datetime.now(timezone.utc) - stamp).total_seconds())
             except (KeyError, TypeError, ValueError):
                 pass
+            location_type = item.get("type") or "none"
+            if (location_type == "other"
+                    and item["node_id"].endswith("-thermostat")):
+                # Thermostats count in the Ecobee group (#94 build).
+                location_type = "indoor"
             userdata["recommender"].update(
-                item["node_id"], item["temp_c"], None,
+                item["node_id"], item["temp_c"], item.get("humidity"),
                 ts=time.monotonic() - age,
-                location_type=item.get("type") or "none",
+                location_type=location_type,
             )
         changed = True
 
@@ -370,6 +437,11 @@ def publish_recommendation(client, userdata):
     drain_ecobee_updates(userdata)
     hidden = userdata["db"].get_retired_node_ids()
     evaluation = seasonal_evaluation(userdata, hidden)
+    try:
+        userdata["db"].record_nws_forecast(evaluation["forecast"])
+    except Exception as error:
+        print(f"NWS forecast store failed ({type(error).__name__})",
+            flush=True)
     decision = evaluation["decision"]
     verdict, reasons = decision.state, decision.reasons
     userdata["db"].set_latest_recommendation(

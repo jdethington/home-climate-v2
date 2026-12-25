@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 LOCAL_TZ = ZoneInfo("America/Phoenix")
 NIGHT_START_HOUR = 18
 NIGHT_END_HOUR = 8
-INITIAL_CORRECTION_C = -8 * 5 / 9
+INITIAL_CORRECTION_C = 0.0
 WORSENING_C = 1 * 5 / 9
 FREEZING_C = 0.0
 LEVELS = {None: 0, "warn": 1, "urgent": 2}
@@ -36,13 +36,11 @@ def night_window(night_date):
     return start, end
 
 
-def yard_correction_c(nights):
+def yard_correction_c(nights, starting_correction_c=0.0):
     """Median actual-minus-forecast low from recent recorded nights.
 
-    Until three comparable nights exist, assume the plants run
-    8 degrees Fahrenheit colder than forecast. The first recorded
-    night (2026-12-18) was 7.6 degrees colder, with the sensor
-    under the plant cover. The median keeps
+    Until three comparable nights exist, use the user-entered
+    recommended starting correction (0 by default). The median keeps
     one bad night from moving warnings very far, but there is no
     clamp: a sheltered or cold-pooling yard can differ from the
     forecast by more than 5 degrees Fahrenheit.
@@ -54,8 +52,9 @@ def yard_correction_c(nights):
         and night.get("forecast_low_c") is not None
     ][:14]
     if len(differences) < 3:
-        return INITIAL_CORRECTION_C, len(differences)
+        return starting_correction_c, len(differences)
     return statistics.median(differences), len(differences)
+
 
 def effective_correction_c(settings, nights):
     """(correction_c, sample_count, auto_correction_c).
@@ -64,10 +63,12 @@ def effective_correction_c(settings, nights):
     value instead, while the auto value is still reported so the
     two can be compared.
     """
-    auto_c, sample_count = yard_correction_c(nights)
+    auto_c, sample_count = yard_correction_c(
+        nights, settings.get("plants.starting_correction_c", 0.0))
     if settings.get("plants.correction_mode") == "manual":
         return settings["plants.manual_correction_c"], sample_count, auto_c
     return auto_c, sample_count, auto_c
+
 
 def warning_level(predicted_low_c, settings):
     if predicted_low_c <= settings["plants.urgent_temp_c"]:
@@ -153,19 +154,43 @@ def record_outcome_if_due(db, settings, now):
     if night is None or night.get("outcome_recorded_at"):
         return False
     start, end = night_window(night_date)
-    readings = db.get_plant_readings(
-        slug,
-        start.astimezone(timezone.utc).isoformat(timespec="seconds"),
-        end.astimezone(timezone.utc).isoformat(timespec="seconds"))
-    outcome = outcome_from_readings(readings, settings)
+    start_ts = start.astimezone(timezone.utc).isoformat(
+        timespec="seconds")
+    end_ts = end.astimezone(timezone.utc).isoformat(
+        timespec="seconds")
+    plant_outcome = outcome_from_readings(
+        db.get_plant_readings(slug, start_ts, end_ts), settings)
+    warning_slug = settings.get(
+        "plants.warning_sensor_slug", slug)
+    warning_outcome = outcome_from_readings(
+        db.get_plant_readings(warning_slug, start_ts, end_ts),
+        settings)
+    lows = [low for _slug, low in db.get_outdoor_lows(
+        start_ts, end_ts, exclude_slug=slug) if low is not None]
+    average_low = sum(lows) / len(lows) if lows else None
+    basis = settings.get("plants.warning_basis", "sensor")
+    if basis == "average" and average_low is not None:
+        actual_low = average_low
+        outcome = warning_outcome or plant_outcome
+    elif warning_outcome is not None:
+        actual_low = warning_outcome["actual_low_c"]
+        outcome = warning_outcome
+    else:
+        return False
     if outcome is None:
         return False
     return db.record_plant_outcome(
-        night_date, slug, outcome["actual_low_c"],
+        night_date, slug, actual_low,
         outcome["actual_low_at"], outcome["hours_below_warn"],
         outcome["hours_below_urgent"],
         outcome["hours_below_freezing"],
-        now.astimezone(timezone.utc).isoformat(timespec="seconds"))
+        now.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        plant_actual_low_c=(
+            plant_outcome["actual_low_c"] if plant_outcome else None),
+        warning_actual_low_c=(
+            warning_outcome["actual_low_c"]
+            if warning_outcome else None),
+        average_actual_low_c=average_low)
 
 
 def check_plants_once(db, settings, forecast, now, notify):
@@ -213,7 +238,7 @@ def check_plants_once(db, settings, forecast, now, notify):
             "Plant freeze warning" if urgent
             else "Plant cold warning")
         message = (
-            f"Cover the plants tonight. Predicted plant low "
+            f"Cover the plants tonight. Predicted outdoor low "
             f"{_f(predicted_low_c):.0f}F "
             f"(forecast {_f(forecast_low_c):.0f}F, yard correction "
             f"{correction_c * 9 / 5:+.1f}F from {sample_count} "
@@ -228,5 +253,8 @@ def check_plants_once(db, settings, forecast, now, notify):
         forecast.fetched_at.astimezone(timezone.utc).isoformat(
             timespec="seconds"),
         forecast_low_c, hourly_c, predicted_low_c, correction_c,
-        warning_level=sent_level, warning_sent_at=sent_at)
+        warning_level=sent_level, warning_sent_at=sent_at,
+        warning_sensor_slug=settings.get(
+            "plants.warning_sensor_slug", slug),
+        warning_basis=settings.get("plants.warning_basis", "sensor"))
     return sent_at is not None

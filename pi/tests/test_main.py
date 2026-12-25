@@ -204,14 +204,14 @@ def test_ecobee_poll_queues_status_and_other_thermostat_is_skipped(tmp_path):
         "indoor1", 20, 40, location_type="indoor")
     assert main.drain_ecobee_updates(userdata)
     indoor, _ = userdata["recommender"].averages()
-    assert indoor[0] == 25.0  # ESP32 + remote, not Other thermostat
-    assert indoor[2] == dew_point(20, 40)
+    assert indoor[0] == 23.2 # ESP32 + remote + thermostat
+    assert indoor[1] == 39.0
     assert userdata["thermostats"]["Home"].mode == "heat"
     assert userdata["thermostats"]["Home"].heating_setpoint_c is None
     db.close()
 
 
-def test_promoted_ecobee_thermostat_temp_counts_but_humidity_does_not(tmp_path):
+def test_promoted_ecobee_thermostat_temp_and_humidity_count(tmp_path):
     db = Database(str(tmp_path / "test.db"))
     updates = queue.Queue()
     main.poll_ecobees_once(
@@ -227,8 +227,7 @@ def test_promoted_ecobee_thermostat_temp_counts_but_humidity_does_not(tmp_path):
     main.drain_ecobee_updates(userdata)
     indoor, _ = userdata["recommender"].averages()
     assert indoor[0] == 20.0  # (20 ESP32 + 10 thermostat + 30 remote) / 3
-    assert indoor[1] == 40.0
-    assert indoor[2] == dew_point(20, 40)
+    assert indoor[1] == 39.0
     db.close()
 
 
@@ -419,10 +418,8 @@ def test_comparison_snapshot_uses_lacrosse_without_changing_official(
     evaluation = main.seasonal_evaluation(
         userdata, set(), now=SEASONAL_NOW,
         forecast=seasonal_forecast())
-    # Current outdoor is only 0.5F warmer, below the open
-    # difference. Adding the fence makes candidate outdoor much
-    # warmer; wind and rain are not verdict inputs.
-    assert evaluation["decision"].state == "CLOSED"
+    # La Crosse is official by default; fence warms outdoor.
+    assert evaluation["decision"].state == "OPEN"
     assert main.record_comparison_snapshots(userdata, evaluation) == 1
     assert main.record_comparison_snapshots(userdata, evaluation) == 0
     snapshots = userdata["db"].get_comparison_snapshots(
