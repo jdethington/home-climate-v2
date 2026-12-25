@@ -1010,12 +1010,24 @@ select:disabled {
 #comparisonIndividual {
   flex-basis: 100%;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 0.75rem 1.5rem;
   border: 1px solid var(--border);
   border-radius: 0.75rem;
   padding: 0.75rem 1rem;
 }
+#comparisonIndividual label {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+#comparisonIndividual > div {
+  min-width: 0;
+}
+#comparisonIndividual label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 #comparisonGroups legend,
 #comparisonIndividual legend {
   color: var(--muted);
@@ -1026,6 +1038,19 @@ select:disabled {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+}
+@media (max-width: 640px) {
+  #comparisonIndividual {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+#comparisonRangeToggle {
+  display: flex;
+  width: 100%;
+}
+#comparisonRangeToggle button {
+  flex: 1 1 0;
+  min-width: 0;
 }
 #comparisonGroups label,
 #comparisonIndividual label {

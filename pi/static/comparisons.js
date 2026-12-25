@@ -271,8 +271,12 @@ function renderSummary(data) {
 }
 
 function chartLabels(points) {
-  const withDate = comparisonHours > 24;
-  return points.map((point) => formatTime(point.ts, withDate));
+  return points.map((point) => {
+    const date = new Date(point.ts);
+    if (comparisonHours > 24)
+      return date.toLocaleString([], { month: "short", day: "numeric" });
+    return date.toLocaleString([], { hour: "numeric" });
+  });
 }
 
 function chartOptions(yTitle, min, max) {
@@ -280,12 +284,31 @@ function chartOptions(yTitle, min, max) {
     responsive: true,
     interaction: { mode: "index", intersect: false },
     plugins: {
-      legend: { labels: { color: "#e2e8f0" } },
+      legend: { labels: { color: "#e2e8f0", boxWidth: 10, boxHeight: 10 } },
     },
     scales: {
       x: {
-        ticks: { color: "#94a3b8", maxTicksLimit: 8 },
-        grid: { color: "rgba(148, 163, 184, 0.15)" },
+        ticks: {
+          color: "#94a3b8",
+          autoSkip: false,
+          maxRotation: 0,
+          minRotation: 0,
+          callback(value, index) {
+            const step =
+              { 4: 12, 8: 24, 24: 48, 168: 48, 720: 40 }[comparisonHours] || 48;
+            return index % step === 0 ? this.getLabelForValue(value) : "";
+          },
+        },
+        grid: {
+          color(context) {
+            const step =
+              { 4: 12, 8: 24, 24: 48, 168: 48, 720: 40 }[comparisonHours] || 48;
+            if (context.index % step === 0) return "rgba(148, 163, 184, 0.35)";
+            if (context.index % (step / 4) === 0)
+              return "rgba(148, 163, 184, 0.12)";
+            return "rgba(0, 0, 0, 0)";
+          },
+        },
       },
       y: {
         min,
@@ -350,11 +373,11 @@ function metricDatasets(data) {
   const definition = data.definition || {};
   const baseline =
     comparisonMode === "individual"
-      ? "Side A"
+      ? "A"
       : definition.baseline_label || "Baseline";
   const candidate =
     comparisonMode === "individual"
-      ? "Side B"
+      ? "B"
       : definition.candidate_label || "Candidate";
   if (comparisonMetric === "difference") {
     return {
@@ -363,15 +386,17 @@ function metricDatasets(data) {
       datasets: [
         ["Indoor", "indoor_temp_diff_c", "#38bdf8"],
         ["Outdoor", "outdoor_temp_diff_c", "#f59e0b"],
-      ].map(([label, field, color]) => ({
-        label,
-        data: data.points.map((point) => displayDifference(point[field])),
-        borderColor: color,
-        backgroundColor: color,
-        spanGaps: false,
-        pointRadius: 0,
-        borderWidth: 2,
-      })),
+      ]
+        .map(([label, field, color]) => ({
+          label,
+          data: data.points.map((point) => displayDifference(point[field])),
+          borderColor: color,
+          backgroundColor: color,
+          spanGaps: false,
+          pointRadius: 0,
+          borderWidth: 2,
+        }))
+        .filter((d) => d.data.some((v) => v !== null)),
     };
   }
   const field = comparisonMetric === "dewpoint" ? "dewpoint_c" : "temp_c";
@@ -386,15 +411,17 @@ function metricDatasets(data) {
       [`${candidate} indoor`, `candidate_indoor_${field}`, "#4ade80"],
       [`${baseline} outdoor`, `baseline_outdoor_${field}`, "#f59e0b"],
       [`${candidate} outdoor`, `candidate_outdoor_${field}`, "#f87171"],
-    ].map(([label, key, color]) => ({
-      label,
-      data: data.points.map((point) => displayTemp(point[key])),
-      borderColor: color,
-      backgroundColor: color,
-      spanGaps: false,
-      pointRadius: 0,
-      borderWidth: 2,
-    })),
+    ]
+      .map(([label, key, color]) => ({
+        label,
+        data: data.points.map((point) => displayTemp(point[key])),
+        borderColor: color,
+        backgroundColor: color,
+        spanGaps: false,
+        pointRadius: 0,
+        borderWidth: 2,
+      }))
+      .filter((d) => d.data.some((v) => v !== null)),
   };
 }
 
@@ -462,7 +489,7 @@ function renderComparison(data) {
       ecobee: "Ecobee",
       lacrosse: "La Crosse",
     };
-    const sideLabel = (side) => "Side " + side.toUpperCase();
+    const sideLabel = (side) => side.toUpperCase();
     data.definition.baseline_label = sideLabel("a");
     data.definition.candidate_label = sideLabel("b");
     document.getElementById("comparisonDescription").textContent =
