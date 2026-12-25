@@ -13,7 +13,7 @@
   <script defer src="{{ static_url('admin.js') }}"></script>
 </head>
 
-<body>
+<body data-read-only="{{ 'true' if read_only else 'false' }}">
   <header>
     <h1>🏠 Home Climate</h1>
     <p class="sub">Admin</p>
@@ -25,7 +25,7 @@
           <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
           <span id="labelF">°F</span>
         </label>
-        <button class="pill" id="exportBtn">Export data</button>
+        {% if not read_only %}<button class="pill" id="exportBtn">Export data</button>{% endif %}
         <a class="pill" href="/comparisons">Comparisons</a>
         <a class="pill" href="/settings">Settings</a>
         <a class="pill" href="/">View page</a>
@@ -162,10 +162,10 @@
       </form>
       <div id="modalInfo"></div>
       <div class="modal-actions">
-        <button class="btn-accent" id="modalSave">Save changes</button>
+        {% if not read_only %}<button class="btn-accent" id="modalSave">Save changes</button>{% endif %}
         <span class="spacer"></span>
-        <button class="btn-danger" id="modalRemove">Remove</button>
-        <button class="btn-danger" id="modalForget">Forget</button>
+        {% if not read_only %}<button class="btn-danger" id="modalRemove">Remove</button>{% endif %}
+        {% if not read_only %}<button class="btn-danger" id="modalForget">Forget</button>{% endif %}
       </div>
       <p class="phase-note" id="firmwareNote">Reading interval and other firmware
         settings come later, with the firmware downlink.</p>

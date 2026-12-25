@@ -184,15 +184,15 @@ def test_logout_clears_session(client):
     assert resp.headers["Location"].endswith("/login")
 
 
-def test_api_status_from_tunnel_is_404(client):
+def test_api_status_from_tunnel_is_public(client):
     resp = client.get("/api/status", environ_base=TUNNEL,
                       headers=TUNNEL_HEADERS)
-    assert resp.status_code == 404
+    assert resp.status_code == 200
 
 
-def test_api_status_lan_logged_out_is_401(client):
+def test_api_status_lan_logged_out_is_public(client):
     resp = client.get("/api/status", environ_base=LAN)
-    assert resp.status_code == 401
+    assert resp.status_code == 200
 
 
 def test_api_post_lan_logged_out_is_401(client):
@@ -1119,8 +1119,8 @@ def test_lacrosse_admin_history_all_five_and_auth(
     client = dashboard.app.test_client()
     path = "/api/history?node_id=lacrosse-backyard-rain&hours=24"
     assert client.get(path, environ_base=TUNNEL,
-                      headers=TUNNEL_HEADERS).status_code == 404
-    assert client.get(path, environ_base=LAN).status_code == 401
+                      headers=TUNNEL_HEADERS).status_code == 200
+    assert client.get(path, environ_base=LAN).status_code == 200
     login(client)
     rain = client.get(path, environ_base=LAN)
     assert rain.status_code == 200
@@ -1257,8 +1257,8 @@ def test_history_metrics_endpoints_and_never_data_public_filter(
 
     admin_path = "/api/history/metrics?location=lacrosse-jacob-desk"
     assert client.get(admin_path, environ_base=TUNNEL,
-                      headers=TUNNEL_HEADERS).status_code == 404
-    assert client.get(admin_path, environ_base=LAN).status_code == 401
+                      headers=TUNNEL_HEADERS).status_code == 200
+    assert client.get(admin_path, environ_base=LAN).status_code == 200
     login(client)
     desk = client.get(admin_path, environ_base=LAN)
     assert desk.status_code == 200
@@ -1312,18 +1312,15 @@ def _seed_comparison_snapshots(dashboard):
     return end
 
 
-def test_comparisons_page_and_api_are_admin_only(monkeypatch, tmp_path):
+def test_comparisons_page_and_api_are_public_read_only(monkeypatch, tmp_path):
     dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
     client = dashboard.app.test_client()
     for path in ("/comparisons", "/api/comparisons"):
         assert client.get(
             path, environ_base=TUNNEL,
-            headers=TUNNEL_HEADERS).status_code == 404
+            headers=TUNNEL_HEADERS).status_code == 200
     page = client.get("/comparisons", environ_base=LAN)
-    assert page.status_code == 302
-    assert page.headers["Location"].endswith("/login")
-    assert client.get(
-        "/api/comparisons", environ_base=LAN).status_code == 401
+    assert page.status_code == 200
 
 
 def test_comparisons_api_validation_and_code_definition_fallback(

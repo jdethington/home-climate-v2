@@ -543,6 +543,20 @@ def _comparison_disagreements(snapshots):
     }
 
 
+@app.route("/admin-view")
+def admin_view():
+    db = Database(DB_PATH)
+    try:
+        locations = db.get_locations()
+    finally:
+        db.close()
+    today = datetime.now(timezone.utc).date()
+    return render_template(
+        "index.html", locations=locations, read_only=True,
+        export_from=(today - timedelta(days=30)).isoformat(),
+        export_to=today.isoformat())
+
+
 @app.route("/api/plants")
 @require_admin(api=True)
 def plants_api():
@@ -577,13 +591,11 @@ def plants_api():
 
 
 @app.route("/comparisons")
-@require_admin()
 def comparisons_page():
-    return render_template("comparisons.html")
+    return render_template("comparisons.html", is_lan=is_lan_request())
 
 
 @app.route("/api/comparisons")
-@require_admin(api=True)
 def comparisons_api():
     """One comparison's latest snapshot and bounded history."""
     try:
@@ -1373,7 +1385,6 @@ def api_averages():
 
 
 @app.route("/api/status")
-@require_admin(api=True)
 def api_status():
     db = Database(DB_PATH)
     try:
@@ -1427,7 +1438,6 @@ def api_status():
 
 
 @app.route("/api/history/metrics")
-@require_admin(api=True)
 def history_metrics():
     """Graph availability for one admin sensor (#68, Module 3D).
 
@@ -1444,7 +1454,6 @@ def history_metrics():
 
 
 @app.route("/api/history")
-@require_admin(api=True)
 def history():
     node_id = request.args.get("node_id")
     hours = _history_hours()

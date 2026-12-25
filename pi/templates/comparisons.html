@@ -52,7 +52,8 @@
                     <label><input type="checkbox" data-group="b_ecobee"> Ecobee</label>
                     <label><input type="checkbox" data-group="b_lacrosse"> La Crosse</label>
                 </div>
-                <button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>
+                {% if is_lan %}<button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>{%
+                endif %}
             </fieldset>
 
             <fieldset id="comparisonIndividual" hidden>
@@ -87,7 +88,8 @@
                     </div>
                 </div>
 
-                <button class="btn-ghost" id="comparisonSensorsSave" type="button">Save sensors</button>
+                {% if is_lan %}<button class="btn-ghost" id="comparisonSensorsSave" type="button">Save
+                    sensors</button>{% endif %}
             </fieldset>
 
             <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
