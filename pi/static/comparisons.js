@@ -185,7 +185,7 @@ function renderLatest(data) {
 }
 
 function renderSummary(data) {
-  if (comparisonMode === "individual") {
+  if (true) {
     const diffs = (data.points || [])
       .map((p) => p.indoor_temp_diff_c ?? p.outdoor_temp_diff_c)
       .filter((v) => v !== null && v !== undefined);
@@ -450,14 +450,11 @@ function renderComparison(data) {
   renderComparisonGroups(data.groups);
   renderComparisonSensors(data);
   const individual = comparisonMode === "individual";
-  document.getElementById("comparisonSummaryTitle").textContent = individual
-    ? "Differences"
-    : "Agreement in range";
-  document.getElementById("comparisonMetricTitle").textContent = individual
-    ? "Sensor averages"
-    : "Temperature averages";
-  document.getElementById("comparisonTimelineSection").hidden = individual;
-  document.getElementById("comparisonDisagreementSection").hidden = individual;
+  document.getElementById("comparisonSummaryTitle").textContent = "Differences";
+  document.getElementById("comparisonMetricTitle").textContent =
+    "Sensor averages";
+  document.getElementById("comparisonTimelineSection").hidden = true;
+  document.getElementById("comparisonDisagreementSection").hidden = true;
   if (data.definition) {
     comparisonId = data.definition.id;
     const names = {

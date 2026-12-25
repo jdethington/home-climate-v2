@@ -309,7 +309,7 @@ SETTING_CHOICES = {
 # snapshots beside it. Five-minute snapshots are summarized from
 # the full range, while chart points are downsampled so a 30-day
 # request stays bounded on the Pi.
-COMPARISON_RANGES = {24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
+COMPARISON_RANGES = {4: 5, 8: 5, 24: 5, 168: 30, 720: 180}  # hours: chart bucket minutes
 COMPARISON_DISAGREEMENT_LIMIT = 50
 
 
@@ -618,9 +618,7 @@ def comparisons_api():
                 "latest": None,
                 "summary": _comparison_summary([], hours * 12),
                 "points": [],
-                "disagreements": {
-                    "total": 0, "returned": 0,
-                    "truncated": False, "periods": [],
+                "disagreements": {"total": 0, "returned": 0, "truncated": False, "periods": []
                 },
             })
         now = datetime.now(timezone.utc)
@@ -632,14 +630,8 @@ def comparisons_api():
             definition["id"], since=start_bucket, until=now,
             limit=expected + 12)
         snapshots = []
-        for row in rows:
-            bucket = _parse_snapshot_ts(row.get("bucket_ts"))
-            if bucket is not None and start_bucket <= bucket <= end_bucket:
-                snapshots.append(row)
-        snapshots.sort(key=lambda row: row["bucket_ts"])
-        mode = _comparison_mode()
-        snapshots = [s for s in snapshots
-                    if (s.get("mode") or "group") == mode]
+        points, summary = _raw_comparison_history(
+            db, hours, start_bucket, end_bucket)
         latest = db.get_latest_comparison_snapshot(definition["id"])
     finally:
         db.close()
@@ -653,14 +645,129 @@ def comparisons_api():
         "window_end": end_bucket.isoformat(timespec="seconds"),
         "chart_bucket_minutes": COMPARISON_RANGES[hours],
         "latest": _latest_comparison_snapshot(latest),
-        "summary": _comparison_summary(snapshots, expected),
-        "points": _comparison_points(snapshots, start_bucket, hours),
-        "disagreements": _comparison_disagreements(snapshots),
+        "summary": summary,
+        "points": points,
+        "disagreements": {"total": 0, "returned": 0, "truncated": False, "periods": []},
         "groups": _comparison_groups(),
         "live": _live_comparison_sides(),
         "mode": _comparison_mode(),
         "sensors": _comparison_sensors(),
     })
+
+def _raw_comparison_history(db, hours, start, end):
+    """Differences/graph points from raw readings for current selection."""
+    settings = db.get_settings()
+    sensors = db.get_location_sensors()
+    sensors += db.get_lacrosse_sensors(LACROSSE_SENSORS)
+    meta = {}
+    for sensor in sensors:
+        node = sensor.get("node_id") or ""
+        if not node or node in meta:
+            continue
+        source = ("ecobee" if node.startswith("ecobee-")
+                  else "lacrosse" if node.startswith("lacrosse-")
+                  else "nodes")
+        zone = sensor.get("type")
+        if zone == "other" and node.endswith("-thermostat"):
+            zone = "indoor"
+        if zone in ("indoor", "outdoor"):
+            meta[node] = (source, zone)
+    sides = {}
+    for side in ("a", "b"):
+        if settings.get("comparison.mode") == "individual":
+            chosen = [x for x in settings.get(
+                f"comparison.{side}_sensors", "").split(",") if x]
+            sides[side] = [n for n in chosen if n in meta]
+        else:
+            sides[side] = [n for n, (source, zone) in meta.items()
+                           if settings[f"comparison.{side}_{source}"]]
+    bucket_minutes = COMPARISON_RANGES[hours]
+    bucket_count = hours * 60 // bucket_minutes
+    grouped = {}
+    nodes = sorted(set(sides["a"]) | set(sides["b"]))
+    if nodes:
+        marks = ",".join("?" for _ in nodes)
+        rows = db.conn.execute(
+            f"""SELECT node_id, ts, temp_c, humidity FROM readings
+                WHERE node_id IN ({marks}) AND ts >= ? AND ts <= ?
+                  AND temp_c IS NOT NULL""",
+            (*nodes, start.isoformat(timespec="seconds"),
+             (end + timedelta(minutes=5)).isoformat(timespec="seconds")),
+        ).fetchall()
+        for node, ts, temp_c, humidity in rows:
+            try:
+                when = datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+            index = int((when - start).total_seconds() // (bucket_minutes * 60))
+            if not 0 <= index < bucket_count:
+                continue
+            for side in ("a", "b"):
+                if node not in sides[side]:
+                    continue
+                zone = meta[node][1]
+                grouped.setdefault((index, side, zone, node), []).append(
+                    (temp_c, humidity))
+    points = []
+    observed = 0
+    for index in range(bucket_count):
+        ts = start + timedelta(minutes=index * bucket_minutes)
+        point = {"ts": ts.isoformat(timespec="seconds"),
+                 "observed_buckets": 0,
+                 "expected_buckets": bucket_minutes // 5}
+        any_data = False
+        for side, label in (("a", "baseline"), ("b", "candidate")):
+            for zone in ("indoor", "outdoor"):
+                samples = []
+                for node in sides[side]:
+                    if meta[node][1] != zone:
+                        continue
+                    readings = grouped.get((index, side, zone, node))
+                    if not readings:
+                        continue
+                    humid = [r for r in readings if r[1] is not None]
+                    samples.append(ZoneSample(
+                        node,
+                        sum(r[0] for r in readings) / len(readings),
+                        sum(r[1] for r in humid) / len(humid) if humid else None,
+                        sum(r[0] for r in humid) / len(humid) if humid else None,
+                        meta[node][0]))
+                average = average_zone_samples(samples)
+                point[f"{label}_{zone}_temp_c"] = (
+                    average.temp_c if average else None)
+                point[f"{label}_{zone}_dewpoint_c"] = (
+                    average.dewpoint_c if average else None)
+                if average:
+                    any_data = True
+            point[f"{label}_open_fraction"] = None
+        for zone in ("indoor", "outdoor"):
+            a = point[f"baseline_{zone}_temp_c"]
+            b = point[f"candidate_{zone}_temp_c"]
+            point[f"{zone}_temp_diff_c"] = (
+                b - a if a is not None and b is not None else None)
+        point["agreement_fraction"] = None
+        if any_data:
+            point["observed_buckets"] = bucket_minutes // 5
+            observed += bucket_minutes // 5
+        points.append(point)
+    expected = hours * 12
+    summary = {
+        "observed_buckets": observed,
+        "expected_buckets": expected,
+        "coverage_percent": 100 * observed / expected if expected else None,
+        "unknown_minutes": max(0, expected - observed) * 5,
+        "unknown_buckets": max(0, expected - observed),
+        "agreement_buckets": 0, "disagreement_buckets": 0,
+        "agreement_percent": None, "agreement_minutes": 0,
+        "disagreement_percent": None, "disagreement_minutes": 0,
+        "baseline_open_percent": None, "baseline_open_minutes": 0,
+        "candidate_open_percent": None, "candidate_open_minutes": 0,
+        "average_indoor_temp_diff_c": _average(
+            [p["indoor_temp_diff_c"] for p in points]),
+        "average_outdoor_temp_diff_c": _average(
+            [p["outdoor_temp_diff_c"] for p in points]),
+    }
+    return points, summary
 
 def _live_comparison_sides():
     """Current Side A/B averages from freshest readings."""
