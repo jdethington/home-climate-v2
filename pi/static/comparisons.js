@@ -623,6 +623,7 @@ function renderComparisonSensors(data) {
       const box = document.getElementById(
         `sensors${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
       );
+      if (!box) continue;
       box.innerHTML = (data.sensors || [])
         .filter((s) => s.type === zone)
         .map(
