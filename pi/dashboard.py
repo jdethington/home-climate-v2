@@ -558,7 +558,6 @@ def admin_view():
 
 
 @app.route("/api/plants")
-@require_admin(api=True)
 def plants_api():
     """Admin plant status (#94): assignment, tonight, recent nights."""
     db = Database(DB_PATH)

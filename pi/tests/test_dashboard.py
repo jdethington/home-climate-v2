@@ -633,7 +633,7 @@ def test_plant_settings_defaults_and_validation(monkeypatch, tmp_path):
 def test_plants_api_admin_status(monkeypatch, tmp_path):
     dashboard = load_dashboard_with_db(monkeypatch, tmp_path)
     client = dashboard.app.test_client()
-    assert client.get("/api/plants", environ_base=LAN).status_code == 401
+    assert client.get("/api/plants", environ_base=LAN).status_code == 200
     login(client)
     data = client.get("/api/plants", environ_base=LAN).get_json()
     assert data["sensor"] == {

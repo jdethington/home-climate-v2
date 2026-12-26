@@ -609,10 +609,10 @@ let comparisonMode = "group";
 
 function renderComparisonSensors(data) {
   comparisonMode = data?.mode || "group";
-  document.getElementById("comparisonGroups").hidden =
-    comparisonMode !== "group";
-  document.getElementById("comparisonIndividual").hidden =
-    comparisonMode !== "individual";
+  const groupsEl = document.getElementById("comparisonGroups");
+  if (groupsEl) groupsEl.hidden = comparisonMode !== "group";
+  const individualEl = document.getElementById("comparisonIndividual");
+  if (individualEl) individualEl.hidden = comparisonMode !== "individual";
   document
     .querySelectorAll("[data-mode]")
     .forEach((b) =>
