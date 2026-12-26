@@ -67,7 +67,7 @@ def test_view_page_lan_shows_admin_button(client):
 def test_view_page_tunnel_hides_admin_button(client):
     resp = client.get("/", environ_base=TUNNEL, headers=TUNNEL_HEADERS)
     assert resp.status_code == 200
-    assert b"/admin" not in resp.data
+    assert b'href="/admin"' not in resp.data
 
 
 def load_dashboard_with_db(monkeypatch, tmp_path):

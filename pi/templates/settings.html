@@ -22,10 +22,20 @@
                     <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
                     <span id="labelF">°F</span>
                 </label>
+
+                {% if is_lan %}
+                <a class="pill" href="/">Public View</a>
                 <a class="pill" href="/admin">Admin</a>
                 <a class="pill" href="/comparisons">Comparisons</a>
-                <a class="pill" href="/">View page</a>
-                <a class="pill" href="/logout">Log out</a>
+                <a class="pill active" href="/settings" aria-current="page">Settings</a>
+                <a class="pill" href="/logout">Log Out</a>
+                <button class="pill" id="exportBtn">Export data</button>
+                {% else %}
+                <a class="pill" href="/">Simple</a>
+                <a class="pill" href="/admin-view">Admin View</a>
+                <a class="pill" href="/comparisons">Comparisons</a>
+                {% endif %}
+
             </div>
         </nav>
     </header>

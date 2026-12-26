@@ -256,7 +256,7 @@ def admin():
         db.close()
     today = datetime.now(timezone.utc).date()
     return render_template(
-        "index.html", locations=locations,
+        "index.html", locations=locations, is_lan=is_lan_request(),
         export_from=(today - timedelta(days=30)).isoformat(),
         export_to=today.isoformat())
 
@@ -552,7 +552,7 @@ def admin_view():
         db.close()
     today = datetime.now(timezone.utc).date()
     return render_template(
-        "index.html", locations=locations, read_only=True,
+        "index.html", locations=locations, read_only=True, is_lan=is_lan_request(),
         export_from=(today - timedelta(days=30)).isoformat(),
         export_to=today.isoformat())
 
@@ -953,7 +953,7 @@ def comparisons_groups_api():
 @app.route("/settings")
 @require_admin()
 def settings_page():
-    return render_template("settings.html")
+    return render_template("settings.html", is_lan=is_lan_request())
 
 
 @app.route("/api/settings", methods=["GET", "POST"])
