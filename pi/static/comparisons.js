@@ -609,10 +609,10 @@ let comparisonMode = "group";
 
 function renderComparisonSensors(data) {
   comparisonMode = data?.mode || "group";
-  document.getElementById("comparisonGroups").hidden =
-    comparisonMode !== "group";
-  document.getElementById("comparisonIndividual").hidden =
-    comparisonMode !== "individual";
+  const groupsEl = document.getElementById("comparisonGroups");
+  if (groupsEl) groupsEl.hidden = comparisonMode !== "group";
+  const individualEl = document.getElementById("comparisonIndividual");
+  if (individualEl) individualEl.hidden = comparisonMode !== "individual";
   document
     .querySelectorAll("[data-mode]")
     .forEach((b) =>
@@ -623,6 +623,7 @@ function renderComparisonSensors(data) {
       const box = document.getElementById(
         `sensors${side.toUpperCase()}${zone[0].toUpperCase()}${zone.slice(1)}`,
       );
+      if (!box) continue;
       box.innerHTML = (data.sensors || [])
         .filter((s) => s.type === zone)
         .map(

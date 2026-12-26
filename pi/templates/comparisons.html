@@ -23,17 +23,24 @@
                     <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
                     <span id="labelF">°F</span>
                 </label>
+                {% if is_lan %}
+                <a class="pill" href="/">Public View</a>
                 <a class="pill" href="/admin">Admin</a>
+                <a class="pill active" href="/comparisons" aria-current="page">Comparisons</a>
                 <a class="pill" href="/settings">Settings</a>
-                <a class="pill" href="/">View page</a>
-                <a class="pill" href="/logout">Log out</a>
+                <a class="pill" href="/logout">Log Out</a>
+                {% else %}
+                <a class="pill" href="/">Simple</a>
+                <a class="pill" href="/admin-view">Admin View</a>
+                <a class="pill active" href="/comparisons" aria-current="page">Comparisons</a>
+                {% endif %}
             </div>
         </nav>
     </header>
 
     <main>
         <section class="card comparison-controls">
-            <div class="segmented" id="comparisonModeToggle" aria-label="Comparison mode">
+            {% if is_lan %}<div class="segmented" id="comparisonModeToggle" aria-label="Comparison mode">
                 <button data-mode="group" class="active" data-mode="group">Group</button>
                 <button data-mode="individual" data-mode="individual">Individual</button>
             </div>
@@ -52,7 +59,8 @@
                     <label><input type="checkbox" data-group="b_ecobee"> Ecobee</label>
                     <label><input type="checkbox" data-group="b_lacrosse"> La Crosse</label>
                 </div>
-                <button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>
+                {% if is_lan %}<button class="btn-ghost" id="comparisonGroupsSave" type="button">Save groups</button>{%
+                endif %}
             </fieldset>
 
             <fieldset id="comparisonIndividual" hidden>
@@ -87,10 +95,11 @@
                     </div>
                 </div>
 
-                <button class="btn-ghost" id="comparisonSensorsSave" type="button">Save sensors</button>
+                {% if is_lan %}<button class="btn-ghost" id="comparisonSensorsSave" type="button">Save
+                    sensors</button>{% endif %}
             </fieldset>
 
-            <div class="segmented" id="comparisonRangeToggle" aria-label="History range">
+            {% endif %}<div class="segmented" id="comparisonRangeToggle" aria-label="History range">
                 <button data-hours="4">4 HOUR</button>
                 <button data-hours="8">8 HOUR</button>
                 <button data-hours="24" class="active">1 DAY</button>

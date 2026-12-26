@@ -1,3 +1,4 @@
+const READ_ONLY = document.body.dataset.readOnly === "true";
 // Admin console logic (issue #60, Phase 2).
 // Health/settings surface: status polling, node rows/cards,
 // settings modal, assign modal, export modal. No graph cards.
@@ -1179,7 +1180,7 @@ document.getElementById("nodeModal").addEventListener("click", (e) => {
   if (e.target.id === "nodeModal") closeNodeModal();
 });
 
-document.getElementById("modalSave").addEventListener("click", async (e) => {
+document.getElementById("modalSave")?.addEventListener("click", async (e) => {
   if (!modalSensor) return;
   const name = document.getElementById("fieldName").value.trim();
   if (!name) {
@@ -1229,7 +1230,7 @@ document.getElementById("modalSave").addEventListener("click", async (e) => {
   }
 });
 
-document.getElementById("modalForget").addEventListener("click", async (e) => {
+document.getElementById("modalForget")?.addEventListener("click", async (e) => {
   if (!modalSensor) return;
   const question =
     isEcobee(modalSensor) || isLaCrosse(modalSensor)
@@ -1252,7 +1253,7 @@ document.getElementById("modalForget").addEventListener("click", async (e) => {
   }
 });
 
-document.getElementById("modalRemove").addEventListener("click", (e) => {
+document.getElementById("modalRemove")?.addEventListener("click", (e) => {
   if (modalSensor) {
     removeDevice(
       modalSensor.device_mac,
@@ -1304,7 +1305,7 @@ document.getElementById("assignForm").addEventListener("submit", async (e) => {
   }
 });
 
-document.getElementById("exportBtn").addEventListener("click", () => {
+document.getElementById("exportBtn")?.addEventListener("click", () => {
   document.getElementById("exportModal").hidden = false;
 });
 

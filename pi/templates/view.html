@@ -15,84 +15,92 @@
 </head>
 
 <body>
-    <div class="wrap">
+    <header>
         <h1>🏠 Home Climate</h1>
         <p class="sub">Live indoor vs outdoor comparison</p>
-
-        <div class="toolbar">
-            <label class="unit-toggle">
-                <span id="labelC">°C</span>
-                <input type="checkbox" id="unitSwitch" aria-label="Toggle Fahrenheit">
-                <span id="labelF">°F</span>
-            </label>
-            <label class="unit-toggle">
-                <span id="labelCards">Node cards</span>
-                <input type="checkbox" id="cardsSwitch" aria-label="Toggle node cards">
-            </label>
-            {% if is_lan %}
-            <a class="admin-link" href="/admin">Admin</a>
-            {% endif %}
-        </div>
-
-        <div class="rec" id="rec">
-            <div class="verdict" id="recommendation">…</div>
-            <p class="seasonal-line" id="seasonLine"></p>
-            <ul id="reasons"></ul>
-            <p class="prediction-line" id="predictionLine"></p>
-        </div>
-
-        <div class="grid">
-            <div class="card span-row" id="averages"></div>
-        </div>
-
-        <div class="columns" id="nodeColumns">
-            <div class="column">
-                <h2>Indoor</h2>
-                <div id="cards-indoor"></div>
+        <nav id="mainNav">
+            <button class="pill hamburger" id="hamburger" aria-label="Menu">☰</button>
+            <div class="nav-items">
+                <label class="pill unit-toggle"><span id="labelC">°C</span><input type="checkbox" id="unitSwitch"
+                        aria-label="Toggle Fahrenheit"><span id="labelF">°F</span></label>
+                <label class="pill unit-toggle"><span id="labelCards">Node cards</span><input type="checkbox"
+                        id="cardsSwitch" aria-label="Toggle node cards"></label>
+                {% if is_lan %}
+                <a class="pill active" href="/" aria-current="page">Public View</a>
+                <a class="pill" href="/admin">Admin</a>
+                <a class="pill" href="/comparisons">Comparisons</a>
+                <a class="pill" href="/settings">Settings</a>
+                <a class="pill" href="/logout">Log Out</a>
+                {% else %}
+                <a class="pill active" href="/" aria-current="page">Simple</a>
+                <a class="pill" href="/admin-view">Admin View</a>
+                <a class="pill" href="/comparisons">Comparisons</a>
+                {% endif %}
             </div>
-            <div class="column">
-                <h2>Outdoor</h2>
-                <div id="cards-outdoor"></div>
-            </div>
-        </div>
+        </nav>
+    </header>
+    <main>
+        <div class="wrap">
 
-        <div class="chart-toggle">
-            <div class="segmented" id="chartToggle">
-                <button data-mode="temp" class="active">Temperature</button>
-                <button data-mode="humidity">Humidity</button>
+            <div class="rec" id="rec">
+                <div class="verdict" id="recommendation">…</div>
+                <p class="seasonal-line" id="seasonLine"></p>
+                <ul id="reasons"></ul>
+                <p class="prediction-line" id="predictionLine"></p>
             </div>
-        </div>
 
-        <div class="grid">
-            <div class="card chart-card span-row">
-                <h2>Last 8 hours — average indoor vs outdoor</h2>
-                <p class="phase-note graph-status" id="chart-8h-status">Loading graph…</p>
-                <canvas id="chart-8h" hidden></canvas>
+            <div class="grid">
+                <div class="card span-row" id="averages"></div>
             </div>
-            <div class="card chart-card span-row">
-                <h2>Last 24 hours — average indoor vs outdoor</h2>
-                <p class="phase-note graph-status" id="chart-24h-status">Loading graph…</p>
-                <canvas id="chart-24h" hidden></canvas>
-            </div>
-        </div>
 
-        <footer>Auto-refreshes every minute · Home Climate v2</footer>
-    </div>
-    <div class="modal-backdrop" id="sensorModal" hidden>
-        <div class="modal card">
-            <div class="modal-head">
-                <h2 id="modalTitle"></h2>
-                <button id="modalClose" aria-label="Close">✕</button>
+            <div class="columns" id="nodeColumns">
+                <div class="column">
+                    <h2>Indoor</h2>
+                    <div id="cards-indoor"></div>
+                </div>
+                <div class="column">
+                    <h2>Outdoor</h2>
+                    <div id="cards-outdoor"></div>
+                </div>
             </div>
-            <div id="modalInfo"></div>
-            <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>
-            <div class="segmented metric-toggle" id="modalRangeToggle" hidden></div>
-            <p class="phase-note" id="modalGraphEmpty" hidden>
-                No readings in this range yet.
-            </p>
-            <canvas id="modalChart"></canvas>
+
+            <div class="chart-toggle">
+                <div class="segmented" id="chartToggle">
+                    <button data-mode="temp" class="active">Temperature</button>
+                    <button data-mode="humidity">Humidity</button>
+                </div>
+            </div>
+
+            <div class="grid">
+                <div class="card chart-card span-row">
+                    <h2>Last 8 hours — average indoor vs outdoor</h2>
+                    <p class="phase-note graph-status" id="chart-8h-status">Loading graph…</p>
+                    <canvas id="chart-8h" hidden></canvas>
+                </div>
+                <div class="card chart-card span-row">
+                    <h2>Last 24 hours — average indoor vs outdoor</h2>
+                    <p class="phase-note graph-status" id="chart-24h-status">Loading graph…</p>
+                    <canvas id="chart-24h" hidden></canvas>
+                </div>
+            </div>
+
+            <footer>Auto-refreshes every minute · Home Climate v2</footer>
         </div>
-    </div>
+        <div class="modal-backdrop" id="sensorModal" hidden>
+            <div class="modal card">
+                <div class="modal-head">
+                    <h2 id="modalTitle"></h2>
+                    <button id="modalClose" aria-label="Close">✕</button>
+                </div>
+                <div id="modalInfo"></div>
+                <div class="segmented metric-toggle" id="modalMetricToggle" hidden></div>
+                <div class="segmented metric-toggle" id="modalRangeToggle" hidden></div>
+                <p class="phase-note" id="modalGraphEmpty" hidden>
+                    No readings in this range yet.
+                </p>
+                <canvas id="modalChart"></canvas>
+            </div>
+        </div>
 </body>
 
 </html>
